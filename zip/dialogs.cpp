@@ -159,7 +159,8 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     format=new ComboBox;
     format->setObjectName("packFormat");
     format->setMaxVisibleItems(14);
-    for (auto ext:packFormats()) format->addItem(ext.toUpper(),ext);
+    for (auto ext:packFormats())
+        format->addItem(ext=="exe" ? QStringLiteral("EXE  自解压 (7Z)") : ext.toUpper(),ext);
     format->setCurrentIndex(std::max(0,format->findData(prefs.get("format","zip"))));
     password=button("设置密码(&P)...");
     password->setFixedWidth(159);password->setObjectName("packPassword");
@@ -272,11 +273,13 @@ void PackDialog::addFiles(const QStringList &paths) {
 }
 void PackDialog::updateName(bool keepStem) {
     const auto fmt=format->currentData().toString();
-    const bool canPassword=canonicalFormat(fmt)=="zip"||fmt=="7z";
+    const bool canPassword=canonicalFormat(fmt)=="zip"||canonicalFormat(fmt)=="7z";
     if (!canPassword && fmt!="tar" && levels->currentIndex()==0) levels->setCurrentIndex(1);
     levels->setToolTip(canPassword || fmt=="tar" ? "" : "流式压缩最低使用快速压缩等级。");
     password->setEnabled(canPassword);
-    volumes->setEnabled(canPassword);
+    volumes->setEnabled(canPassword && fmt!="exe");
+    if (fmt=="exe") volumes->setCurrentIndex(0);
+    format->setToolTip(fmt=="exe"?"使用标准 7-Zip 自解压窗口。接收方可在 Windows 上选择目录，无需安装解压程序。":"");
     levels->setEnabled(fmt!="tar");
     advanced->setEnabled(canPassword);
     if (!canPassword) {

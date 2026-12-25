@@ -30,6 +30,7 @@ struct Entry {
     QString parent() const { return path.section('/', 0, -2); }
 };
 
+struct AlzipIndex;
 struct Archive {
     QString path, format, comment, method;
     qint64 size = 0, unpacked = 0;
@@ -39,9 +40,11 @@ struct Archive {
     QList<Entry> entries;
     QHash<QString, int> index;
     QHash<QString, QList<int>> children;
+    std::shared_ptr<const AlzipIndex> alzip;
     // Compressed tar uses the inner archive for browsing and extraction.
     std::shared_ptr<QTemporaryDir> cache;
     QString inner;
+    QByteArray tarData;
     QString source() const { return inner.isEmpty() ? path : inner; }
     QString name() const;
     QString stem() const;
@@ -123,15 +126,20 @@ private:
 };
 
 namespace detail {
+QString externalSource(const Archive &archive, std::unique_ptr<QTemporaryDir> &scratch);
 void indexEntries(Archive &archive);
 void unchanged(const Archive &archive);
 void ensureDirectory(const QString &path);
 void writeNames(const QString &file, const QStringList &names);
 bool linked(const QFileInfo &file);
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+bool readTarMemory(const Archive &outer, Archive &inner, const Engine &engine);
 bool readSeven(Archive &archive, const Engine &engine);
 bool unpackSeven(const Archive &archive, const QString &stage, const Engine &engine);
 #endif
+bool readAlzip(Archive &archive, const Engine &engine);
+QByteArray processAlzip(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
+                        const QString &stage = {}, bool preview = false);
 bool readZip(Archive &archive, const Engine &engine);
 QByteArray readMember(const Archive &archive, const Entry &entry);
 void setComment(const QString &path, const QString &text);

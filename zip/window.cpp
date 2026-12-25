@@ -230,7 +230,7 @@ void Window::buildUi() {
     command(help,"about","关于 AstraZip(&A)","F1",[this]{
         showInfo(this,"关于 AstraZip","AstraZip  "+QCoreApplication::applicationVersion()+
             "\n\n压缩文件管理器\n"
-            "ZIP 解压使用 libdeflate 1.27，其他格式通过 7-Zip 处理。\n"
+            "内置 ZIP、ALZ、EGG 读取器，使用 libdeflate 1.27 和 7-Zip 解码。\n"
             "使用 Qt "+QString::fromLatin1(qVersion())+" 构建。\n\n"
             "编解码器位置\n"+native(Engine::executable()));
     });
@@ -339,7 +339,7 @@ void Window::updateState() {
     commands["external"]->setEnabled(file && canOpenExternally(selected.front()));
     commands["copy"]->setEnabled(!selected.isEmpty()&&prefs.enabled("clipboard",true));
     commands["copyNames"]->setEnabled(!selected.isEmpty());
-    extractMenu->setEnabled(has);codeMenu->setEnabled(has && archive.format=="zip");
+    extractMenu->setEnabled(has);codeMenu->setEnabled(has && (archive.format=="zip" || archive.alzip));
     auto title=has?(prefs.enabled("titlePath",true)?native(displayPath()):archive.name())+" - AstraZip":QString("AstraZip");
     setWindowTitle(title);
     updateSummary();
@@ -357,7 +357,7 @@ void Window::updateSummary() {
     }
     summary->setText(message);
     summary->setToolTip("格式  "+archive.format.toUpper()+"\n原始大小  "+formatSize(archive.unpacked)+
-        (archive.encrypted?"\n已加密":"")+"\n"+(archive.nativeZip?"libdeflate":"7-Zip"));
+        (archive.encrypted?"\n已加密":"")+"\n"+(archive.alzip?"AstraZip":archive.nativeZip?"libdeflate":"7-Zip"));
 }
 void Window::changeView(int mode) {prefs.set("view",mode);nav->setView(mode);}
 void Window::updateHistory() {

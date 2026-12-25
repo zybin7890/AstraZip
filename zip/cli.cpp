@@ -88,6 +88,7 @@ int commandLine(const QStringList &args) {
         }
         if (rest.size() < 2) throw Error{help};
         const auto op = rest.takeFirst();
+        if (rest.size() > 1 && rest.first() == "--") rest.removeFirst();
         QElapsedTimer timer;
         timer.start();
         QJsonObject out{{"ok", true}};
@@ -110,7 +111,7 @@ int commandLine(const QStringList &args) {
                    ((op == "--test" || op == "--list") && rest.size() == 1)) {
             if (op == "--extract-to") options.destination = rest.takeFirst();
             const auto a = engine.open(rest.takeFirst(), password);
-            out["engine"] = a.nativeZip && op != "--test" ? "libdeflate" : "7z";
+            out["engine"] = a.alzip ? "AstraZip" : a.nativeZip && op != "--test" ? "libdeflate" : "7z";
             out["format"] = a.format;
             out["files"] = a.files;
             out["bytes"] = a.unpacked;

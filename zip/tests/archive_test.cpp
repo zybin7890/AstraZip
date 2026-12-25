@@ -1,6 +1,9 @@
 #include "archive.h"
 #include <QDirIterator>
 #include <QDataStream>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QtEndian>
@@ -76,6 +79,17 @@ private slots:
             const auto path = engine.create(p);
             const auto a = engine.open(path);
             QCOMPARE(a.format,canonicalFormat(format));
+            if (format=="exe") {
+                QVERIFY(path.endsWith(".exe"));
+                QVERIFY(bytes(path).startsWith("MZ"));
+                QVERIFY(looksLikeArchive(path));
+                QVERIFY(!looksLikeArchive(Engine::executable()));
+                QVERIFY(!a.editable());
+                p.path=f("split.exe");
+                p.volumeMiB=1;
+                QVERIFY(fails([&]{ engine.create(p); }));
+                QVERIFY(!QFileInfo::exists(p.path));
+            }
             if (rawStream(format)) {
                 QCOMPARE(a.files,1);
                 QCOMPARE(a.folders,0);
@@ -110,6 +124,127 @@ private slots:
             QVERIFY(!QFileInfo::exists(chosen+"/"+other));
             QVERIFY(fails([&]{engine.create(p);}));
         } catch (const Error &e) { QFAIL(qPrintable(e.message+" "+e.detail)); }
+    }
+    void unicodeCommandLine() {
+        auto run = [&](QStringList args, int expected) -> QJsonObject {
+            QProcess child;
+            child.setWorkingDirectory(dir.path());
+            child.start(QCoreApplication::applicationDirPath() + "/AstraZip", args);
+            if (!child.waitForFinished(10000) || child.exitStatus() != QProcess::NormalExit ||
+                child.exitCode() != expected) return {};
+            return QJsonDocument::fromJson(child.readAllStandardOutput()).object();
+        };
+        const auto path = f("한 글 文件 😺.txt");
+        write(path, "abc");
+        for (auto args : {QStringList{"--hash", path},
+                          QStringList{"-platform", "offscreen", "-style", "Fusion", "--hash", "--", path}}) {
+            const auto result = run(args, 0);
+            QVERIFY(result["ok"].toBool());
+            QCOMPARE(result["crc32"].toString().toUpper(), "352441C2");
+        }
+        // Under ACP 936 these names may all match the CRT's "??? ??.txt".
+        const QString target = "한국어 🎧.txt";
+        write(f(target), "abc");
+        write(f("-한글 🌌.txt"), "other");
+        write(f("abc zz.txt"), "wrong");
+        for (auto args : {QStringList{"--hash", target},
+                          QStringList{"-platform", "offscreen", "-style", "Fusion", "--hash", target},
+                          QStringList{"-platform", "offscreen", "--hash", "--", target}}) {
+            const auto result = run(args, 0);
+            QVERIFY(result["ok"].toBool());
+            QCOMPARE(result["crc32"].toString().toUpper(), "352441C2");
+        }
+        const QString absent = "음악실 🎼.txt";
+        QCOMPARE(run({"--list", absent}, 2)["detail"].toString(), absent);
+        for (const auto &missing : QStringList{"quote \" 한글.txt", "한글\\x\\\"z", "-style"}) {
+            const auto result = run({"--list", "--", missing}, 2);
+            QCOMPARE(result["detail"].toString(), missing);
+        }
+    }
+    void alzFiles() {
+        // Locally generated raw Deflate for "abc". Include CP949 and UTF-8 names.
+        auto sample = [](const QByteArray &name, quint8 flags = 0x40) {
+            QByteArray buf;
+            QDataStream out(&buf, QIODevice::WriteOnly);
+            out.setByteOrder(QDataStream::LittleEndian);
+            out << quint32(0x015a4c41) << quint16(10) << quint16(0)
+                << quint32(0x015a4c42) << quint16(name.size()) << quint8(32)
+                << quint32(0x54ac2c87) << flags << quint8(0) << quint16(2)
+                << quint32(0x352441c2) << quint32(5) << quint32(3);
+            out.writeRawData(name.constData(), name.size());
+            out.writeRawData("\x4b\x4c\x4a\x06\x00", 5);
+            out << quint32(0x015a4c43) << quint64(0) << quint32(0x025a4c43);
+            return buf;
+        };
+        try {
+            const auto path = f("测试.alz");
+            const auto legacy = QByteArray::fromHex("c7d1b1db2e747874");
+            write(path, sample(legacy));
+            const auto a = engine.open(path);
+            QCOMPARE(a.format, "alz");
+            QVERIFY(!a.editable());
+            QVERIFY(looksLikeArchive("TEST.ALZ"));
+            QCOMPARE(a.entry("한글.txt").crc, "352441C2");
+            QCOMPARE(engine.preview(a, "한글.txt"), "abc");
+            engine.test(a);
+            write(path, sample("中文\\文稿.txt"));
+            const auto b = engine.open(path);
+            QCOMPARE(engine.extract(b, {f("alz-out"), {"中文"}}).written, 1);
+            QCOMPARE(bytes(f("alz-out/中文/文稿.txt")), "abc");
+            for (const auto &bad : {sample("../file"), sample("a", 0x41), sample("a", 0x30),
+                                    sample("a").chopped(1)}) {
+                write(path, bad);
+                QVERIFY(fails([&]{ engine.open(path); }));
+            }
+        } catch (const Error &e) { QFAIL(qPrintable(e.message + " " + e.detail)); }
+    }
+    void eggBlocks() {
+        // One EGG member, four independently encoded blocks. No third-party archive.
+        QByteArray buf;
+        QDataStream out(&buf, QIODevice::WriteOnly);
+        out.setByteOrder(QDataStream::LittleEndian);
+        const quint32 end = 0x08e28222;
+        out << quint32(0x41474745) << quint16(0x0100) << quint32(7) << quint32(0) << end
+            << quint32(0x0a8590e3) << quint32(1) << quint64(10)
+            << quint32(0x0a8591ac) << quint8(0) << quint16(5);
+        out.writeRawData("a.txt", 5);
+        out << end;
+        auto block = [&](quint8 method, quint32 size, quint32 crc, QByteArray payload) {
+            out << quint32(0x02b50c13) << method << quint8(0) << size << quint32(payload.size()) << crc << end;
+            out.writeRawData(payload.constData(), payload.size());
+        };
+        block(0, 3, 0x352441c2, "abc");
+        block(1, 3, 0x0cc4e161, QByteArray::fromHex("4b494d0300"));
+        block(2, 1, 0x8cdc1683, QByteArray::fromHex(
+            "425a6839314159265359774bb01400000000800040200021184682ee48a70a120ee9760280"));
+        block(4, 3, 0x352441c2, QByteArray::fromHex("000000005d0000800000309888a44a8e9ffff6638000"));
+        out << end;
+        try {
+            const auto path = f("多块.egg");
+            write(path, buf);
+            const auto a = engine.open(path);
+            QCOMPARE(a.format, "egg");
+            QVERIFY(!a.editable());
+            QVERIFY(looksLikeArchive("a.egg"));
+            QCOMPARE(a.unpacked, 10);
+            QCOMPARE(engine.preview(a, "a.txt"), "abcdefxabc");
+            engine.test(a);
+            QCOMPARE(engine.extract(a, {f("egg-out"), {}}).written, 1);
+            QCOMPARE(bytes(f("egg-out/a.txt")), "abcdefxabc");
+            Engine cancelled;
+            bool stop = false;
+            cancelled.progress = [&](int p, const QString &) { if (p > 0) stop = true; };
+            cancelled.cancelled = [&]{ return stop; };
+            QVERIFY(fails([&]{ cancelled.extract(a, {f("stopped-egg"), {}}); }, Error::Cancelled));
+            QVERIFY(!QFileInfo::exists(f("stopped-egg")));
+            buf.replace("abc", "xyz");
+            write(path, buf);
+            const auto bad = engine.open(path);
+            QVERIFY(fails([&]{ engine.test(bad); }));
+            QVERIFY(fails([&]{ engine.preview(bad, "a.txt"); }));
+            QVERIFY(fails([&]{ engine.extract(bad, {f("egg-out"), {}, Conflict::Replace}); }));
+            QCOMPARE(bytes(f("egg-out/a.txt")), "abcdefxabc");
+        } catch (const Error &e) { QFAIL(qPrintable(e.message + " " + e.detail)); }
     }
     void force7z() {
         Engine external;

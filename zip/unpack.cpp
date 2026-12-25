@@ -190,7 +190,10 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
     if (a.nativeZip) {
         notify("正在并行解压 ZIP");
         detail::unpackZip(a, indices, stage.path(), *this);
-#ifdef Q_OS_WIN
+    } else if (a.alzip) {
+        notify("正在解压 " + a.name());
+        detail::processAlzip(a, *this, indices, stage.path());
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     } else if (a.nativeSeven && !forceExternal && !threads && password.isEmpty() && selected.isEmpty() &&
                detail::unpackSeven(a, stage.path(), *this)) {
         notify("正在核对文件列表");
@@ -209,7 +212,8 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
             detail::writeNames(names->filePath("selection.txt"), selected);
             args << "-i@" + names->filePath("selection.txt");
         }
-        args << "--" << a.source();
+        std::unique_ptr<QTemporaryDir> scratch;
+        args << "--" << detail::externalSource(a,scratch);
         command(args, password);
         notify("正在核对文件列表");
         verifyTree(a, indices, stage.path(), *this);

@@ -10,6 +10,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
+#include <QtEndian>
 #include <algorithm>
 #include <filesystem>
 #include <limits>
@@ -19,7 +20,7 @@
 
 namespace az {
 namespace {
-const QStringList extensions{"zip", "7z", "rar", "zipx", "tar", "gz", "tgz", "bz2", "tbz", "tbz2",
+const QStringList extensions{"zip", "7z", "rar", "alz", "egg", "zipx", "tar", "gz", "tgz", "bz2", "tbz", "tbz2",
     "xz", "txz", "zst", "tzst", "lzma", "lzh", "arj", "cab", "001", "iso", "wim", "esd", "dmg",
     "vhd", "vhdx", "vdi", "jar", "apk", "epub", "cbz", "cbr", "deb", "rpm", "xar", "cpio", "ar"};
 QString fullPath(const QString &s) { return QDir::cleanPath(QFileInfo(s).absoluteFilePath()); }
@@ -60,10 +61,15 @@ QString formatSize(qint64 n) {
     return QLocale::c().formattedDataSize(n, 2, QLocale::DataSizeTraditionalFormat);
 }
 QStringList packFormats() {
-    return {"zip", "7z", "zipx", "tar", "tgz", "tbz", "txz", "tar.gz", "tar.xz", "tar.bz2",
-            "gz", "bz2", "xz"};
+    QStringList result{"zip", "7z", "zipx", "tar", "tgz", "tbz", "txz", "tar.gz", "tar.xz", "tar.bz2",
+                       "gz", "bz2", "xz"};
+#ifdef Q_OS_WIN
+    result.append("exe");
+#endif
+    return result;
 }
 QString canonicalFormat(const QString &suffix) {
+    if (suffix=="exe") return "7z";
     if (suffix=="zipx") return "zip";
     if (suffix=="tgz") return "tar.gz";
     if (suffix=="tbz") return "tar.bz2";
@@ -77,10 +83,29 @@ bool rawStream(const QString &suffix) {
     return format=="gzip" || format=="bzip2" || format=="xz";
 }
 QString archiveFilter() {
-    return "压缩文件 (*." + extensions.join(" *.") + ");;所有文件 (*)";
+    return "压缩文件 (*." + extensions.join(" *.") + ");;自解压文件 (*.exe);;所有文件 (*)";
 }
 bool looksLikeArchive(const QString &name) {
-    return extensions.contains(QFileInfo(name).suffix().toLower());
+    const QFileInfo info(name);
+    const auto ext=info.suffix().toLower();
+    if (ext!="exe" || !info.isAbsolute()) return extensions.contains(ext);
+    // Dropping a normal executable must still offer to compress it. Check the
+    // 7z start header and its CRC before treating an EXE as an archive.
+    QFile file(name);
+    if (!file.open(QIODevice::ReadOnly) || file.read(2)!="MZ") return false;
+    const auto bytes=file.read(1024*1024);
+    static const auto signature=QByteArray::fromHex("377abcaf271c");
+    qsizetype pos=0;
+    while ((pos=bytes.indexOf(signature,pos))>=0 && pos+32<=bytes.size()) {
+        const auto *header=bytes.constData()+pos;
+        if (header[6]==0 && qFromLittleEndian<quint32>(header+8)==libdeflate_crc32(0,header+12,20)) {
+            const auto available=quint64(file.size()-2-pos-32);
+            const auto offset=qFromLittleEndian<quint64>(header+12);
+            if (offset<=available && qFromLittleEndian<quint64>(header+20)<=available-offset) return true;
+        }
+        pos+=signature.size();
+    }
+    return false;
 }
 QStringList compactSelection(QStringList input) {
     QSet<QString> all(input.cbegin(), input.cend());
@@ -142,6 +167,18 @@ void ensureDirectory(const QString &path) {
         dir = parent;
     }
     if (!QDir().mkpath(clean)) throw Error{"无法创建目标文件夹。", clean};
+}
+// Only external consumers (test, preview and selections) need a file path.
+QString externalSource(const Archive &a, std::unique_ptr<QTemporaryDir> &scratch) {
+    if (a.tarData.isNull()) return a.source();
+    scratch = std::make_unique<QTemporaryDir>();
+    if (!scratch->isValid()) throw Error{"无法创建 TAR 临时目录。",scratch->errorString()};
+    QFile file(scratch->filePath("inner.tar"));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
+        file.write(a.tarData)!=a.tarData.size() || !file.flush())
+        throw Error{"无法写入临时 TAR 文件。",file.errorString()};
+    file.close();
+    return file.fileName();
 }
 void unchanged(const Archive &a) {
     const QFileInfo f(a.path);
@@ -318,16 +355,16 @@ Archive Engine::list(const QString &file, const QString &password, int codepage)
     a.size = fi.size();
     a.modified = fi.lastModified();
     a.codepage = codepage;
-#ifdef Q_OS_WIN
+    if ((!forceExternal && !codepage && detail::readZip(a, *this)) || detail::readAlzip(a,*this)) {
+        detail::indexEntries(a);
+        return a;
+    }
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     if (!forceExternal && !codepage && password.isEmpty() && detail::readSeven(a, *this)) {
         detail::indexEntries(a);
         return a;
     }
 #endif
-    if (!forceExternal && !codepage && detail::readZip(a, *this)) {
-        detail::indexEntries(a);
-        return a;
-    }
     auto args = QStringList{"l", "-slt"} + detail::readFlags(codepage);
     args << "--" << a.path;
     const auto data = command(args, password);
@@ -418,14 +455,20 @@ Archive Engine::open(const QString &file, const QString &password, int codepage)
     static const QRegularExpression compressedTar(R"(\.(tar\.(gz|bz2|xz|zst|lzma)|tgz|txz|tbz2?|tzst)$)");
     if (a.files == 1 && compressedTar.match(lower).hasMatch() &&
         QStringList{"gzip", "xz", "bzip2", "zstd", "lzma"}.contains(a.format)) {
-        auto temp = std::make_shared<QTemporaryDir>();
-        if (!temp->isValid()) throw Error{"无法创建 TAR 临时目录。", temp->errorString()};
-        auto res = extract(a, {temp->path(), {}, Conflict::Skip}, password);
-        if (res.roots.size() != 1) throw Error{"无法确定内部 TAR 文件名。"};
-        auto inner = list(res.roots.constFirst(), password, 0);
-        if (inner.format != "tar") throw Error{"压缩内容不是 TAR 文件。"};
-        inner.cache = std::move(temp);
-        inner.inner = inner.path;
+        Archive inner;
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+        if (!detail::readTarMemory(a,inner,*this))
+#endif
+        {
+            auto temp = std::make_shared<QTemporaryDir>();
+            if (!temp->isValid()) throw Error{"无法创建 TAR 临时目录。", temp->errorString()};
+            auto res = extract(a, {temp->path(), {}, Conflict::Skip}, password);
+            if (res.roots.size() != 1) throw Error{"无法确定内部 TAR 文件名。"};
+            inner = list(res.roots.constFirst(), password, 0);
+            if (inner.format != "tar") throw Error{"压缩内容不是 TAR 文件。"};
+            inner.cache = std::move(temp);
+            inner.inner = inner.path;
+        }
         inner.modified = a.modified;
         inner.size = a.size;
         inner.path = a.path;
@@ -440,8 +483,16 @@ Archive Engine::open(const QString &file, const QString &password, int codepage)
 void Engine::test(const Archive &a, const QString &password) {
     detail::unchanged(a);
     notify("正在测试压缩包");
+    if (a.alzip) {
+        detail::processAlzip(a, *this);
+        detail::unchanged(a);
+        return;
+    }
     command({"t", "-mmt=on", "--", a.path}, password);
-    if (a.cache) command({"t", "--", a.inner}, password);
+    if (a.cache || !a.tarData.isNull()) {
+        std::unique_ptr<QTemporaryDir> scratch;
+        command({"t", "--", detail::externalSource(a,scratch)}, password);
+    }
 }
 QByteArray Engine::preview(const Archive &a, const QString &member, const QString &password) {
     detail::unchanged(a);
@@ -451,8 +502,10 @@ QByteArray Engine::preview(const Archive &a, const QString &member, const QStrin
     if (e.encrypted && password.isEmpty()) throw Error{"请输入压缩包密码。", {}, Error::Password};
     notify("正在读取 " + e.name());
     if (a.nativeZip) return detail::readMember(a, e);
+    if (a.alzip) return detail::processAlzip(a, *this, {a.index.value(member)}, {}, true);
     auto args = QStringList{"x", "-so", "-bso2", "-bse2"} + detail::readFlags(a.codepage);
-    args << "--" << a.source() << QDir::toNativeSeparators(member);
+    std::unique_ptr<QTemporaryDir> scratch;
+    args << "--" << detail::externalSource(a,scratch) << QDir::toNativeSeparators(member);
     auto data = command(args, password, {}, previewLimit);
     if (e.size >= 0 && data.size() != e.size) throw Error{"预览长度不符，请检查压缩包或文件名编码。", member};
     return data;
@@ -507,6 +560,10 @@ QString Engine::create(const Pack &s) {
     const auto output = fullPath(s.path);
     const QFileInfo dst(output);
     const bool split = s.volumeMiB > 0;
+    const bool selfExtracting=s.format=="exe";
+    if (selfExtracting && split) throw Error{"自解压文件不支持分卷，请改用 7Z。"};
+    if (selfExtracting && dst.suffix().compare("exe",Qt::CaseInsensitive)!=0)
+        throw Error{"自解压文件需要使用 .exe 扩展名。"};
     if (split && format != "zip" && format != "7z") throw Error{"分卷仅支持 ZIP、ZIPX 和 7Z。"};
     if (split && QFileInfo::exists(output + ".001")) throw Error{"分卷文件已存在。", output + ".001"};
     if (detail::linked(dst) || (dst.exists() && (!s.replace || !dst.isFile() || split)))
@@ -526,8 +583,16 @@ QString Engine::create(const Pack &s) {
     const QString listFile = temp.filePath("input.txt");
     detail::writeNames(listFile, inputs);
     const auto first = format.section('.', 0, 0);
-    const auto part = temp.filePath("archive." + first);
+    const auto part = temp.filePath("archive." + (selfExtracting?s.format:first));
     QStringList args{"a", "-t" + first, "-sse", s.threads > 0 ? "-mmt=" + QString::number(s.threads) : QString("-mmt=on")};
+    if (selfExtracting) {
+        const auto tool=executable();
+        if (tool.isEmpty()) throw Error{"未找到 7-Zip。"};
+        // Only the standard interactive extraction module bundled with 7-Zip.
+        const QFileInfo stub(QFileInfo(tool).dir(),"7z.sfx");
+        if (!stub.isFile()) throw Error{"缺少标准自解压模块 7z.sfx，请检查安装目录。"};
+        args << "-sfx" + QDir::toNativeSeparators(stub.absoluteFilePath());
+    }
     if (first != "tar") args << "-mx=" + QString::number(single ? std::max(1,s.level) : s.level);
     if (first == "zip") {
         if (s.utf8) args << "-mcu=on";
@@ -547,7 +612,7 @@ QString Engine::create(const Pack &s) {
     args << part << "@" + listFile;
     notify("正在压缩 " + dst.fileName());
     command(args, s.password);
-    const QString complete = temp.filePath("archive." + format);
+    const QString complete = selfExtracting?part:temp.filePath("archive." + format);
     if (!s.comment.isEmpty() && first == "zip" && !split) detail::setComment(complete, s.comment);
     if (first != format) {
         const auto t = format == "tar.gz" ? "gzip" : format == "tar.bz2" ? "bzip2" : "xz";

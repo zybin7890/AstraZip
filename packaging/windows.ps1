@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.1.0',
+    [string]$Version='1.2.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -48,6 +48,7 @@ if ($kind -ne 'zip') {
 }
 if ($kind -ne 'lyrics') {
     foreach ($f in '7z.exe','7z.dll') { Copy-BundleFile "$SevenZip\$f" }
+    if ($App -eq 'AstraZip') { Copy-BundleFile "$SevenZip\7z.sfx" }
     Copy-BundleFile "$SevenZip\License.txt" 'licenses\7-Zip'
 }
 Copy-BundleFile "$Qt\translations\qtbase_zh_CN.qm" 'translations'

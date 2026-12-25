@@ -269,9 +269,24 @@ void unpackZip(const Archive &a, const QList<int> &indices, const QString &desti
     // A single read-only mapping plus one reusable output buffer per worker.
     // Bound the sum of buffer capacities even for very uneven member sizes.
     const auto memory = std::min(workerMemory, qint64(std::max(1, engine.memoryMiB)) * 1024 * 1024);
-    const int count = std::min({std::max(QThread::idealThreadCount(), 1),
-                                engine.threads > 0 ? std::min(engine.threads, 32) : 10,
-                                int(files.size()), std::max(1, int(memory / largest))});
+    int count = std::min({std::max(QThread::idealThreadCount(), 1),
+                          engine.threads > 0 ? std::min(engine.threads, 32) : 10,
+                          int(files.size())});
+    // Allocate the largest entries first. With descending sizes, each worker's
+    // first item bounds its buffer, so we only need to budget the top N.
+    const bool uneven = largest * count > memory;
+    if (uneven) {
+        auto needed = [&](int i) {
+            const auto &e = a.entries.at(i);
+            return e.deflated ? std::max<qint64>(1, e.size) : qint64(0);
+        };
+        std::sort(files.begin(), files.end(), [&](int x, int y) { return needed(x) > needed(y); });
+        qint64 reserved = 0;
+        for (int i = 0; i < count; ++i) {
+            reserved += needed(files.at(i));
+            if (reserved > memory) { count = std::max(i, 1); break; }
+        }
+    }
     std::atomic<int> cursor{0};
     std::atomic<qint64> done{0};
     std::atomic_bool failed{false};
@@ -299,7 +314,8 @@ void unpackZip(const Archive &a, const QList<int> &indices, const QString &desti
                 {
                     if (e.deflated) {
                         if (!buffer || capacity < e.size) {
-                            capacity = std::min(largest, std::max(e.size, capacity * 2 + 65536));
+                            capacity = uneven ? std::max<qint64>(1, e.size) :
+                                std::min(largest, std::max(e.size, capacity * 2 + 65536));
                             buffer.reset();
                             buffer = std::make_unique_for_overwrite<char[]>(size_t(capacity));
                         }

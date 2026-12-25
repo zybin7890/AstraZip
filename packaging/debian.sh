@@ -7,7 +7,7 @@ umask 022
 
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 output=${1:-"$src/dist"}
-version=1.1.0
+version=1.2.0
 name=astrazip
 arch=$(dpkg --print-architecture)
 [[ $arch == amd64 ]] || { echo "This package targets amd64." >&2; exit 1; }

@@ -450,6 +450,35 @@ private slots:
         showSummary(window.get(),options,true,sample,temp.path(),"解压测试文件完成。",315);
         QVERIFY(seen);
     }
+#ifdef Q_OS_WIN
+    void createSelfExtracting() {
+        const auto target=temp.filePath("离线资料.exe");
+        bool seen=false;
+        auto prompt=onModal([&]{
+            auto *d=modal("packDialog"); if(!d)return;
+            auto *formats=d->findChild<QComboBox *>("packFormat");
+            auto *volumes=d->findChild<QComboBox *>("packVolume");
+            auto *name=d->findChild<QLineEdit *>("packPath");
+            formats->setCurrentIndex(formats->findData("7z"));
+            volumes->setCurrentIndex(1);
+            formats->setCurrentIndex(formats->findData("exe"));
+            QCOMPARE(volumes->currentIndex(),0);
+            QVERIFY(!volumes->isEnabled());
+            QVERIFY(name->text().endsWith(".exe"));
+            QVERIFY(d->findChild<QPushButton *>("packPassword")->isEnabled());
+            shot(d,"create-sfx");
+            name->setText(target);
+            seen=true;
+            QTest::mouseClick(d->findChild<QPushButton *>("packStart"),Qt::LeftButton);
+        });
+        window->launch({"--pack",fixture});
+        QVERIFY(seen);
+        QVERIFY(looksLikeArchive(target));
+        QCOMPARE(window->current().name(),QString("离线资料.exe"));
+        QCOMPARE(window->current().format,QString("7z"));
+        QVERIFY(!window->current().editable());
+    }
+#endif
     void cleanupTestCase(){window.reset();}
 };
 QTEST_MAIN(InterfaceTest)

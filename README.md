@@ -23,7 +23,9 @@
 
 常见的 ZIP 和 ZIP64 文件可并行解压，Windows 版对大文件使用内存映射。符合条件的 7Z 通过同目录的 7-Zip 动态库直接提取，其他格式按需调用 7-Zip。速度受归档结构、磁盘、系统缓存和文件数量影响。
 
-Debian 版使用系统的 7zip。解压部分 RAR 和 CBR 时还需要系统提供 7zip-rar。程序不写入 RAR 或 LZH，也不生成自解压 EXE。
+Debian 版使用系统的 7zip。解压部分 RAR 和 CBR 时还需要系统提供 7zip-rar。程序不写入 RAR 或 LZH。未加密的单卷、非固实 ALZ 和 EGG 支持多种压缩方法，具体限制见[格式表](zip/README.md)。
+
+Windows 创建归档时可选「EXE 自解压 (7Z)」。它使用标准的 7-Zip 自解压模块，收件人可以直接选择保存位置。此选项不支持分卷。
 
 ![启动画面](docs/welcome.png)
 
@@ -34,7 +36,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.1.0_amd64.deb
+sudo apt install ./astrazip_1.2.0_amd64.deb
 ```
 
 ## 许可

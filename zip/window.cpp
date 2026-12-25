@@ -862,39 +862,83 @@ void Window::find() {
 }
 void Window::repair() {
     QDialog dialog(this);
-    dialog.setWindowTitle("修复压缩文件");dialog.setMinimumWidth(530);
-    auto *form=new QFormLayout(&dialog);
+    dialog.setObjectName("repairDialog");
+    dialog.setWindowTitle("修复压缩文件");
+    dialog.setMinimumWidth(574);
+    auto *layout=new QVBoxLayout(&dialog);
+    layout->setContentsMargins(18,18,18,14);
+    layout->setSpacing(14);
+    auto *heading=new QHBoxLayout;
+    heading->setSpacing(12);
+    auto *badge=new QLabel;
+    badge->setPixmap(icon(Glyph::Tool,36,colors().accent).pixmap(QSize(36,36),dialog.devicePixelRatioF()));
+    auto *hint=new QLabel("从 ZIP 或 ZIP64 中找回通过校验的完整项目。\n仅支持未加密的单卷压缩包，压缩方法为存储或 Deflate。");
+    hint->setWordWrap(true);
+    heading->addWidget(badge);heading->addWidget(hint,1);
+    layout->addLayout(heading);
+
+    auto *form=new QFormLayout;
+    form->setVerticalSpacing(9);
+    form->setHorizontalSpacing(12);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     auto *src=new QLineEdit(ready()?native(archive.path):QString{}), *dst=new QLineEdit;
+    src->setObjectName("repairSource");dst->setObjectName("repairTarget");
+    src->setPlaceholderText("选择损坏的 ZIP 文件");
+    dst->setPlaceholderText("指定新文件名");
     auto *open=button("浏览..."),*save=button("浏览...");
     auto *top=new QHBoxLayout,*next=new QHBoxLayout;
+    top->setSpacing(8);next->setSpacing(8);
     top->addWidget(src,1);top->addWidget(open);
     next->addWidget(dst,1);next->addWidget(save);
-    form->addRow("要修复的文件",top);form->addRow("已修复的文件",next);
-    auto *hint=new QLabel("从完整的本地文件头重建 ZIP 目录。仅支持未加密、无数据描述符的 ZIP32。原压缩包将保留。");
-    hint->setWordWrap(true);form->addRow(hint);
-    auto *start=button("开始修复",true);form->addRow("",start);
+    form->addRow("要修复的文件",top);form->addRow("另存为",next);
+    layout->addLayout(form);
+
+    auto *status=new QLabel;
+    status->setWordWrap(true);
+    auto *start=button("开始修复",true),*cancel=button("取消");
+    start->setObjectName("startRepair");
+    start->setDefault(true);
+    auto *bottom=new QHBoxLayout;
+    bottom->setSpacing(9);start->setMinimumWidth(91);cancel->setMinimumWidth(76);
+    bottom->addWidget(status,1);bottom->addWidget(start);bottom->addWidget(cancel);
+    layout->addLayout(bottom);
+    auto check=[&]{
+        const QFileInfo in(QDir::fromNativeSeparators(src->text())),out(QDir::fromNativeSeparators(dst->text()));
+        const bool conflict=out.exists()||detail::linked(out);
+        start->setEnabled(in.isFile()&&!detail::linked(in)&&!conflict&&validPath(out.fileName()));
+        status->setText(conflict?"目标已存在，请更换文件名。":!dst->text().isEmpty()&&!validPath(out.fileName())?
+            "请输入有效的新文件名。":"原文件将保留。修复后将再次测试压缩包。");
+        status->setStyleSheet("color:"+QString(conflict?(colors().dark?"#ffa097":"#bf2920"):colors().subdued.name())+";");
+    };
     auto suggest=[&]{
-        if (src->text().isEmpty())return;
-        QFileInfo f(QDir::fromNativeSeparators(src->text()));
-        dst->setText(native(f.dir().filePath(f.completeBaseName()+"-repaired.zip")));
+        const QFileInfo file(QDir::fromNativeSeparators(src->text()));
+        if (file.isFile()) {
+            const auto base=file.dir().filePath(file.completeBaseName()+"-repaired");
+            QString name=base+".zip";
+            for (int i=2;i<=1000&&QFileInfo::exists(name);++i) name=base+QString(" (%1).zip").arg(i);
+            dst->setText(native(name));
+        }
+        check();
     };
     suggest();
     connect(src,&QLineEdit::textChanged,&dialog,suggest);
+    connect(dst,&QLineEdit::textChanged,&dialog,check);
     connect(open,&QPushButton::clicked,&dialog,[&]{
         auto path=QFileDialog::getOpenFileName(&dialog,"选择文件",{},"ZIP 文件 (*.zip);;所有文件 (*)");
         if(!path.isEmpty())src->setText(native(path));
     });
     connect(save,&QPushButton::clicked,&dialog,[&]{
-        auto path=QFileDialog::getSaveFileName(&dialog,"已修复的文件",dst->text(),"ZIP 文件 (*.zip)");
+        auto path=QFileDialog::getSaveFileName(&dialog,"另存为",dst->text(),"ZIP 文件 (*.zip)",nullptr,
+                                                QFileDialog::DontConfirmOverwrite);
         if(!path.isEmpty())dst->setText(native(path));
     });
     connect(start,&QPushButton::clicked,&dialog,&QDialog::accept);
+    connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
     if(dialog.exec()!=QDialog::Accepted)return;
     const auto source=QDir::fromNativeSeparators(src->text()),target=QDir::fromNativeSeparators(dst->text());
-    if(source.isEmpty()||target.isEmpty())return;
-    int count=0;
-    if(runJob(this,prefs,"修复压缩文件",[&](Engine &engine){count=engine.repair(source,target);})) {
-        showInfo(this,"修复已完成",QString("已恢复 %1 个项目，并通过压缩包测试。").arg(count));
+    RepairReport result;
+    if(runJob(this,prefs,"修复压缩文件",[&](Engine &engine){result=engine.repair(source,target);})) {
+        showInfo(this,"修复已完成",result.summary()+"\n\n已通过完整性测试，即将打开 "+QFileInfo(target).fileName()+"。");
         openFile(target);
     }
 }

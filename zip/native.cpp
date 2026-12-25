@@ -287,6 +287,15 @@ void unpackZip(const Archive &a, const QList<int> &indices, const QString &desti
             if (reserved > memory) { count = std::max(i, 1); break; }
         }
     }
+    // Windows serializes many simultaneous creates in one directory. Let
+    // workers claim short runs of nearby small files so they reach different
+    // directories. Keep several runs per worker for load balancing.
+    int batch = 1;
+#ifdef Q_OS_WIN
+    if (!uneven && count > 1 && folders.size() > 1 && files.size() >= count * 8 &&
+        std::all_of(files.cbegin(), files.cend(), [&](int i) { return a.entries.at(i).size <= 64 * 1024; }))
+        batch = std::min(64, int(files.size()) / (count * 4));
+#endif
     std::atomic<int> cursor{0};
     std::atomic<qint64> done{0};
     std::atomic_bool failed{false};
@@ -300,11 +309,15 @@ void unpackZip(const Archive &a, const QList<int> &indices, const QString &desti
             if (!codec) throw Error{"无法分配解压缓冲区。"};
             std::unique_ptr<char[]> buffer;
             qint64 capacity = 0;
+            int next = 0, end = 0;
             while (!failed.load(std::memory_order_relaxed)) {
-                const int pos = cursor.fetch_add(1, std::memory_order_relaxed);
-                if (pos >= files.size()) break;
+                if (next == end) {
+                    next = cursor.fetch_add(batch, std::memory_order_relaxed);
+                    if (next >= files.size()) break;
+                    end = std::min(next + batch, int(files.size()));
+                }
                 if (engine.cancelled && engine.cancelled()) throw Error{"已取消", {}, Error::Cancelled};
-                const auto &e = a.entries.at(files.at(pos));
+                const auto &e = a.entries.at(files.at(next++));
                 const void *data = map.data + e.dataOffset;
 #ifdef Q_OS_WIN
                 if (e.deflated && e.size >= 64 * 1024 * 1024) {

@@ -17,7 +17,8 @@ namespace az {
 enum class Glyph {
     Open, New, Extract, Test, View, Scan, Codepage, Add, Delete, Close, Up, Down, Arrow,
     Folder, File, Picture, Video, Music, Text, Zip, Tool, Info, Lock, Find, Computer, Desktop,
-    Back, Next, Copy, Save, Check, Pause, Stop, Star, Maximize, Rotate
+    Back, Next, Copy, Save, Check, Pause, Stop, Star, Maximize, Rotate,
+    Documents, Photos, Globe, Sliders
 };
 
 struct Colors {

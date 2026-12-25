@@ -498,10 +498,97 @@ private slots:
         const auto source=f("partial.zip"),destination=f("repaired.zip");
         write(source,raw);
         try {
-            QVERIFY(engine.repair(source,destination)>=a.files);
+            QVERIFY(engine.repair(source,destination).recovered>=a.files);
             QCOMPARE(bytes(source),raw);
             QCOMPARE(engine.preview(engine.open(destination),this->source),data);
             QVERIFY(fails([&]{engine.repair(source,destination);}));
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
+    void repairDescriptorsAndDamage() {
+        // Independent local records for "abc" (CRC32 352441C2), no central
+        // directory. Include every descriptor width and signature combination.
+        auto record=[](QByteArray name, bool wide=false, bool sig=true, bool deflate=false) {
+            const auto payload=deflate?QByteArray::fromHex("4b4c4a0600"):QByteArray("abc");
+            QByteArray raw;
+            QDataStream out(&raw,QIODevice::WriteOnly);
+            out.setByteOrder(QDataStream::LittleEndian);
+            out<<quint32(0x04034b50)<<quint16(wide?45:20)<<quint16(0x808)<<quint16(deflate?8:0)
+               <<quint32(0x5c410000)<<quint32(0)<<quint32(wide?UINT32_MAX:0)<<quint32(wide?UINT32_MAX:0)
+               <<quint16(name.size())<<quint16(wide?20:0);
+            out.writeRawData(name.data(),name.size());
+            if(wide)out<<quint16(1)<<quint16(16)<<quint64(0)<<quint64(0);
+            out.writeRawData(payload.data(),payload.size());
+            if(sig)out<<quint32(0x08074b50);
+            out<<quint32(0x352441c2);
+            if(wide)out<<quint64(payload.size())<<quint64(3);
+            else out<<quint32(payload.size())<<quint32(3);
+            return raw;
+        };
+        const auto src=f("损坏 64.zip"),out=f("独立结果.zip");
+        auto damaged=record("坏校验");
+        damaged[damaged.size()-12]^=1;
+        auto unsupported=record("其他方法");
+        unsupported[8]=12;
+        auto truncated=record("截断",true,true,true);
+        truncated.chop(5);
+        const auto raw=record("资料/A.txt")+damaged+record("资料/a.txt")+record("../outside")+
+            record("B.txt",false,false,true)+unsupported+record("C.txt",true,true,true)+
+            record("资料")+record("D.txt",true,false)+truncated;
+        write(src,raw);
+        try {
+            const auto report=engine.repair(src,out);
+            QCOMPARE(report.recovered,4);
+            QCOMPARE(report.skipped,6);
+            QCOMPARE(report.issues.size(),5);
+            QVERIFY(report.unknownTail);
+            QVERIFY(report.summary().contains("另有 1 项"));
+            QVERIFY(bytes(out).contains("PK\x06\x06"));
+            const auto a=engine.open(out);
+            QCOMPARE(a.files,4);
+            for(auto *name:{"资料/A.txt","B.txt","C.txt","D.txt"})
+                QCOMPARE(engine.preview(a,name),QByteArray("abc"));
+            QVERIFY(!QFileInfo::exists(f("outside")));
+            QCOMPARE(bytes(src),raw);
+            const auto existing=bytes(out);
+            QVERIFY(fails([&]{engine.repair(src,out);}));
+            QVERIFY(fails([&]{engine.repair(src,src);}));
+            QCOMPARE(bytes(src),raw);
+            QCOMPARE(bytes(out),existing);
+            auto secret=record("secret");
+            secret[6]|=1;
+            const auto rejected=f("不得新建.zip");
+            for(const auto &bad:{record("A")+secret,damaged,truncated,record("../unsafe")}) {
+                write(src,bad);
+                QVERIFY(fails([&]{engine.repair(src,rejected);}));
+                QVERIFY(!QFileInfo::exists(rejected));
+                QCOMPARE(bytes(src),bad);
+            }
+            auto stream=record("stream",true,true,true);
+            // The unseekable writer learned the final width only at the end.
+            stream.replace(18,8,QByteArray(8,'\0'));
+            stream.replace(28,2,QByteArray(2,'\0'));
+            stream.remove(36,20);
+            write(src,stream+"broken central directory");
+            const auto partial=engine.repair(src,f("unmarked-stream.zip"));
+            QCOMPARE(partial.recovered,1);
+            QCOMPARE(partial.skipped,0);
+            QVERIFY(partial.unknownTail);
+            QCOMPARE(engine.preview(engine.open(f("unmarked-stream.zip")),"stream"),QByteArray("abc"));
+            write(src,raw);
+            Engine stop;
+            bool cancelled=false;
+            stop.cancelled=[&]{return cancelled;};
+            stop.progress=[&](int percent,const QString &){if (percent>0)cancelled=true;};
+            QVERIFY(fails([&]{stop.repair(src,rejected);},Error::Cancelled));
+            QVERIFY(!QFileInfo::exists(rejected));
+            QCOMPARE(bytes(src),raw);
+            Engine late;
+            late.progress=[&](int percent,const QString &){
+                if (percent>=96 && !QFileInfo::exists(rejected)) write(rejected,"keep");
+            };
+            QVERIFY(fails([&]{late.repair(src,rejected);}));
+            QCOMPARE(bytes(rejected),QByteArray("keep"));
+            QCOMPARE(bytes(src),raw);
         } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
     }
     void conditionsOnSetup() {

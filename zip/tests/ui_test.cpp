@@ -7,6 +7,9 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFile>
+#include <QFileSystemModel>
+#include <QMessageBox>
+#include <QRadioButton>
 #include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
@@ -479,6 +482,158 @@ private slots:
         QVERIFY(!window->current().editable());
     }
 #endif
+    void repairArchive() {
+        const auto src=temp.filePath("尾部截断.zip"),out=temp.filePath("修复结果.zip");
+        Pack plan;
+        plan.path=temp.filePath("待修复原型.zip");
+        plan.inputs={fixture+"/资料/示例.txt"};
+        try {Engine().create(plan);}
+        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
+        QFile prototype(plan.path);
+        QVERIFY(prototype.open(QIODevice::ReadOnly));
+        auto data=prototype.readAll();
+        const auto central=data.indexOf("PK\x01\x02");
+        QVERIFY(central>0);
+        data=data.left(central)+"PK\x03\x04...";
+        QFile broken(src);
+        QVERIFY(broken.open(QIODevice::WriteOnly));
+        QCOMPARE(broken.write(data),data.size());
+        broken.close();
+        bool completed=false;
+        std::unique_ptr<QTimer> summary;
+        auto prompt=onModal([&]{
+            auto *d=modal("repairDialog");
+            QVERIFY(d);
+            auto *source=d->findChild<QLineEdit *>("repairSource");
+            auto *target=d->findChild<QLineEdit *>("repairTarget");
+            auto *go=d->findChild<QPushButton *>("startRepair");
+            QVERIFY(source&&target&&go);
+            source->setText(src);
+            QVERIFY(target->text().endsWith("-repaired.zip"));
+            target->setText(src);
+            QVERIFY(!go->isEnabled());
+            target->setText(plan.path);
+            QVERIFY(!go->isEnabled());
+            target->setText(out);
+            QVERIFY(go->isEnabled());
+            shot(d,"repair");
+            QTest::mouseClick(go,Qt::LeftButton);
+            summary=onModal([&]{
+                auto *result=QApplication::activeModalWidget();
+                QCOMPARE(result->windowTitle(),QString("修复已完成"));
+                const auto report=result->findChild<QLabel *>()->text();
+                QVERIFY(report.contains("已恢复 1 项，已跳过 1 项"));
+                QVERIFY(report.contains("截断"));
+                shot(result,"repair-result");
+                completed=true;
+                result->close();
+            });
+        });
+        window->findChild<QAction *>("act-repair")->trigger();
+        QVERIFY(completed);
+        QCOMPARE(window->current().name(),QString("修复结果.zip"));
+        QVERIFY(broken.open(QIODevice::ReadOnly));
+        QCOMPARE(broken.readAll(),data);
+        try {QCOMPARE(Engine().preview(window->current(),"示例.txt"),original);}
+        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
+    void compressionOptions() {
+        Options prefs(temp.filePath("compression.ini"));
+        SettingsDialog settings(window.get(),prefs,4);
+        settings.show();
+        QTRY_VERIFY(settings.isVisible());
+        auto *format=settings.findChild<QComboBox *>("opt-format");
+        auto *path=settings.findChild<QLineEdit *>("opt-packDirectory");
+        auto *more=settings.findChild<QCheckBox *>("opt-morePack");
+        QVERIFY(format&&path&&more);
+        format->setCurrentIndex(format->findData("7z"));
+        const auto base=temp.filePath("压缩目标");
+        path->setText(QDir::toNativeSeparators(base));
+        more->setChecked(false);
+        shot(&settings,"settings-pack");
+        QTest::mouseClick(settings.findChild<QPushButton *>("settingsOk"),Qt::LeftButton);
+        QCOMPARE(settings.result(),int(QDialog::Accepted));
+        QCOMPARE(prefs.get("format").toString(),QString("7z"));
+        QCOMPARE(prefs.get("packDirectory").toString(),base);
+        PackDialog dialog(window.get(),prefs,{fixture});
+        dialog.show();
+        QTRY_VERIFY(dialog.isVisible());
+        auto *show=dialog.findChild<QCheckBox *>("packMore");
+        auto *remove=dialog.findChild<QCheckBox *>("packDiscard");
+        auto *verify=dialog.findChild<QCheckBox *>("packVerify");
+        auto *each=dialog.findChild<QCheckBox *>("packEach");
+        auto *levels=dialog.findChild<QComboBox *>("packLevel");
+        auto *formats=dialog.findChild<QComboBox *>("packFormat");
+        QVERIFY(show&&remove&&verify&&each&&levels&&formats);
+        QCOMPARE(formats->currentData().toString(),QString("7z"));
+        QVERIFY(!show->isChecked() && !levels->isVisible());
+        show->setChecked(true);
+        QVERIFY(levels->isVisible());
+        levels->setCurrentIndex(0);
+        formats->setCurrentIndex(formats->findData("tgz"));
+        QCOMPARE(levels->currentIndex(),1);
+        QVERIFY(!(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled));
+        formats->setCurrentIndex(formats->findData("7z"));
+        QVERIFY(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled);
+        remove->setChecked(true);each->setChecked(true);
+        QVERIFY(verify->isChecked() && !verify->isEnabled());
+        show->setChecked(false);
+        QVERIFY(!remove->isChecked() && !each->isChecked());
+        QVERIFY(verify->isEnabled());
+        QTest::mouseClick(dialog.findChild<QPushButton *>("packStart"),Qt::LeftButton);
+        QCOMPARE(dialog.result(),int(QDialog::Accepted));
+        QCOMPARE(dialog.plans.size(),1);
+        QCOMPARE(dialog.plans.first().path,base+"/项目.7z");
+        QVERIFY(!dialog.recycle);
+    }
+    void extractActions() {
+        Options prefs(temp.filePath("extraction.ini"));
+        Archive a;
+        try {a=Engine().open(sample);}
+        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
+        ExtractDialog dialog(window.get(),prefs,a,{"项目/资料/示例.txt"});
+        dialog.show();
+        dialog.activateWindow();
+        QTRY_VERIFY(dialog.isActiveWindow());
+        auto *all=dialog.findChild<QRadioButton *>("extractAll");
+        auto *tree=dialog.findChild<QTreeView *>("extractTree");
+        auto *destination=dialog.findChild<QComboBox *>("extractPath");
+        auto *after=dialog.findChild<QComboBox *>("extractAfter");
+        auto *enable=dialog.findChild<QCheckBox *>("extractAfterEnabled");
+        auto *go=dialog.findChild<QPushButton *>("extractStart");
+        QVERIFY(all&&tree&&destination&&after&&enable&&go);
+        QVERIFY(!all->isChecked());
+        QCOMPARE(after->currentIndex(),1);
+        QVERIFY(!(after->model()->index(0,0).flags()&Qt::ItemIsEnabled));
+        QVERIFY(!(after->model()->index(2,0).flags()&Qt::ItemIsEnabled));
+        all->setChecked(true);
+        QVERIFY(after->model()->index(0,0).flags()&Qt::ItemIsEnabled);
+        tree->setFocus();
+        QTRY_VERIFY(tree->hasFocus()&&tree->currentIndex().isValid());
+        const auto initial=tree->currentIndex();
+        QTest::keyClick(tree,Qt::Key_Up);
+        QTRY_VERIFY(tree->currentIndex()!=initial);
+        const auto expected=tree->currentIndex().data(QFileSystemModel::FilePathRole).toString();
+        QCOMPARE(QDir::fromNativeSeparators(destination->currentText()),expected);
+        destination->setEditText(temp.filePath("仅选择目标"));
+        enable->setChecked(true);
+        after->setCurrentIndex(2);
+        bool declined=false;
+        auto confirm=onModal([&]{
+            auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            QVERIFY(box);
+            declined=true;
+            box->reject();
+        });
+        QTest::mouseClick(go,Qt::LeftButton);
+        QVERIFY(declined&&dialog.isVisible());
+        enable->setChecked(false);
+        QTest::mouseClick(go,Qt::LeftButton);
+        QCOMPARE(dialog.result(),int(QDialog::Accepted));
+        QVERIFY(!dialog.recycle&&!dialog.quit);
+        QVERIFY(dialog.request.selection.isEmpty());
+        QVERIFY(QFileInfo::exists(sample));
+    }
     void cleanupTestCase(){window.reset();}
 };
 QTEST_MAIN(InterfaceTest)

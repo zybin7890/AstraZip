@@ -50,7 +50,8 @@ int commandLine(const QStringList &args) {
     const auto help = QStringLiteral(
         "AstraZip [--engine auto|7z] [--conflict rename|skip|replace] [--password-stdin] "
         "[--level 0..9] [--volume-mib N] --extract-to DIR ARCHIVE [MEMBER...] | "
-        "--list ARCHIVE | --test ARCHIVE | --create OUTPUT INPUT... | --hash FILE");
+        "--list ARCHIVE | --test ARCHIVE | --create OUTPUT INPUT... | --hash FILE | "
+        "--repair-to NEWFILE DAMAGEDZIP");
     try {
         if (args == QStringList{"--help"}) return result({
             {"ok", true}, {"usage", help},
@@ -101,6 +102,13 @@ int commandLine(const QStringList &args) {
                 if (fmt.size()>pack.format.size() && pack.path.endsWith("." + fmt, Qt::CaseInsensitive)) pack.format = fmt;
             out["path"] = engine.create(pack);
             out["engine"] = "7z";
+        } else if (op == "--repair-to" && rest.size() == 2) {
+            const auto report = engine.repair(rest[1],rest[0]);
+            out["path"] = rest[0];
+            out["recovered"] = report.recovered;
+            out["skipped"] = report.skipped;
+            out["unknownTail"] = report.unknownTail;
+            out["issues"] = QJsonArray::fromStringList(report.issues);
         } else if (op == "--hash" && rest.size() == 1) {
             const auto d = engine.hash(rest.first());
             out["sha256"] = d.sha256;

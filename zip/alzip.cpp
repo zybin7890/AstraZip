@@ -430,6 +430,14 @@ struct Decoder {
 };
 } // namespace
 
+// ZIP repair checks the same two block types before admitting a local record.
+// No stream bytes are ever materialized under a name supplied by the archive.
+void verifyZipPayload(QByteArrayView payload, bool deflated, qint64 size, quint32 crc,
+                      const QString &name, const Engine &engine) {
+    Decoder reader{payload, engine, size};
+    reader.unpack({deflated ? Index::Deflate : Index::Store, crc, size, payload.size(), 0}, name, nullptr);
+}
+
 bool readAlzip(Archive &a, const Engine &engine) {
     QFile source(a.path);
     if (!source.open(QIODevice::ReadOnly)) return false;

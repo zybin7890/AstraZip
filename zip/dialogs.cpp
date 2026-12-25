@@ -30,6 +30,7 @@
 #include <QShortcut>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QStandardItemModel>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -106,7 +107,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     compact(this);
     auto *layout=new QVBoxLayout(this);
     layout->setContentsMargins(11,11,11,9);
-    layout->setSpacing(8);
+    layout->setSpacing(9);
     layout->addWidget(heading(convert?"转换压缩格式":"添加文件到压缩文件"));
     sources=new QTreeWidget;
     sources->setObjectName("packSources");
@@ -118,10 +119,28 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     sources->setSelectionMode(QAbstractItemView::ExtendedSelection);
     sources->setUniformRowHeights(true);
     sources->setMinimumHeight(90);
-    sources->header()->setFixedHeight(21);
+    sources->header()->setFixedHeight(22);
+    sources->setStyleSheet(
+        "QTreeWidget#packSources{border-radius:7px;padding:1px;}"
+        "QHeaderView{border:0;background:transparent;}"
+        "QHeaderView::section:first{border-top-left-radius:5px;}"
+        "QHeaderView::section:last{border-top-right-radius:5px;border-right:0;}");
+    sources->setToolTip("可直接拖入文件或文件夹。使用 Delete 从列表中移除已选项目。");
     layout->addWidget(sources,1);
     auto *sourceRow=new QHBoxLayout;
     sourceRow->setSpacing(12);
+    auto *count=new QLabel;
+    count->setObjectName("muted");
+    auto refresh=[this,count] {
+        const auto total=sources->topLevelItemCount();
+        const auto selected=sources->selectedItems().size();
+        count->setText(!total?QString():selected?QString("已选 %1 项，共 %2 项").arg(selected).arg(total):
+                                              QString("共 %1 项").arg(total));
+    };
+    connect(sources->model(),&QAbstractItemModel::rowsInserted,this,refresh);
+    connect(sources->model(),&QAbstractItemModel::rowsRemoved,this,refresh);
+    connect(sources,&QTreeWidget::itemSelectionChanged,this,refresh);
+    sourceRow->addWidget(count);
     sourceRow->addStretch();
     auto *add=button("添加(&A)");
     add->setObjectName("addInput");
@@ -138,6 +157,9 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
         if (!customName) updateName(false);
     });
     if (!convert) {
+        auto *insert=new QShortcut(QKeySequence(Qt::Key_Insert),this);
+        insert->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(insert,&QShortcut::activated,add,&QPushButton::click);
         auto *erase=new QShortcut(QKeySequence(Qt::Key_Delete),sources);
         erase->setContext(Qt::WidgetWithChildrenShortcut);
         connect(erase,&QShortcut::activated,remove,&QPushButton::click);
@@ -145,7 +167,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     layout->addWidget(line());
     layout->addWidget(heading("压缩文件设置"));
     auto *grid=new QGridLayout;
-    grid->setHorizontalSpacing(12);grid->setVerticalSpacing(8);
+    grid->setHorizontalSpacing(12);grid->setVerticalSpacing(9);
     grid->setColumnMinimumWidth(0,120);
     grid->setColumnMinimumWidth(1,148);
     grid->setColumnStretch(3,1);
@@ -186,18 +208,18 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     layout->addLayout(grid);
     auto *checks=new QWidget;
     auto *checkRow=new QHBoxLayout(checks);
-    checkRow->setContentsMargins(0,2,0,2);checkRow->setSpacing(18);
-    verify=new QCheckBox("测试压缩文件(&T)");
+    checkRow->setContentsMargins(0,3,0,3);checkRow->setSpacing(22);
+    verify=new QCheckBox("测试压缩文件(&T)");verify->setObjectName("packVerify");
     verify->setChecked(prefs.enabled("verify",true));
-    discard=new QCheckBox("压缩后删除原始文件");
-    each=new QCheckBox("把每个文件/文件夹添加到独立的压缩文件");
+    discard=new QCheckBox("压缩后删除原始文件");discard->setObjectName("packDiscard");
+    each=new QCheckBox("把每个文件/文件夹添加到独立的压缩文件");each->setObjectName("packEach");
     discard->setVisible(!convert);each->setVisible(!convert);
     checkRow->addWidget(verify);checkRow->addWidget(discard);checkRow->addWidget(each);checkRow->addStretch();
     layout->addWidget(checks);
     layout->addWidget(line());
     auto *bottom=new QHBoxLayout;
     bottom->setSpacing(12);
-    more=new QCheckBox("更多选项...");
+    more=new QCheckBox("更多选项...");more->setObjectName("packMore");
     bottom->addWidget(more);bottom->addStretch();
     auto *start=button("开始(&S)");
     auto *cancel=button("取消");
@@ -208,7 +230,11 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     layout->addLayout(bottom);
     connect(more,&QCheckBox::toggled,this,[=,this](bool yes){
         for (auto *w : QList<QWidget *>{volLabel,levelLabel,volumes,levels,advanced,checks})w->setVisible(yes);
-        options.set("morePack",yes);
+        if (!yes) {
+            // A destructive or per-input action must never remain hidden.
+            discard->setChecked(false);
+            each->setChecked(false);
+        }
     });
     const bool expand=prefs.enabled("morePack",true);
     more->setChecked(true);
@@ -274,7 +300,9 @@ void PackDialog::addFiles(const QStringList &paths) {
 void PackDialog::updateName(bool keepStem) {
     const auto fmt=format->currentData().toString();
     const bool canPassword=canonicalFormat(fmt)=="zip"||canonicalFormat(fmt)=="7z";
-    if (!canPassword && fmt!="tar" && levels->currentIndex()==0) levels->setCurrentIndex(1);
+    const bool canStore=canPassword||fmt=="tar";
+    if (!canStore && levels->currentIndex()==0) levels->setCurrentIndex(1);
+    if (auto *model=qobject_cast<QStandardItemModel *>(levels->model())) model->item(0)->setEnabled(canStore);
     levels->setToolTip(canPassword || fmt=="tar" ? "" : "流式压缩最低使用快速压缩等级。");
     password->setEnabled(canPassword);
     volumes->setEnabled(canPassword && fmt!="exe");
@@ -327,7 +355,10 @@ void PackDialog::advancedSettings() {
     form->addRow("",hidden);form->setRowVisible(hidden,!zip);
     form->addRow("",solid);form->setRowVisible(solid,!zip);
     form->addRow("文件说明",comment);form->setRowVisible(comment,zip);
-    comment->setEnabled(volumes->currentIndex()==0);
+    const bool split=volumes->isEnabled() && volumes->currentText().trimmed()!="不分卷" &&
+                     !volumes->currentText().trimmed().isEmpty();
+    comment->setEnabled(!split || !settings.comment.isEmpty());
+    if (split) comment->setPlaceholderText("分卷压缩不支持添加注释。");
     auto *buttons=new QHBoxLayout;
     auto *ok=button("确定"),*cancel=button("取消");
     buttons->addStretch();buttons->addWidget(ok);buttons->addWidget(cancel);
@@ -364,7 +395,7 @@ void PackDialog::accept() {
         qint64 n=match.captured(1).toLongLong();
         if (!match.hasMatch() || n<1 || n>1048576) {report(this,windowTitle(),"请输入有效分卷大小，如 100 MB。");return;}
         settings.volumeMiB=int(n)*(match.captured(2)=="G"?1024:1);
-        if (!settings.comment.isEmpty()) {report(this,windowTitle(),"添加注释时请关闭分卷。");return;}
+        if (canonicalFormat(settings.format)=="zip" && !settings.comment.isEmpty()) {report(this,windowTitle(),"添加注释时请关闭分卷。");return;}
     }
     settings.inputs.clear();
     for(int i=0;i<sources->topLevelItemCount();++i)
@@ -398,6 +429,7 @@ void PackDialog::accept() {
     }
     recycle=discard->isChecked();
     if (recycle && !confirm(this,"删除原始文件","压缩成功并通过测试后，将原始文件和文件夹移至回收站。","继续")) return;
+    options.set("morePack",more->isChecked());
     options.set("format",settings.format);
     options.set("level",levels->currentIndex());
     options.set("verify",settings.verify);
@@ -442,24 +474,29 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     browse->setSpacing(12);
     auto *side=new QFrame;
     side->setObjectName("locations");
-    side->setStyleSheet("QFrame#locations{background:"+colors().field.name()+";}");
+    side->setStyleSheet(
+        "QFrame#locations{background:"+colors().field.name()+";border:1px solid "+colors().line.name()+";border-radius:7px;}"
+        "QToolButton{border-radius:6px;padding:4px 2px;}"
+        "QToolButton:focus{border:1px solid "+colors().accent.name()+";}");
     auto *bar=new QVBoxLayout(side);
-    bar->setContentsMargins(2,1,2,1);bar->setSpacing(0);
+    bar->setContentsMargins(4,6,4,6);bar->setSpacing(2);
     side->setFixedWidth(100);
     auto place=[&](Glyph g,QString title,QStandardPaths::StandardLocation location,bool computer=false) {
         auto *key=new QToolButton;
         key->setIcon(icon(g,22,colors().accent));key->setIconSize({22,22});key->setText(title);
         key->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);key->setAutoRaise(true);
-        key->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);key->setMaximumHeight(72);
+        key->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);key->setMaximumHeight(70);
+        key->setMinimumHeight(48);
+        key->setToolTip(computer?"显示所有驱动器":native(QStandardPaths::writableLocation(location)));
         connect(key,&QToolButton::clicked,this,[this,location,computer] {
             if (computer) {paths->collapseAll();paths->scrollToTop();paths->setFocus();}
             else choosePath(QStandardPaths::writableLocation(location));
         });
-        bar->addWidget(key);
+        bar->addWidget(key,1);
     };
     place(Glyph::Desktop,"桌面",QStandardPaths::DesktopLocation);
-    place(Glyph::Folder,"我的文档",QStandardPaths::DocumentsLocation);
-    place(Glyph::Picture,"我的图片",QStandardPaths::PicturesLocation);
+    place(Glyph::Documents,"我的文档",QStandardPaths::DocumentsLocation);
+    place(Glyph::Photos,"我的图片",QStandardPaths::PicturesLocation);
     place(Glyph::Computer,"我的电脑",QStandardPaths::HomeLocation,true);
     bar->addStretch();
     browse->addWidget(side);
@@ -479,7 +516,12 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     paths->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     paths->header()->setStretchLastSection(false);
     paths->header()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
-    paths->setStyleSheet("QTreeView::item{min-height:19px;padding:0px;}");
+    paths->setStyleSheet(
+        "QTreeView#extractTree{border-radius:7px;padding:2px;}"
+        "QTreeView::item{min-height:19px;padding:0px;}"
+        "QTreeView::item:selected{background:"+colors().hover.name()+";border-radius:3px;}"
+        "QTreeView::branch:selected{background:"+colors().hover.name()+";}"
+        "QTreeView::corner{background:transparent;}");
     browse->addWidget(paths,1);
     layout->addLayout(browse,1);
     layout->addWidget(line());
@@ -493,7 +535,7 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     all->setChecked(request.selection.isEmpty());
     selected->setChecked(!request.selection.isEmpty());
     auto *child=button("新建文件夹(&N)");
-    choices->setSpacing(12);choices->addWidget(which);choices->addWidget(all);choices->addSpacing(44);
+    choices->setSpacing(12);choices->addWidget(which);choices->addWidget(all);choices->addSpacing(56);
     choices->addWidget(selected);choices->addStretch();choices->addWidget(child);
     layout->addLayout(choices);
     layout->addWidget(line());
@@ -502,22 +544,39 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     named=new QCheckBox("解压到选定文件夹下与压缩包同名的文件夹(&E)");
     named->setObjectName("extractNamed");
     named->setChecked(prefs.enabled("named",true));
-    remember=new QCheckBox("记住设置(&R)");
+    remember=new QCheckBox("记住设置(&R)");remember->setObjectName("extractRemember");
     remember->setChecked(prefs.enabled("rememberExtract"));
-    afterEnabled=new QCheckBox("解压成功后：");
-    after=new ComboBox;
+    afterEnabled=new QCheckBox("解压成功后：");afterEnabled->setObjectName("extractAfterEnabled");
+    after=new ComboBox;after->setObjectName("extractAfter");
     after->addItems({"删除压缩文件","退出程序","删除压缩文件并退出"});
-    after->setCurrentIndex(nested?1:prefs.number("after",0));
+    after->setCurrentIndex(std::clamp(prefs.number("after",0),0,2));
     afterEnabled->setChecked(!nested&&prefs.enabled("afterEnabled"));
     after->setEnabled(afterEnabled->isChecked());
     connect(afterEnabled,&QCheckBox::toggled,after,&QComboBox::setEnabled);
+    auto updateActions=[this] {
+        const bool canRemove=!nested && archive.volumes==1 && !selected->isChecked();
+        if (auto *model=qobject_cast<QStandardItemModel *>(after->model())) {
+            for (int row:{0,2}) model->item(row)->setEnabled(canRemove);
+        }
+        if (!canRemove && after->currentIndex()!=1) {
+            afterEnabled->setChecked(false);
+            after->setCurrentIndex(1);
+        }
+        after->setToolTip(canRemove?"删除压缩文件前会请求确认。":"选定解压、嵌套压缩包或分卷解压时保留原压缩包。");
+    };
+    connect(selected,&QRadioButton::toggled,this,updateActions);
+    updateActions();
     auto *ok=button("确定"),*cancel=button("取消");
     ok->setObjectName("extractStart");ok->setDefault(true);
     for(auto *b:{ok,cancel}) b->setFixedSize(80,32);
-    lower->addWidget(named,0,0,1,3);lower->addWidget(remember,0,3);
+    lower->addWidget(named,0,0,1,2);lower->addWidget(remember,0,2,1,2,Qt::AlignRight);
+    lower->setColumnMinimumWidth(0,100);lower->setContentsMargins(0,0,14,0);
     lower->addWidget(afterEnabled,1,0);lower->addWidget(after,1,1);lower->setColumnStretch(1,1);
     lower->addWidget(ok,1,2);lower->addWidget(cancel,1,3);
     layout->addLayout(lower);
+    connect(paths->selectionModel(),&QItemSelectionModel::currentChanged,this,[this](const QModelIndex &idx) {
+        if (idx.isValid() && paths->hasFocus()) folder->setEditText(native(fs->filePath(idx)));
+    });
     connect(paths,&QTreeView::clicked,this,[this](auto idx) {folder->setEditText(native(fs->filePath(idx)));});
     connect(paths,&QTreeView::doubleClicked,this,[this](auto idx) {choosePath(fs->filePath(idx));});
     connect(folder,&QComboBox::textActivated,this,[this](auto text){choosePath(qtPath(text));});
@@ -538,6 +597,10 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     choosePath(prefs.enabled("rememberExtract")&&!folder->currentText().isEmpty()?
                qtPath(folder->currentText()):nested?outerDirectory:QFileInfo(a.path).absolutePath());
     folder->setFocus();
+    QTimer::singleShot(0,this,[this]{
+        folder->lineEdit()->setCursorPosition(0);
+        folder->lineEdit()->deselect();
+    });
 }
 void ExtractDialog::choosePath(const QString &path) {
     folder->setEditText(native(path));
@@ -556,20 +619,23 @@ void ExtractDialog::accept() {
     auto path=qtPath(folder->currentText());
     if (path.isEmpty() || !QDir::isAbsolutePath(path)) {report(this,windowTitle(),"请选择完整的目标路径。");return;}
     if (afterEnabled->isChecked()) {
-        recycle=after->currentIndex()!=1;
-        quit=after->currentIndex()!=0;
-        if (recycle && (nested || selected->isChecked() || archive.volumes>1)) {
+        const bool remove=after->currentIndex()!=1;
+        if (remove && (nested || selected->isChecked() || archive.volumes>1)) {
             report(this,windowTitle(),"选定解压、嵌套压缩文件或分卷文件不能在解压后自动删除。");
             return;
         }
-        if (recycle && !confirm(this,windowTitle(),"解压全部文件成功后，将原压缩文件移至回收站。","继续")) return;
+        if (remove && !confirm(this,windowTitle(),"解压全部文件成功后，将原压缩文件移至回收站。","继续")) return;
     }
+    recycle=afterEnabled->isChecked() && after->currentIndex()!=1;
+    quit=afterEnabled->isChecked() && after->currentIndex()!=0;
     request.destination=named->isChecked()?QDir(path).filePath(archive.stem()):path;
     if (!selected->isChecked())request.selection.clear();
     options.set("rememberExtract",remember->isChecked());
     options.set("named",remember->isChecked()?named->isChecked():true);
-    options.set("afterEnabled",remember->isChecked()&&afterEnabled->isChecked());
-    options.set("after",after->currentIndex());
+    if (!nested && !selected->isChecked() && archive.volumes==1) {
+        options.set("afterEnabled",remember->isChecked()&&afterEnabled->isChecked());
+        options.set("after",after->currentIndex());
+    } else if (!remember->isChecked()) options.set("afterEnabled",false);
     if (options.enabled("history",true)) {
         auto list=options.get("destinations").toStringList();
         list.removeAll(native(path));list.prepend(native(path));options.set("destinations",list.mid(0,10));

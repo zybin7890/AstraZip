@@ -34,20 +34,28 @@ SettingsDialog::SettingsDialog(QWidget *parent,Options &options,int initialPage)
     auto *menu=new QListWidget;
     menu->setObjectName("settingsNav");
     menu->setFixedWidth(145);
+    menu->setSpacing(1);
     menu->setStyleSheet("QListWidget{border:0;background:transparent;}"
-        "QListWidget::item{height:32px;padding-left:5px;border-radius:5px;}"
+        "QListWidget::item{height:32px;padding-left:5px;border-radius:6px;}"
+        "QListWidget::item:hover:!selected{background:"+colors().raised.name()+";}"
         "QListWidget::item:selected{background:"+colors().hover.name()+";color:"+colors().text.name()+";}");
     menu->setIconSize({18,18});
     const QStringList captions{"常规","文件关联","上下文菜单","解压","压缩","查看","安全","高级"};
-    const QList<Glyph> symbols{Glyph::Tool,Glyph::Copy,Glyph::Find,Glyph::Extract,Glyph::Zip,Glyph::View,Glyph::Scan,Glyph::Test};
+    const QList<Glyph> symbols{Glyph::Tool,Glyph::Copy,Glyph::Find,Glyph::Extract,Glyph::Zip,Glyph::View,Glyph::Scan,Glyph::Sliders};
     for(int i=0;i<captions.size();++i)
-        new QListWidgetItem(icon(symbols.at(i),18,colors().subdued),"  "+captions.at(i),menu);
-    auto *language=new QLabel("语言    简体中文");
-    language->setContentsMargins(8,6,0,6);
-    language->setObjectName("muted");
+        new QListWidgetItem(icon(symbols.at(i),18,colors().subdued),captions.at(i),menu);
+    auto *language=new QHBoxLayout;
+    language->setContentsMargins(6,6,4,7);
+    auto *globe=new QLabel;
+    globe->setPixmap(icon(Glyph::Globe,18,colors().subdued).pixmap(QSize(18,18),devicePixelRatioF()));
+    auto *locale=new QLabel("简体中文");
+    locale->setObjectName("muted");
+    language->addWidget(globe);language->addWidget(new QLabel("语言"));
+    language->addStretch();language->addWidget(locale);
     auto *reset=button("重置"),*ok=button("确定");
     ok->setObjectName("settingsOk");ok->setDefault(true);
-    nav->addWidget(menu,1);nav->addWidget(language);nav->addWidget(reset);nav->addWidget(ok);
+    reset->setMinimumHeight(31);ok->setMinimumHeight(31);
+    nav->addWidget(menu,1);nav->addLayout(language);nav->addWidget(reset);nav->addWidget(ok);
     layout->addLayout(nav);
     pages=new QStackedWidget;
     pages->setObjectName("settingsPages");
@@ -75,10 +83,10 @@ void SettingsDialog::initialize() {
         layout=new QVBoxLayout(content);
         layout->setAlignment(Qt::AlignTop);
         layout->setSpacing(2);
-        layout->setContentsMargins(2,6,28,10);
+        layout->setContentsMargins(2,6,32,10);
         auto *header=new QLabel(title);
         auto font=header->font();font.setBold(true);header->setFont(font);
-        layout->addWidget(header);layout->addSpacing(6);
+        layout->addWidget(header);layout->addSpacing(9);
         auto *rule=new QFrame;
         rule->setObjectName("line");rule->setFixedHeight(1);
         layout->addWidget(rule);layout->addSpacing(7);
@@ -95,11 +103,13 @@ void SettingsDialog::initialize() {
         auto *label=new QLabel(text);label->setWordWrap(true);label->setObjectName("muted");
         label->setContentsMargins(8,5,12,8);layout->addWidget(label);
     };
-    auto control=[&](QString title,QWidget *widget) {
+    auto control=[&](QString title,QWidget *widget,QWidget *action=nullptr) {
         auto *line=new QHBoxLayout;
         line->setContentsMargins(8,3,0,3);
         auto *label=new QLabel(title);label->setMinimumWidth(142);
-        line->addWidget(label);line->addWidget(widget);line->addStretch();
+        label->setBuddy(widget);
+        line->addWidget(label);line->addWidget(widget,action?1:0);
+        if(action)line->addWidget(action);else line->addStretch();
         layout->addLayout(line);
     };
     auto combo=[&](QString key,QString title,QStringList items,int fallback) {
@@ -165,17 +175,19 @@ void SettingsDialog::initialize() {
     check("openFolder","解压后打开文件夹");
     check("stayExtract","解压后不要关闭进度窗口");
     check("smartSingle","智能解压时，如仅有单个文件，将其解压到一个新文件夹");
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     check("parallel","启用 ZIP 并行解压和 7Z 本地解压加速",true);
 #else
     check("parallel","对支持的 ZIP 文件使用并行解压",true);
 #endif
     auto *memory=new SpinBox;
+    memory->setObjectName("opt-memory");
     memory->setRange(32,384);memory->setSingleStep(32);memory->setSuffix(" MB");
     memory->setValue(std::clamp(prefs.number("memory",384),32,384));
     control("并行解压缓冲区上限",memory);
     changes.append([this,memory]{prefs.set("memory",memory->value());});
     auto *threads=new SpinBox;
+    threads->setObjectName("opt-threads");
     threads->setRange(0,32);threads->setSpecialValueText("自动");
     threads->setValue(prefs.number("threads"));control("CPU 线程数",threads);
     changes.append([this,threads]{prefs.set("threads",threads->value());});
@@ -189,16 +201,24 @@ void SettingsDialog::initialize() {
     check("ntfsTime","创建 ZIP 文件时保存 NTFS 时间戳信息",true);
     check("stayPack","压缩完成后不要关闭进度窗口");
     check("verify","压缩后测试压缩文件",true);
+    auto *format=new ComboBox;
+    format->setMinimumWidth(176);format->setObjectName("opt-format");
+    for(const auto &suffix:packFormats())
+        format->addItem(suffix=="exe"?QStringLiteral("EXE  自解压 (7Z)"):suffix.toUpper(),suffix);
+    format->setCurrentIndex(std::max(0,format->findData(prefs.get("format","zip"))));
+    control("默认压缩格式",format);
+    changes.append([this,format]{prefs.set("format",format->currentData().toString());});
     combo("level","压缩级别",{"0   仅存储","1   快速压缩","2   标准压缩","3   极限压缩"},3);
-    auto *path=new QLineEdit(prefs.get("packDirectory").toString());
-    path->setPlaceholderText("优先使用源文件夹");path->setFixedWidth(296);
-    control("默认保存文件夹",path);
+    check("morePack","新建压缩文件时显示更多选项",true);
+    auto *path=new QLineEdit(QDir::toNativeSeparators(prefs.get("packDirectory").toString()));
+    path->setObjectName("opt-packDirectory");path->setClearButtonEnabled(true);
+    path->setPlaceholderText("优先使用源文件夹");
     auto *browse=button("浏览...");
-    control("",browse);
+    control("默认保存文件夹",path,browse);
     connect(browse,&QPushButton::clicked,this,[this,path]{
-        auto dir=QFileDialog::getExistingDirectory(this,"选择目标文件夹",path->text());if(!dir.isEmpty())path->setText(dir);
+        auto dir=QFileDialog::getExistingDirectory(this,"选择目标文件夹",path->text());if(!dir.isEmpty())path->setText(QDir::toNativeSeparators(dir));
     });
-    changes.append([this,path]{prefs.set("packDirectory",path->text().trimmed());});
+    changes.append([this,path]{prefs.set("packDirectory",QDir::fromNativeSeparators(path->text().trimmed()));});
     page("查看器设置");
     check("imagePreview","未解压时预览图像",true);
     check("folderSize","显示文件夹的压缩/原始大小");
@@ -263,6 +283,13 @@ void SettingsDialog::initialize() {
     });
 }
 void SettingsDialog::accept() {
+    auto *path=findChild<QLineEdit *>("opt-packDirectory");
+    const QString value=QDir::fromNativeSeparators(path->text().trimmed());
+    if (!value.isEmpty() && (!QDir::isAbsolutePath(value) || QFileInfo(value).isFile())) {
+        findChild<QListWidget *>("settingsNav")->setCurrentRow(4);
+        report(this,"压缩设置","请输入完整的保存文件夹路径，或留空使用源文件夹。");
+        path->setFocus();path->selectAll();return;
+    }
     for(const auto &commit:std::as_const(changes))commit();
     if (!prefs.sync()) report(this,"设置","本次修改只在当前会话生效，无法写入设置文件。",prefs.path());
     QDialog::accept();

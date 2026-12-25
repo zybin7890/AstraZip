@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.2.0',
+    [string]$Version='1.3.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -40,6 +40,14 @@ $formats=@('qgif','qjpeg','qico','qwebp','qsvg')
 if ($kind -eq 'view') {
     $formats+=@('qtiff','qtga','qicns','qwbmp')
     Copy-BundleFile "$Build\imageformats\AstraImageFormats.dll" 'imageformats'
+    foreach ($codec in @{pro='AstraPhotoFormats';exr='AstraExr'}.GetEnumerator()) {
+        $file=Join-Path "$Build\imageformats" ($codec.Value+'.dll')
+        if(Test-Path -LiteralPath $file) {
+            Copy-BundleFile $file 'imageformats'
+            [IO.Directory]::CreateDirectory("$stage\licenses")|Out-Null
+            Copy-Item -LiteralPath "$root\codecs\$($codec.Key)\licenses" -Destination "$stage\licenses\$($codec.Value)" -Recurse
+        }
+    }
 }
 foreach ($f in $formats) { Copy-BundleFile "$Qt\plugins\imageformats\$f.dll" 'imageformats' }
 if ($kind -ne 'zip') {

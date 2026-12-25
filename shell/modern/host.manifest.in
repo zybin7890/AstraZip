@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="AstraSuite.@HOST@" version="@ASTRA_PACKAGE_VERSION@" processorArchitecture="amd64"/>
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="@PUBLISHER@" packageName="AstraSuite.@HOST@" applicationId="@HOST@"/>
+</assembly>

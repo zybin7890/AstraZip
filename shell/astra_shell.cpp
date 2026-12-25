@@ -52,8 +52,9 @@ Values plan(const QString &app, const QString &exe) {
         for (const QString target : {QString("*"), QString("Directory")})
             verb(target, "Pack", "用 AstraZip 压缩…", quoted + " --pack" + input);
     }
-    const QString formats = zip ? "zip 7z rar tar gz bz2 xz tgz zst cab iso"
-                                : "bmp gif jpg jpeg png webp tif tiff ico svg";
+    const QString formats = zip ? "zip zipx 7z rar tar gz bz2 xz tgz txz tbz zst cab iso alz egg cbz cbr cb7 cbt"
+                                : "bmp gif jpg jpeg jpe jfif png apng webp tif tiff ico svg avif avifs heic heif "
+                                  "psd psb clip qoi jxl jp2 j2k jpc j2c pcx exr tga dng cr2 cr3 arw nef cbz cbr cb7 cbt";
     for (auto ext : formats.split(' ')) {
         ext.prepend('.');
         values[application + "\\SupportedTypes|" + ext] = "";

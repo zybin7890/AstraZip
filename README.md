@@ -11,13 +11,17 @@
 - **一次解多个包**　按 `Ctrl+Shift+E`，或把多个压缩包一起拖到启动画面。可按包分目录输出，或只做完整性检查。
 - **解压到合适的位置**　顶层有多个项目时，智能解压会创建同名文件夹。遇到重名文件，默认在新文件名末尾加序号。
 - **检查下载的文件**　可以测试归档、对比 SHA-256、检查文件是否完整。提取前检查路径，写入临时目录并验证后再合并到目标文件夹。
+- **恢复损坏的 ZIP**　在“工具 → 修复压缩包”中选中下载中断或目录损坏的文件。将能通过校验的完整项目写到新包中，保留原包。支持未加密的单卷 ZIP 和 ZIP64，压缩方式限存储和 Deflate。
 - **压缩并分享**　支持 ZIP、7Z、ZIPX、TAR、GZ、BZ2、XZ 和组合格式，可设置分卷、压缩级别及密码。需要中文密码时请用 7Z。
 - **批处理脚本**　命令行会返回 JSON。可以列目录、创建归档、解压选定文件或测试归档。
 
 ```powershell
 .\AstraZip.exe --list "资料.zip" | ConvertFrom-Json
 .\AstraZip.exe --extract-to ".\导出" "资料.zip" "项目/说明.txt" | ConvertFrom-Json
+.\AstraZip.exe --repair-to "恢复.zip" "不完整.zip" | ConvertFrom-Json
 ```
+
+<img src="docs/repair.png" width="330" alt="修复结果提示已恢复和跳过的项目数">
 
 ## 速度与格式
 
@@ -36,8 +40,10 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.2.0_amd64.deb
+sudo apt install ./astrazip_1.3.0_amd64.deb
 ```
+
+开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。
 
 ## 许可
 

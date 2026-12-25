@@ -218,8 +218,56 @@ void drawGlyph(QPainter &p, Glyph g, const QColor &ink) {
     case Glyph::Info: p.drawEllipse(QPointF(16,16),13,13);line(16,14,16,23);line(16,9,16,9.6);break;
     case Glyph::Lock: rounded(6,13,20,15,3);p.drawArc(QRectF(10,3,12,19),0,180*16);line(16,19,16,22);break;
     case Glyph::Find: p.drawEllipse(QPointF(13,13),9,9);line(20,20,28,28);break;
-    case Glyph::Computer: case Glyph::Desktop:
-        rounded(3,4,26,18,2);line(16,22,16,27);line(9,27,23,27);break;
+    case Glyph::Desktop: case Glyph::Computer: {
+        const bool desktop=g==Glyph::Desktop;
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#8499a9"));
+        if (!desktop) {rounded(13,22,6,5,1);rounded(8,27,16,2,1);}
+        p.setBrush(QColor("#405568"));
+        rounded(1,desktop?3:4,30,desktop?26:20,2.5);
+        QLinearGradient glass(0,5,25,26);
+        glass.setColorAt(0,QColor(desktop?"#46e6e3":"#34d6eb"));
+        glass.setColorAt(1,QColor(desktop?"#0e66cd":"#1371ab"));
+        p.setBrush(glass);
+        rounded(2,desktop?4:5,28,desktop?24:17,1.8);
+        if (desktop) {
+            p.setBrush(QColor(255,255,255,215));
+            for (int i=0;i<3;++i) rounded(4,6+i*6,3,3,.6);
+            p.setBrush(QColor(8,56,131,160));
+            rounded(2,25,28,3,.9);
+        }
+        break;
+    }
+    case Glyph::Documents: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#e1edf8"));rounded(5,2,22,28,2.5);
+        p.setBrush(QColor("#85bdf6"));rounded(9,6,9,4,1);
+        p.setBrush(QColor("#4478aa"));
+        for(int i=0;i<3;++i)rounded(9,14+4*i,i==2?10:14,1.7,.75);
+        break;
+    }
+    case Glyph::Photos: {
+        p.setPen(Qt::NoPen);
+        QLinearGradient sky(0,3,0,29);
+        sky.setColorAt(0,QColor("#4cc3ff"));sky.setColorAt(1,QColor("#2368cb"));
+        p.setBrush(sky);rounded(2,3,28,26,3);
+        p.setBrush(QColor("#fdf2bb"));p.drawEllipse(QPointF(21,10),3.3,3.3);
+        p.setBrush(QColor("#abcff8"));
+        p.drawPolygon(QPolygonF{{5,25},{12,15},{21,25}});
+        p.setBrush(QColor("#ffffff"));
+        p.drawPolygon(QPolygonF{{10,25},{19,14},{27,25}});
+        break;
+    }
+    case Glyph::Globe:
+        p.drawEllipse(QPointF(16,16),13,13);
+        p.drawEllipse(QPointF(16,16),6,13);
+        line(5,11,27,11);line(5,21,27,21);break;
+    case Glyph::Sliders:
+        for (int i=0;i<3;++i) {
+            const int x=i==1?21:10,y=7+i*9;
+            line(3,y,x-3,y);p.drawEllipse(QPointF(x,y),2.8,2.8);line(x+3,y,29,y);
+        }
+        break;
     case Glyph::Copy: rounded(10,10,18,18,2);rounded(4,4,18,18,2);break;
     case Glyph::Save: rounded(4,4,24,24,3);rounded(10,4,12,9,1);rounded(9,18,14,10,1);break;
     case Glyph::Check: line(5,16,13,24);line(13,24,27,8);break;
@@ -380,10 +428,10 @@ QPushButton {border-radius:5px; border:1px solid @line; background:@raised; min-
 QPushButton:hover,QToolButton:hover {background:@hover;}
 QPushButton:focus {border:1px solid @accent;}
 QPushButton:pressed,QToolButton:pressed,QToolButton:checked {background:@selected;}
-QPushButton#primary {background:@accent; border:1px solid @accent; color:@ink;}
-QPushButton#primary:hover {background:@lighter;}
-QPushButton#primary:pressed {background:@darker;}
-QPushButton#primary:disabled {background:@raised; border:1px solid @line; color:@muted;}
+QPushButton[primary="true"] {background:@accent; border:1px solid @accent; color:@ink;}
+QPushButton[primary="true"]:hover {background:@lighter;}
+QPushButton[primary="true"]:pressed {background:@darker;}
+QPushButton[primary="true"]:disabled {background:@raised; border:1px solid @line; color:@muted;}
 QToolButton {background:transparent; border:0; padding:4px 5px; border-radius:4px;}
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QComboBox {background:@raised; border:1px solid @line; border-bottom-color:@muted; border-radius:5px; padding:4px 6px;}
 QLineEdit:focus,QPlainTextEdit:focus,QTextEdit:focus,QSpinBox:focus,QComboBox:focus {border-bottom:2px solid @accent;}
@@ -483,7 +531,7 @@ QString fileType(const QString &name, bool folder) {
 }
 QPushButton *button(const QString &text, bool primary) {
     auto *b = new QPushButton(text);
-    if (primary) b->setObjectName("primary");
+    if (primary) {b->setProperty("primary",true);b->setObjectName("primary");}
     b->setAutoDefault(false);
     return b;
 }

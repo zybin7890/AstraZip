@@ -4,7 +4,7 @@ add_library(az_deflate STATIC
     ${DF}/lib/deflate_decompress.c ${DF}/lib/crc32.c ${DF}/lib/utils.c)
 set_target_properties(az_deflate PROPERTIES AUTOMOC OFF C_STANDARD 11 C_EXTENSIONS ON)
 target_include_directories(az_deflate PUBLIC ${DF})
-add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp alzip.cpp safety.c maintenance.cpp)
+add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp alzip.cpp safety.c maintenance.cpp repair.cpp)
 target_include_directories(astra_archive PUBLIC .)
 target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE az_deflate)
 

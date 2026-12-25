@@ -81,6 +81,12 @@ struct Edit {
     QStringList paths;
     QString target = {};
 };
+struct RepairReport {
+    int recovered = 0, skipped = 0;
+    bool unknownTail = false;
+    QStringList issues;
+    QString summary() const;
+};
 struct Digest {
     QString crc32, sha256, sha512, md5;
 };
@@ -109,7 +115,7 @@ public:
     QString convert(const Archive &archive, Pack opts, const QString &password = {});
     void edit(const Archive &archive, const Edit &change);
     Digest hash(const QString &file);
-    int repair(const QString &source, const QString &destination);
+    RepairReport repair(const QString &source, const QString &destination);
     QString scan(const Archive &archive, const QString &password = {});
     static constexpr qint64 previewLimit = 32 * 1024 * 1024;
 
@@ -137,6 +143,8 @@ bool readTarMemory(const Archive &outer, Archive &inner, const Engine &engine);
 bool readSeven(Archive &archive, const Engine &engine);
 bool unpackSeven(const Archive &archive, const QString &stage, const Engine &engine);
 #endif
+void verifyZipPayload(QByteArrayView payload, bool deflated, qint64 size, quint32 crc,
+                      const QString &name, const Engine &engine);
 bool readAlzip(Archive &archive, const Engine &engine);
 QByteArray processAlzip(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
                         const QString &stage = {}, bool preview = false);

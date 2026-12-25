@@ -9,7 +9,7 @@
 int main(int argc,char **argv) {
     QCoreApplication::setOrganizationName("AstraSuite");
     QCoreApplication::setApplicationName("AstraZip");
-    QCoreApplication::setApplicationVersion("1.0.0");
+    QCoreApplication::setApplicationVersion("1.1.0");
     const QByteArray first = argc>1 ? QByteArray(argv[1]) : QByteArray{};
     const QList<QByteArray> guiOptions{"--smart","--pack","--browse","--choose","--here","--named",
                                       "--check","--checksum","--quick-zip","--quick-7z"};

@@ -22,7 +22,8 @@ struct Entry {
     QString path, modified, method, crc, comment, attributes;
     qint64 size = -1, packed = -1;
     bool folder = false, encrypted = false, synthetic = false, link = false;
-    quint32 dataOffset = 0, dataCrc = 0;
+    quint32 dataCrc = 0;
+    quint64 dataOffset = 0;
     qint64 modifiedMs = 0;
     bool deflated = false;
     QString name() const { return path.section('/', -1); }

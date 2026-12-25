@@ -140,6 +140,9 @@ void Window::buildUi() {
     auto *test=command(file,"test","测试压缩文件(&T)","Ctrl+T",[this]{testArchive();});
     auto *scan=command(file,"scan","扫描压缩包中的恶意软件","Ctrl+I",[this]{scanArchive();});
     auto *extract=command(file,"extract","解压文件(&E)","Ctrl+E",[this]{extractDialog();});
+    command(file,"batch","批量解压与测试…","Ctrl+Shift+E",[this]{
+        batch(QFileDialog::getOpenFileNames(this,"选择压缩文件",{},archiveFilter()));
+    });
     extractMenu=file->addMenu("直接解压");
     command(extractMenu,"smart","智能解压到此处","Ctrl+Shift+S",[this]{runArchiveCommand("smart");});
     command(extractMenu,"here","解压到此处","Ctrl+Shift+C",[this]{runArchiveCommand("here");});
@@ -428,16 +431,20 @@ void Window::dropEvent(QDropEvent *event) {
     if(paths.isEmpty() || event->source())return;
     event->setDropAction(Qt::CopyAction);event->accept();
     const bool compressed=paths.size()==1 && QFileInfo(paths.first()).isFile() && recognized(paths.first());
+    const bool multiple=isArchiveList(paths);
     if(!ready()) {
         if(compressed)openFile(paths.front());
+        else if(multiple)batch(paths);
         else pack(paths);
         return;
     }
     QMenu menu(this);
     auto *op=menu.addAction("打开压缩文件(&O)");op->setEnabled(compressed);
+    auto *many=multiple?menu.addAction("批量解压与测试…"):nullptr;
     auto *create=menu.addAction("新建压缩文件(&N)");
     auto *insert=menu.addAction("将文件添加到当前压缩包(&A)");insert->setEnabled(commands["add"]->isEnabled());
     auto *choice=menu.exec(mapToGlobal(event->position().toPoint()));
+    if(choice && choice==many)batch(paths);
     if(choice==op)openFile(paths.first());
     if(choice==create)pack(paths);
     if(choice==insert)add(paths);
@@ -457,6 +464,7 @@ void Window::launch(QStringList args) {
     const bool smart=option=="--smart", choose=option=="--choose", browse=option=="--browse";
     if(smart || choose || browse || option=="--named" || option=="--here" || option=="--check")args.removeFirst();
     if(args.isEmpty()) {openPicker();return;}
+    if(isArchiveList(args)){batch(args,option.startsWith("--")?option:QString());return;}
     if(args.size()!=1 || QFileInfo(args.first()).isDir()){pack(args);return;}
     if(!openFile(args.first()))return;
     if(option=="--here" || option=="--named") {runArchiveCommand(option.mid(2));return;}
@@ -467,8 +475,9 @@ void Window::launch(QStringList args) {
     else if(action==3)extractDialog({},true);
 }
 void Window::openPicker() {
-    const auto path=QFileDialog::getOpenFileName(this,"打开压缩文件",{},archiveFilter());
-    if(!path.isEmpty())openFile(path);
+    const auto paths=QFileDialog::getOpenFileNames(this,"打开压缩文件",{},archiveFilter());
+    if(paths.size()>1)batch(paths);
+    else if(!paths.isEmpty())openFile(paths.front());
 }
 bool Window::openFile(const QString &path,int codepage,QString secret,QString folder,bool nested) {
     const auto file=QFileInfo(path).absoluteFilePath();

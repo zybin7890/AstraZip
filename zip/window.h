@@ -47,6 +47,8 @@ class Window final : public QMainWindow {
     void dragEnterEvent(QDragEnterEvent *e) override;
     void dropEvent(QDropEvent *e) override;
     void openPicker();
+    bool isArchiveList(const QStringList &paths) const;
+    void batch(QStringList paths, const QString &operation = {});
     bool openFile(const QString &path,int codepage=-1,QString secret={},QString dir={},bool nested=false);
     void runArchiveCommand(QString mode);
     void fileMenu(QPoint point);

@@ -385,6 +385,57 @@ private slots:
         QCOMPARE(window->current().name(),"外层.7z");
         QCOMPARE(window->findChild<Navigator *>()->selection(),QStringList{"内层.zip"});
     }
+    void batchArchives() {
+        const auto dup=temp.filePath("第二份.zip");
+        const auto bad=temp.filePath("故障样本.zip");
+        const auto root=temp.filePath("批量导出");
+        QVERIFY(QFile::copy(sample,dup));
+        QFile broken(bad);
+        QVERIFY(broken.open(QIODevice::WriteOnly));
+        broken.write("bad zip");
+        broken.close();
+        const auto old=window->current().path;
+        bool operated=false;
+        auto prompt=onModal([&]{
+            auto *d=modal("batchDialog");
+            QVERIFY(d);
+            auto *mode=d->findChild<QComboBox *>("batchMode");
+            auto *table=d->findChild<QTreeWidget *>("batchFiles");
+            auto *path=d->findChild<QLineEdit *>("batchPath");
+            auto *go=d->findChild<QPushButton *>("batchRun");
+            QVERIFY(mode && table && path && go);
+            QCOMPARE(table->topLevelItemCount(),3);
+            QCOMPARE(mode->currentIndex(),3);
+            QVERIFY(!path->isEnabled());
+            QTest::mouseClick(go,Qt::LeftButton);
+            QCOMPARE(table->topLevelItem(0)->text(2),QString("测试通过"));
+            QVERIFY(table->topLevelItem(1)->text(2)!="测试通过");
+            QCOMPARE(table->topLevelItem(2)->text(2),QString("测试通过"));
+            QVERIFY(!QFileInfo::exists(root));
+            mode->setCurrentIndex(1);
+            QVERIFY(path->isEnabled());
+            path->setText(root);
+            QTest::mouseClick(go,Qt::LeftButton);
+            shot(d,"batch");
+            for(auto index:{0,2}) {
+                auto *item=table->topLevelItem(index);
+                const auto folder=QDir(root).filePath(QFileInfo(item->text(0)).completeBaseName());
+                QCOMPARE(item->data(2,Qt::UserRole).toString(),folder);
+                QVERIFY(QFileInfo(folder).isDir());
+                if(qEnvironmentVariableIsEmpty("ASTRAZIP_TEST_SAMPLE")) {
+                    QFile output(folder+"/项目/资料/示例.txt");
+                    QVERIFY(output.open(QIODevice::ReadOnly));
+                    QCOMPARE(output.readAll(),original);
+                }
+            }
+            QVERIFY(!QFileInfo::exists(root+"/故障样本"));
+            operated=true;
+            d->close();
+        });
+        window->launch({"--check",sample,bad,dup,sample});
+        QVERIFY(operated);
+        QCOMPARE(window->current().path,old);
+    }
     void summary() {
         Options options(temp.filePath("summary.ini"));
         options.set("stayExtract",true);

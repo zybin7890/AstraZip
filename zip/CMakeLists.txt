@@ -8,7 +8,7 @@ add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp s
 target_include_directories(astra_archive PUBLIC .)
 target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE az_deflate)
 
-add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp)
+add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp batch.cpp)
 target_link_libraries(astra_zip_ui PUBLIC astra_archive Qt6::Widgets Qt6::Concurrent)
 if(WIN32)
   target_sources(astra_archive PRIVATE seven_win.cpp)

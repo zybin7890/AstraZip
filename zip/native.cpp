@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QSet>
 #include <QThread>
+#include <QTimeZone>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -26,7 +27,7 @@ class ZipMap {
 public:
     const uchar *data = nullptr;
     explicit ZipMap(const Archive &a) : file(a.path) {
-        if (a.size < 22 || a.size > UINT32_MAX || !file.open(QIODevice::ReadOnly)) return;
+        if (a.size < 22 || quint64(a.size) > PTRDIFF_MAX || !file.open(QIODevice::ReadOnly)) return;
         if (file.size() != a.size) throw Error{"压缩包已更改，请重新打开。"};
         data = file.map(0, a.size);
     }
@@ -62,8 +63,15 @@ void inflateMapped(const QString &path, const void *data, const Entry &item, lib
         CloseHandle(f);
         throw Error{"无法分配输出文件空间。", path};
     }
-    WIN32_MEMORY_RANGE_ENTRY region{out, size_t(item.size)};
-    std::jthread warm([&region]{PrefetchVirtualMemory(GetCurrentProcess(), 1, &region, 0);});
+    // Warm the mapping in small ranges so the decoder can use early pages
+    // while Windows is bringing in the rest. Prefetch is only a hint.
+    std::jthread warm([base=static_cast<uchar *>(out), bytes=size_t(item.size)] {
+        constexpr size_t block = 4 * 1024 * 1024;
+        for (size_t pos = 0; pos < bytes; pos += block) {
+            WIN32_MEMORY_RANGE_ENTRY region{base + pos, std::min(block, bytes - pos)};
+            if (!PrefetchVirtualMemory(GetCurrentProcess(), 1, &region, 0)) break;
+        }
+    });
     size_t used = 0;
     const bool good = libdeflate_deflate_decompress_ex(codec, data, size_t(item.packed), out,
             size_t(item.size), &used, nullptr) == LIBDEFLATE_SUCCESS && used == size_t(item.packed) &&
@@ -96,7 +104,8 @@ void writeData(const QString &path, const void *p, const Entry &item) {
         (item.size && out.write(static_cast<const char *>(p), item.size) != item.size))
         throw Error{"写入文件失败", path + "\n" + out.errorString()};
     if (item.modifiedMs)
-        out.setFileTime(QDateTime::fromMSecsSinceEpoch(item.modifiedMs), QFileDevice::FileModificationTime);
+        out.setFileTime(QDateTime::fromMSecsSinceEpoch(item.modifiedMs, QTimeZone::utc()),
+                        QFileDevice::FileModificationTime);
     out.close();
     if (out.error() != QFileDevice::NoError) throw Error{"写入文件失败", path};
 #endif
@@ -110,19 +119,27 @@ bool readZip(Archive &a, const Engine &engine) {
     const auto result = az_directory_read(map.data, size_t(a.size), &d);
     if (result == AZ_UNSUPPORTED) return false;
     if (result != AZ_OK) throw Error{"ZIP 中央目录损坏。"};
-    std::vector<std::pair<quint32, quint32>> ranges;
+    // Limit allocations before converting the on-disk count to a Qt index.
+    // Apply the external listing budget to the central directory as well.
+    if (d.count > 1'000'000 || d.end - d.begin > 256u * 1024 * 1024) return false;
+    std::vector<std::pair<quint64, quint64>> ranges;
     ranges.reserve(d.count);
     QList<Entry> items;
     items.reserve(d.count);
-    quint32 pos = d.begin;
-    for (quint32 i = 0; i < d.count; ++i) {
+    // Bind the local zone once per archive. Resolving the system zone for
+    // every DOS timestamp dominates indexing large directories.
+    const auto zone = QTimeZone::systemTimeZone();
+    quint32 lastDos = 0;
+    qint64 lastUtc = 0;
+    quint64 pos = d.begin;
+    for (quint64 i = 0; i < d.count; ++i) {
         if ((i % 256 == 0) && engine.cancelled && engine.cancelled())
             throw Error{"已取消", {}, Error::Cancelled};
         az_record r{};
         const auto state = az_record_read(map.data, &d, pos, &r);
         if (state == AZ_UNSUPPORTED) return false;
         if (state != AZ_OK) throw Error{"ZIP 文件头或数据范围不一致。"};
-        if (r.size > maxFile || r.size > qint64(engine.memoryMiB) * 1024 * 1024) return false;
+        if (r.size > maxFile || qint64(r.size) > qint64(engine.memoryMiB) * 1024 * 1024) return false;
         ranges.emplace_back(r.start, r.end);
         pos = r.next;
         QByteArrayView name(reinterpret_cast<const char *>(r.name), qsizetype(r.name_len));
@@ -145,13 +162,28 @@ bool readZip(Archive &a, const Engine &engine) {
         if (!e.folder) e.crc = QString::asprintf("%08X", unsigned(r.crc));
         if (r.comment_len)
             e.comment = QString::fromUtf8(reinterpret_cast<const char *>(r.comment), qsizetype(r.comment_len));
-        e.modifiedMs = r.mtime_ms;
-        if (!e.modifiedMs && r.date) {
-            QDate date((r.date >> 9) + 1980, (r.date >> 5) & 15, r.date & 31);
-            QTime time(r.time >> 11, (r.time >> 5) & 63, 2 * (r.time & 31));
-            if (date.isValid() && time.isValid()) e.modifiedMs = QDateTime(date, time).toMSecsSinceEpoch();
+        const quint32 dos = r.mtime_ms || !r.date ? 0 : (quint32(r.date) << 16) | r.time;
+        if (!items.isEmpty() && r.mtime_ms == lastUtc && dos == lastDos) {
+            e.modifiedMs = items.constLast().modifiedMs;
+            e.modified = items.constLast().modified;
+        } else {
+            QDateTime stamp;
+            if (r.mtime_ms) {
+                stamp = zone.isValid() ? QDateTime::fromMSecsSinceEpoch(r.mtime_ms, zone)
+                                       : QDateTime::fromMSecsSinceEpoch(r.mtime_ms);
+                e.modifiedMs = r.mtime_ms;
+            } else if (r.date) {
+                QDate date((r.date >> 9) + 1980, (r.date >> 5) & 15, r.date & 31);
+                QTime time(r.time >> 11, (r.time >> 5) & 63, 2 * (r.time & 31));
+                if (date.isValid() && time.isValid()) {
+                    stamp = zone.isValid() ? QDateTime(date, time, zone) : QDateTime(date, time);
+                    e.modifiedMs = stamp.toMSecsSinceEpoch();
+                }
+            }
+            if (e.modifiedMs) e.modified = stamp.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            lastDos = dos;
+            lastUtc = r.mtime_ms;
         }
-        if (e.modifiedMs) e.modified = QDateTime::fromMSecsSinceEpoch(e.modifiedMs).toString("yyyy-MM-dd HH:mm:ss");
         if (e.folder) e.attributes = "D";
         else if (r.attributes & 1) e.attributes = "R";
         else e.attributes = "A";
@@ -161,8 +193,9 @@ bool readZip(Archive &a, const Engine &engine) {
     std::sort(ranges.begin(), ranges.end());
     for (size_t i = 1; i < ranges.size(); ++i)
         if (ranges[i].first < ranges[i - 1].second) throw Error{"ZIP 条目数据重叠，无法安全解压。"};
-    if (d.end + 22u < a.size)
-        a.comment = QString::fromUtf8(reinterpret_cast<const char *>(map.data + d.end + 22), a.size - d.end - 22);
+    const auto comment = qsizetype(d.eocd + 22);
+    if (comment < a.size)
+        a.comment = QString::fromUtf8(reinterpret_cast<const char *>(map.data + comment), a.size - comment);
     a.entries = std::move(items);
     a.format = "zip";
     a.nativeZip = true;
@@ -197,13 +230,13 @@ void setComment(const QString &path, const QString &text) {
     QFile file(path);
     if (!file.open(QIODevice::ReadWrite)) throw Error{"无法修改注释。", path};
     const auto size = file.size();
-    uchar *map = size >= 22 && size <= UINT32_MAX ? file.map(0, size) : nullptr;
+    uchar *map = size >= 22 && quint64(size) <= PTRDIFF_MAX ? file.map(0, size) : nullptr;
     if (!map) throw Error{"仅支持修改普通 ZIP 文件的注释。"};
     az_directory dir{};
     const auto status = az_directory_read(map, size_t(size), &dir);
     file.unmap(map);
     const char len[] = {char(bytes.size() & 255), char(bytes.size() >> 8)};
-    if (status != AZ_OK || !file.seek(dir.end + 20) || file.write(len, 2) != 2 ||
+    if (status != AZ_OK || !file.seek(qint64(dir.eocd + 20)) || file.write(len, 2) != 2 ||
         file.write(bytes) != bytes.size() || !file.resize(file.pos()) || !file.flush())
         throw Error{"无法修改 ZIP 注释。", path};
 }

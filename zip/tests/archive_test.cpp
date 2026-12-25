@@ -1,5 +1,6 @@
 #include "archive.h"
 #include <QDirIterator>
+#include <QDataStream>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QtEndian>
@@ -247,6 +248,69 @@ private slots:
         intoSelf.path = input+"/bad.zip";
         QVERIFY(fails([&]{engine.create(intoSelf);}));
         QVERIFY(!QFileInfo::exists(intoSelf.path));
+    }
+    void zip64Index() {
+        // A streamed Store member. ZIP64 sizes start at zero in its local header.
+        // Include all four fields in the central extra block and a real comment.
+        const auto path=f("wide.zip");
+        const QByteArray name("资料/记录.txt");
+        QByteArray raw;
+        QDataStream out(&raw,QIODevice::WriteOnly);
+        out.setByteOrder(QDataStream::LittleEndian);
+        const quint16 length=quint16(name.size()), flags=0x0808, max16=UINT16_MAX;
+        const quint32 crc=0x352441c2, max32=UINT32_MAX;
+        out << 0x04034b50u << quint16(45) << flags << quint16(0) << 0u << 0u
+            << max32 << max32 << length << quint16(20);
+        out.writeRawData(name.constData(),name.size());
+        out << quint16(1) << quint16(16) << quint64(0) << quint64(0);
+        const auto payload=raw.size();
+        out.writeRawData("abc",3);
+        out << 0x08074b50u << crc << quint64(3) << quint64(3);
+        const auto central=raw.size();
+        out << 0x02014b50u << quint16(45) << quint16(45) << flags << quint16(0)
+            << 0u << crc << max32 << max32 << length << quint16(32) << quint16(0)
+            << max16 << quint16(0) << 0u << max32;
+        out.writeRawData(name.constData(),name.size());
+        const auto extra=raw.size();
+        out << quint16(1) << quint16(28) << quint64(3) << quint64(3) << quint64(0) << 0u;
+        const auto end64=raw.size();
+        out << 0x06064b50u << quint64(44) << quint16(45) << quint16(45) << 0u << 0u
+            << quint64(1) << quint64(1) << quint64(end64-central) << quint64(central);
+        const auto locator=raw.size();
+        out << 0x07064b50u << 0u << quint64(end64) << 1u;
+        out << 0x06054b50u << 0u << max16 << max16 << max32 << max32 << quint16(5);
+        out.writeRawData("notes",5);
+        write(path,raw);
+        try {
+            const QString key=QString::fromUtf8(name);
+            const auto a=engine.open(path);
+            QVERIFY(a.nativeZip);
+            QCOMPARE(a.comment,"notes");
+            QCOMPARE(engine.preview(a,key),"abc");
+            QCOMPARE(engine.extract(a,{f("wide-out"),{"资料"}}).written,1);
+            QCOMPARE(bytes(f("wide-out/")+key),"abc");
+            engine.edit(a,{Edit::Comment,{},"更新注释"});
+            const auto b=engine.open(path);
+            QCOMPARE(b.comment,"更新注释");
+            QCOMPARE(engine.preview(b,key),"abc");
+            auto corrupt=raw;
+            corrupt[payload]='z';
+            write(path,corrupt);
+            const auto bad=engine.open(path);
+            QVERIFY(fails([&]{engine.extract(bad,{f("wide-crc"),{}});}));
+            QVERIFY(!QFileInfo::exists(f("wide-crc")));
+            for (const auto pos:{locator+8,end64+4,end64+32,end64+40,end64+48,
+                                extra+4,extra+12,extra+20,central-8}) {
+                corrupt=raw;
+                qToLittleEndian<quint64>(UINT64_MAX,corrupt.data()+pos);
+                write(path,corrupt);
+                QVERIFY(fails([&]{engine.open(path);}));
+            }
+            corrupt=raw;
+            qToLittleEndian<quint16>(4,corrupt.data()+extra+2);
+            write(path,corrupt);
+            QVERIFY(fails([&]{engine.open(path);}));
+        } catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
     }
     void rejectInvalidZipDirectory() {
         auto p=pack("metadata.zip");

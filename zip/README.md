@@ -1,0 +1,90 @@
+# AstraZip
+
+简体中文压缩文件管理器。界面由 Qt Widgets 和 QPainter 实现，压缩目录、解压调度、文件校验和编辑逻辑使用 C++26 与 C23。Windows 版与 AstraView、AstraShell 协作。运行本程序不需要安装 Bandizip。
+
+## 使用
+
+把压缩包拖进窗口即可浏览。拖入普通文件或文件夹可新建压缩包，已打开归档时可选择添加到当前目录。双击子文件夹进入，双击嵌套压缩包打开内层，按 F4 返回。嵌套包的默认解压位置使用最外层归档所在的目录。
+
+| 操作 | 按键 |
+| --- | --- |
+| 打开、新建、新建窗口 | Ctrl+O、Ctrl+N、Ctrl+Shift+N |
+| 选择解压路径、智能解压、解压到此处 | Ctrl+E、Ctrl+Shift+S、Ctrl+Shift+C |
+| 另存为其他压缩格式、测试、扫描 | Ctrl+Shift+A、Ctrl+T、Ctrl+I |
+| 查找、全选、添加、新建文件夹 | Ctrl+F、Ctrl+A、Insert、Ctrl+Shift+F |
+| 重命名、预览或编辑、关闭归档 | F2、F3、F4 |
+| 设置、启动画面、目录树、注释 | F5、F6、F7、F8 |
+| 拷贝文件、粘贴文件、拷贝路径 | Ctrl+C、Ctrl+V、Ctrl+Shift+P |
+| 重新加载、返回上层、退出 | Ctrl+R、Backspace、Ctrl+W |
+
+- **智能解压**按归档顶层组织文件。仅有一个根文件夹或一个文件时，默认直接放在包旁边。存在多个根项目时，新建同名文件夹。F5 的解压设置可让单文件也进入新文件夹。
+- **重名处理**默认给新文件加序号，保留已有文件。也可设置跳过或询问。原文件移至回收站需要另行选择并确认。选定解压、分卷、嵌套包以及跳过文件时不会自动删除原包。
+- **图片与文本**支持图片预览、缩放、旋转、复制和另存为。F3 可在允许编辑的归档内修改 UTF-8 文本并按 Ctrl+S 保存。预览成员上限 32 MiB，文本编辑上限 4 MiB。二进制内容以十六进制显示前 64 KiB。
+- **校验和**提供 CRC32、MD5、SHA-256、SHA-512 及对比输入框。测试归档用于发现数据损坏。扫描使用已安装的 Windows AMSI 提供程序，其他平台需要 ClamAV。Windows 单文件扫描上限 512 MiB，扫描未完成时会提示。
+- **设置**支持深色、浅色、跟随系统、主题色、字体、工具栏尺寸与按钮、列表列、树形目录、历史记录、解压和压缩参数。Windows 优先使用程序旁的 Data/AstraZip.ini，目录不可写时新配置采用用户应用配置目录。密码管理器在 Windows 使用当前用户的凭据管理器，需要手动保存和选择。其他平台仅保留本次会话。
+- **资源管理器**的上下文菜单需在设置中主动启用，文件关联通过 Windows 默认应用设置选择。程序不会在启动时自动注册。
+
+## 格式和边界
+
+| 用途 | 支持范围 |
+| --- | --- |
+| 新建归档 | ZIP、7Z、ZIPX、TAR、TGZ、TBZ、TXZ、TAR.GZ、TAR.BZ2、TAR.XZ |
+| 单个文件压缩 | GZ、BZ2、XZ |
+| 编辑原包 | 未加密、未分卷、使用默认编码打开的独立 .zip、.7z、.tar |
+| 打开与提取 | 常规 ZIP 和 7Z 以及 7-Zip 识别的 RAR、CAB、ISO、WIM、DMG、JAR 等，受格式及安全检查限制 |
+| 修复 | 从连续且完整的 ZIP32 本地记录重建目录，要求未加密、无数据描述符。输出到新文件并测试 |
+| 分卷 | ZIP、ZIPX 和 7Z 使用 7-Zip 的 .001、.002 分块，打开第一卷 |
+
+ZIPX 采用 ZIP 容器，默认压缩方法为 LZMA。TGZ、TBZ、TXZ 分别是 TAR.GZ、TAR.BZ2、TAR.XZ 的短扩展名。浏览压缩 TAR 需要缓存内层 TAR，临时盘须有足够空间。ZIP 和 ZIPX 的新建密码使用可打印 ASCII 字符，中文密码请选 7Z。密码通过标准输入传给编码器。加密包可解压或另存为其他格式。仅支持使用已知密码。
+
+AstraZip 是独立实现，外观和操作以 Windows 中文版压缩管理器为参照。未提供原产品商业授权、在线更新、论坛入口、自动提权、直接永久删除、RAR/LZH 写入、自解压 EXE 或自动猜测密码。其他语言和原产品的专有设置不能直接导入。
+
+## 解压与性能
+
+- ZIP32 快速通道读取单卷 Store 和 Deflate 数据。接受 ASCII、标记为 UTF-8 的文件名、通过名称 CRC 校验的 Unicode 路径扩展。旧代码页、加密、ZIP64、特殊压缩算法和超出阈值的条目会使整包转交 7-Zip。若已识别的目录损坏，则报错停止。
+- 默认自动并发不超过 10 个工作线程，可手动指定 1 至 32。并发还受逻辑处理器数、文件数和内存预算限制。默认解码缓冲预算 384 MiB，设置范围 32 至 384 MiB。单条目超过 256 MiB 或当前预算时使用外部解码器。这一预算不包括目录索引、系统映射及外部解码器。Windows 上容量达到 64 MiB 的快速通道 Deflate 文件直接解到映射的暂存文件。
+- 核验本地头与中央目录、数据范围、重叠、实际解码长度、CRC32。拒绝越界、设备名、链接、大小写或规范化重名、文件与目录冲突。根据已知展开大小检查剩余磁盘空间。没有按压缩比统一拦截的阈值，面对超大或未知大小的归档应先核对内容。
+- Windows 对符合条件的未加密 7Z 可以直接调用随附的 7z.dll。选区、加密及其他格式通过单次 7z x 调用处理同一归档的所选内容，避免逐文件回放固实块。普通外部解码结果还会核对项目、路径与大小。
+- 在目标盘创建暂存目录。校验完成后，优先移动整个目录或新子树。向已有目录合并时先规划重名处理，覆盖模式保留临时回滚副本。发生占用且回滚未完成时提示保留位置。Windows 默认把下载包的 Zone.Identifier 区域编号传递给提取出的文件。在设置中启用扫描后，直接检查本次暂存结果，再写入最终目录。
+
+## 命令行
+
+无窗口操作输出 UTF-8 JSON。Windows 图形程序可用管道等待执行结束。退出码 0 表示成功，2 表示参数、文件或操作错误，3 表示缺少密码或密码验证失败。全局选项放在操作前，归档内路径使用正斜杠。
+
+~~~powershell
+.\AstraZip.exe --help | ConvertFrom-Json
+.\AstraZip.exe --list "资料.zip" | ConvertFrom-Json
+.\AstraZip.exe --test "资料.zip" | ConvertFrom-Json
+.\AstraZip.exe --extract-to "D:\输出" "资料.zip" "项目/说明.txt" | ConvertFrom-Json
+.\AstraZip.exe --conflict skip --extract-to "D:\输出" "资料.7z" | ConvertFrom-Json
+.\AstraZip.exe --level 5 --create "资料.tar.gz" "项目" | ConvertFrom-Json
+.\AstraZip.exe --level 5 --volume-mib 100 --create "备份.7z" "目录一" "目录二" | ConvertFrom-Json
+.\AstraZip.exe --hash "资料.zip" | ConvertFrom-Json
+~~~
+
+- --engine auto 默认自动选择。--engine 7z 强制使用外部 7-Zip 进行对比。
+- --conflict rename、skip、replace 分别表示改名、跳过、覆盖。默认 rename。--create 依据输出扩展名选择格式，目标已存在时拒绝创建。
+- --password-stdin 从标准输入接收一行 UTF-8 密码，不接受命令行明文密码。
+
+桌面入口可直接传入文件路径，或指定下列参数。快速压缩遇到重名时自动附加序号。
+
+| 参数 | 用途 |
+| --- | --- |
+| --browse、--choose | 浏览归档、打开解压路径选择 |
+| --smart、--here、--named | 智能解压、解到当前目录、解到同名目录 |
+| --pack、--quick-zip、--quick-7z | 新建对话框、快速压缩为 ZIP 或 7Z。支持多个输入路径 |
+| --check、--checksum | 测试压缩包、查看文件校验和 |
+
+## 构建与测试
+
+从项目根目录执行。需要 CMake、Ninja、Qt 6 开发组件及支持工程标准的 C/C++ 编译器。Windows 携带同版本的 7z.exe 和 7z.dll，或安装 7-Zip 到标准程序目录。其他平台使用 PATH 中的 7zz 或 7z。
+
+~~~powershell
+cmake -S . -B build-zip -G Ninja -DASTRA_APPS=zip -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-zip
+ctest --test-dir build-zip -R "^zip_" --output-on-failure
+~~~
+
+zip_engine 覆盖各写入选项的往返、编辑、密码、分卷、修复、重名、损坏与取消。zip_ui 通过 Qt Test 操作正式界面类，使用临时设置和文件，不修改系统文件关联。原生 Windows 测试可直接启动 zip_ui_test.exe，设置 ASTRAZIP_TEST_SHOTS 可保存界面快照。
+
+快速 ZIP 解码使用 [libdeflate 1.27](https://github.com/ebiggers/libdeflate/releases/tag/v1.27)，源码和许可见 [third_party/libdeflate/COPYING](third_party/libdeflate/COPYING)。7-Zip 作为独立编解码器随套件部署，许可见套件第三方说明。

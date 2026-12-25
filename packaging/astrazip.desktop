@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AstraZip
+GenericName=Archive Manager
+GenericName[zh_CN]=压缩文件管理器
+Comment=Browse, create, test and extract archives
+Comment[zh_CN]=浏览、新建、测试和解压压缩文件
+TryExec=astrazip
+Exec=astrazip %f
+Icon=astrazip
+Terminal=false
+Categories=Utility;Archiving;Compression;Qt;
+Keywords=archive;extract;zip;7z;rar;tar;
+Keywords[zh_CN]=压缩;解压;归档;zip;7z;rar;tar;
+MimeType=application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/vnd.ms-cab-compressed;
+Actions=NewArchive;
+
+[Desktop Action NewArchive]
+Name=New Archive
+Name[zh_CN]=新建压缩文件
+Exec=astrazip --pack

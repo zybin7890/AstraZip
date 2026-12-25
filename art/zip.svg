@@ -1,0 +1,20 @@
+<svg viewBox="0 0 256 256" width="256" height="256" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <linearGradient id="rear" x1="0" x2=".45" y1="0" y2="1"><stop stop-color="#83ebff"/><stop offset=".36" stop-color="#2785ff"/><stop offset="1" stop-color="#2933c2"/></linearGradient>
+ <linearGradient id="front" x1=".2" y1="0" x2=".81" y2="1"><stop stop-color="#45d3ff"/><stop offset=".46" stop-color="#117fff"/><stop offset="1" stop-color="#4841ec"/></linearGradient>
+ <linearGradient id="shine" x1=".5" y1="0" x2=".5" y2="1"><stop stop-color="#fff" stop-opacity=".72"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+ <linearGradient id="metal" x1=".35" x2=".55" y1="0" y2="1"><stop stop-color="#fff"/><stop offset=".6" stop-color="#e6f5ff"/><stop offset="1" stop-color="#b5dbff"/></linearGradient>
+</defs>
+<path d="M17 65Q17 34 48 34H91C114 34 113 55 137 55H208Q239 55 239 86V185Q239 219 203 219H53Q17 219 17 185Z" fill="url(#rear)"/>
+<path d="M32 95Q32 72 56 72H200Q225 72 225 95V125H32Z" fill="#b5f3ff"/>
+<path d="M15 113Q13 82 45 82H211Q243 82 241 113L235 193Q233 224 201 224H55Q23 224 21 193Z" fill="#1c44d8"/>
+<path d="M15 111Q13 81 45 81H211Q243 81 241 111L235 189Q233 220 201 220H55Q23 220 21 189Z" fill="url(#front)"/>
+<path d="M17 109Q15 83 45 83H211Q241 83 239 109" stroke="url(#shine)" stroke-width="4" fill="none"/>
+<path d="M111 81H145V151H111Z" fill="#0c41bd" opacity=".72"/>
+<path d="M111 82H132V92H111ZM124 94H145V104H124ZM111 106H132V116H111ZM124 118H145V128H124ZM111 130H132V140H111Z" fill="#defaff"/>
+<rect x="102" y="137" width="52" height="32" rx="12" fill="#163cc1" opacity=".55"/>
+<rect x="102" y="133" width="52" height="30" rx="12" fill="url(#metal)"/>
+<rect x="117" y="142" width="22" height="13" rx="6" fill="#1d73de"/>
+<path fill="#102fbd" opacity=".45" d="M119 152H137L153 189Q157 205 142 205H114Q99 205 103 189Z"/>
+<path fill="url(#metal)" fill-rule="evenodd" d="M119 148Q128 143 137 148L153 184Q157 200 142 200H114Q99 200 103 184ZM115 183Q115 180 120 180H136Q141 180 141 185T136 190H120Q115 190 115 183Z"/>
+</svg>

@@ -1,0 +1,41 @@
+# AstraZip
+
+拖入压缩包就能浏览目录、看图、改文本。只需其中几份文件时，选中后按 `Ctrl+E`。不知道包里是否已经套了一层文件夹时，用智能解压。
+
+[下载安装包](https://github.com/zybin7890/AstraZip/releases/latest) · [完整用法与快捷键](zip/README.md) · [从源码构建](BUILDING.md)
+
+![中文界面下浏览压缩包](docs/archive.png)
+
+## 常用场景
+
+- **解压到合适的位置**　顶层有多个项目时，智能解压会创建同名文件夹。遇到重名文件，默认在新文件名末尾加序号。
+- **检查下载的文件**　可以测试归档、对比 SHA-256、检查文件是否完整。提取前检查路径，写入临时目录并验证后再合并到目标文件夹。
+- **压缩并分享**　支持 ZIP、7Z、ZIPX、TAR、GZ、BZ2、XZ 和组合格式，可设置分卷、压缩级别及密码。需要中文密码时请用 7Z。
+- **批处理脚本**　命令行会返回 JSON。可以列目录、创建归档、解压选定文件或测试归档。
+
+```powershell
+.\AstraZip.exe --list "资料.zip" | ConvertFrom-Json
+.\AstraZip.exe --extract-to ".\导出" "资料.zip" "项目/说明.txt" | ConvertFrom-Json
+```
+
+## 速度与格式
+
+常见的 ZIP 文件可并行解压，Windows 版对大文件使用内存映射。符合条件的 7Z 通过同目录的 7-Zip 动态库直接提取，其他格式按需调用 7-Zip。速度受归档结构、磁盘、系统缓存和文件数量影响。
+
+Debian 版使用系统的 7zip。解压部分 RAR 和 CBR 时还需要系统提供 7zip-rar。程序不写入 RAR 或 LZH，也不生成自解压 EXE。
+
+![启动画面](docs/welcome.png)
+
+## 安装
+
+Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解压后再打开 `AstraZip.exe`。发行包未做代码签名，可按同一版本的 `SHA256SUMS.txt` 核对文件。
+
+Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
+
+```sh
+sudo apt install ./astrazip_1.0.0_amd64.deb
+```
+
+## 许可
+
+[自有代码许可](LICENSE) 允许非商业使用和修改。商业用途、部分或完整的 Rust 改写需另获书面许可。[第三方组件](THIRD_PARTY.md) 各自沿用原许可。

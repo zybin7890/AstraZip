@@ -1,0 +1,144 @@
+#pragma once
+
+#include <QDateTime>
+#include <QFileInfo>
+#include <QHash>
+#include <QList>
+#include <QStringList>
+#include <QTemporaryDir>
+#include <functional>
+#include <memory>
+
+namespace az {
+
+struct Error {
+    enum Type { General, Password, Cancelled };
+    QString message;
+    QString detail = {};
+    Type type = General;
+};
+
+struct Entry {
+    QString path, modified, method, crc, comment, attributes;
+    qint64 size = -1, packed = -1;
+    bool folder = false, encrypted = false, synthetic = false, link = false;
+    quint32 dataOffset = 0, dataCrc = 0;
+    qint64 modifiedMs = 0;
+    bool deflated = false;
+    QString name() const { return path.section('/', -1); }
+    QString parent() const { return path.section('/', 0, -2); }
+};
+
+struct Archive {
+    QString path, format, comment, method;
+    qint64 size = 0, unpacked = 0;
+    QDateTime modified;
+    int files = 0, folders = 0, volumes = 1, codepage = 0;
+    bool encrypted = false, solid = false, nativeZip = false, nativeSeven = false;
+    QList<Entry> entries;
+    QHash<QString, int> index;
+    QHash<QString, QList<int>> children;
+    // Compressed tar uses the inner archive for browsing and extraction.
+    std::shared_ptr<QTemporaryDir> cache;
+    QString inner;
+    QString source() const { return inner.isEmpty() ? path : inner; }
+    QString name() const;
+    QString stem() const;
+    bool editable() const;
+    QString extractTo(bool smart = true, bool folderForSingleFile = false) const;
+    const Entry &entry(const QString &path) const;
+};
+
+enum class Conflict { Rename, Skip, Replace };
+struct Unpack {
+    QString destination;
+    QStringList selection;
+    Conflict conflict = Conflict::Rename;
+    bool scan = false;
+};
+struct Unpacked {
+    int written = 0, skipped = 0, renamed = 0;
+    QStringList roots;
+};
+struct Pack {
+    QString path;
+    QStringList inputs;
+    QString format = "zip";
+    int level = 5;
+    QString password;
+    int volumeMiB = 0;
+    bool hideNames = true, solid = true, replace = false, verify = true;
+    QString method, comment;
+    int threads = 0;
+    bool skipThumbs = false, utf8 = true, preserveNtfs = true, skipRoot = false;
+};
+struct Edit {
+    enum Mode { Add, Delete, Rename, Folder, Comment } mode;
+    QStringList paths;
+    QString target = {};
+};
+struct Digest {
+    QString crc32, sha256, sha512, md5;
+};
+
+bool validPath(const QString &path);
+QString formatSize(qint64 n);
+QStringList compactSelection(QStringList selection);
+QStringList packFormats();
+QString canonicalFormat(const QString &suffix);
+bool rawStream(const QString &suffix);
+QString archiveFilter();
+bool looksLikeArchive(const QString &name);
+
+class Engine {
+public:
+    std::function<void(int, const QString &)> progress;
+    std::function<bool()> cancelled;
+    bool forceExternal = false, verifyChanges = true, copyZone = true;
+    int threads = 0, memoryMiB = 384;
+    static QString executable();
+    Archive open(const QString &path, const QString &password = {}, int codepage = 0);
+    void test(const Archive &archive, const QString &password = {});
+    QByteArray preview(const Archive &archive, const QString &member, const QString &password = {});
+    Unpacked extract(const Archive &archive, const Unpack &opts, const QString &password = {});
+    QString create(const Pack &opts);
+    QString convert(const Archive &archive, Pack opts, const QString &password = {});
+    void edit(const Archive &archive, const Edit &change);
+    Digest hash(const QString &file);
+    int repair(const QString &source, const QString &destination);
+    QString scan(const Archive &archive, const QString &password = {});
+    static constexpr qint64 previewLimit = 32 * 1024 * 1024;
+
+private:
+    void check() const;
+    void notify(QString message, int percent = -1);
+    QByteArray command(QStringList args, const QString &password = {},
+                       const QString &cwd = {}, qint64 limit = 0);
+    void copyFile(const QString &src, const QString &dst);
+    Archive list(const QString &file, const QString &password, int codepage);
+    QString scanFiles(const QString &directory, const Archive &archive, const QList<int> &indices);
+    QStringList inputList(const QStringList &inputs, const QString &output);
+    QString label;
+};
+
+namespace detail {
+void indexEntries(Archive &archive);
+void unchanged(const Archive &archive);
+void ensureDirectory(const QString &path);
+void writeNames(const QString &file, const QStringList &names);
+bool linked(const QFileInfo &file);
+#ifdef Q_OS_WIN
+bool readSeven(Archive &archive, const Engine &engine);
+bool unpackSeven(const Archive &archive, const QString &stage, const Engine &engine);
+#endif
+bool readZip(Archive &archive, const Engine &engine);
+QByteArray readMember(const Archive &archive, const Entry &entry);
+void setComment(const QString &path, const QString &text);
+void unpackZip(const Archive &archive, const QList<int> &indices, const QString &destination,
+               const Engine &engine);
+QStringList readFlags(int codepage);
+void markOrigin(const Archive &archive, const QList<int> &indices, const QString &stage);
+void copyOrigin(const QString &source, const QString &destination);
+}
+
+} // namespace az

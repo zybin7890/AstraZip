@@ -1,0 +1,31 @@
+set(DF third_party/libdeflate)
+add_library(az_deflate STATIC
+    ${DF}/lib/arm/cpu_features.c ${DF}/lib/x86/cpu_features.c
+    ${DF}/lib/deflate_decompress.c ${DF}/lib/crc32.c ${DF}/lib/utils.c)
+set_target_properties(az_deflate PROPERTIES AUTOMOC OFF C_STANDARD 11 C_EXTENSIONS ON)
+target_include_directories(az_deflate PUBLIC ${DF})
+add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp safety.c maintenance.cpp)
+target_include_directories(astra_archive PUBLIC .)
+target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE az_deflate)
+
+add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp)
+target_link_libraries(astra_zip_ui PUBLIC astra_archive Qt6::Widgets Qt6::Concurrent)
+if(WIN32)
+  target_sources(astra_archive PRIVATE seven_win.cpp)
+  target_link_libraries(astra_archive PRIVATE ole32 oleaut32 uuid)
+  target_compile_definitions(astra_archive PRIVATE _WIN32_WINNT=0x0A00)
+  target_link_libraries(astra_zip_ui PRIVATE dwmapi advapi32 shell32)
+endif()
+
+add_executable(AstraZip WIN32 main.cpp cli.cpp)
+target_link_libraries(AstraZip PRIVATE astra_zip_ui)
+
+if(BUILD_TESTING)
+  add_executable(archive_test tests/archive_test.cpp)
+  target_link_libraries(archive_test PRIVATE astra_archive Qt6::Test)
+  add_test(NAME zip_engine COMMAND archive_test)
+  add_executable(zip_ui_test tests/ui_test.cpp)
+  target_link_libraries(zip_ui_test PRIVATE astra_zip_ui Qt6::Test)
+  add_test(NAME zip_ui COMMAND zip_ui_test)
+  set_tests_properties(zip_ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

@@ -1,0 +1,100 @@
+#pragma once
+
+#include "archive.h"
+#include "design.h"
+#include <QDialog>
+#include <QImage>
+
+class QCheckBox;
+class QComboBox;
+class QLineEdit;
+class QRadioButton;
+class QTreeWidget;
+class QTreeView;
+class QFileSystemModel;
+class QLabel;
+class QHBoxLayout;
+class QPlainTextEdit;
+class QStackedWidget;
+
+namespace az {
+QStringList getInputs(QWidget *parent);
+QStringList codePageNames();
+QList<int> codePages();
+
+class PackDialog final : public QDialog {
+    Options &options;
+    const Archive *original;
+    QString preferredFolder;
+    QTreeWidget *sources;
+    QLineEdit *output;
+    QComboBox *format, *levels, *volumes;
+    QCheckBox *verify, *discard, *each, *more;
+    QPushButton *password, *advanced;
+    Pack settings;
+    bool customName=false;
+    void updateName(bool keepStem);
+    void addFiles(const QStringList &files);
+    void advancedSettings();
+    void accept() override;
+    void dragEnterEvent(QDragEnterEvent *) override;
+    void dropEvent(QDropEvent *) override;
+public:
+    QList<Pack> plans;
+    bool recycle = false;
+    PackDialog(QWidget *parent,Options &prefs,const QStringList &files={},const Archive *convert=nullptr,
+               const QString &destination={});
+};
+
+class ExtractDialog final : public QDialog {
+    Options &options;
+    const Archive &archive;
+    bool nested=false;
+    QComboBox *folder, *after;
+    QRadioButton *selected;
+    QCheckBox *named, *remember, *afterEnabled;
+    QTreeView *paths;
+    QFileSystemModel *fs;
+    void choosePath(const QString &path);
+    void accept() override;
+public:
+    Unpack request;
+    bool recycle = false, quit = false;
+    ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QStringList selection,
+                  const QString &outerDirectory={});
+};
+
+class PreviewDialog final : public QDialog {
+    QPlainTextEdit *text;
+    QString original;
+    QByteArray source;
+    QByteArray textData() const;
+    void reject() override;
+    QLabel *picture;
+    QImage image;
+    double scale = 1;
+    bool fit = true;
+    void display();
+    void resizeEvent(QResizeEvent *) override;
+    void wheelEvent(QWheelEvent *) override;
+    void accept() override;
+public:
+    QByteArray edited;
+    PreviewDialog(QWidget *parent,const Entry &item,const QByteArray &data,bool edit);
+};
+
+class SettingsDialog final : public QDialog {
+    Options &prefs;
+    QList<std::function<void()>> changes;
+    QStackedWidget *pages;
+    void initialize();
+    void accept() override;
+public:
+    SettingsDialog(QWidget *parent,Options &options,int initialPage=0);
+};
+void showDigest(QWidget *parent, Options &prefs, QString file);
+void showInfo(QWidget *parent,const QString &title,const QString &content);
+void showGuide(QWidget *parent);
+void showSummary(QWidget *parent, Options &prefs, bool extract, const QString &archive,
+                 const QString &destination, const QString &log, qint64 milliseconds);
+} // namespace az

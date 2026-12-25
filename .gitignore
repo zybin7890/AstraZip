@@ -1,0 +1,8 @@
+/build*/
+/out/
+/dist/
+/.cache/
+*.user
+*.pyc
+__pycache__/
+CMakeUserPresets.json

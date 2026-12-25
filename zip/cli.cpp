@@ -1,0 +1,147 @@
+#include "cli.h"
+#include "archive.h"
+#include <QElapsedTimer>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <cstdio>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
+namespace az {
+namespace {
+int result(const QJsonObject &json, int code = 0) {
+    auto line = QJsonDocument(json).toJson(QJsonDocument::Compact) + '\n';
+#ifdef Q_OS_WIN
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output && output != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(output, line.constData(), DWORD(line.size()), &written, nullptr);
+    }
+#else
+    std::fwrite(line.constData(), 1, size_t(line.size()), stdout);
+#endif
+    return code;
+}
+QString readSecret() {
+    QByteArray line;
+#ifdef Q_OS_WIN
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD n = 0;
+    char c;
+    while (line.size() < 65536 && ReadFile(input, &c, 1, &n, nullptr) && n == 1 && c != '\n')
+        line += c;
+#else
+    QFile f;
+    if (f.open(stdin, QIODevice::ReadOnly)) line = f.readLine(65536);
+    if (line.endsWith('\n')) line.chop(1);
+#endif
+    if (line.endsWith('\r')) line.chop(1);
+    if (line.isEmpty() || line.size() >= 65536 || !line.isValidUtf8()) throw Error{"请输入一行 UTF-8 密码。"};
+    const auto password = QString::fromUtf8(line);
+    line.fill('\0');
+    return password;
+}
+}
+
+int commandLine(const QStringList &args) {
+    const auto help = QStringLiteral(
+        "AstraZip [--engine auto|7z] [--conflict rename|skip|replace] [--password-stdin] "
+        "[--level 0..9] [--volume-mib N] --extract-to DIR ARCHIVE [MEMBER...] | "
+        "--list ARCHIVE | --test ARCHIVE | --create OUTPUT INPUT... | --hash FILE");
+    try {
+        if (args == QStringList{"--help"}) return result({
+            {"ok", true}, {"usage", help},
+            {"formats", QJsonArray::fromStringList(packFormats())},
+            {"desktop", "--browse|--choose|--smart|--here|--named|--check ARCHIVE | "
+                        "--checksum FILE | --pack|--quick-zip|--quick-7z INPUT..."}
+        });
+        Engine engine;
+        Unpack options;
+        Pack pack;
+        QString password;
+        QStringList rest = args;
+        while (rest.size() >= 2) {
+            const auto arg = rest.first();
+            if (arg == "--password-stdin") {
+                password = readSecret();
+                rest.removeFirst();
+                continue;
+            }
+            if (arg == "--engine") {
+                if (rest[1] == "7z") engine.forceExternal = true;
+                else if (rest[1] != "auto") throw Error{help};
+            } else if (arg == "--conflict") {
+                if (rest[1] == "skip") options.conflict = Conflict::Skip;
+                else if (rest[1] == "replace") options.conflict = Conflict::Replace;
+                else if (rest[1] != "rename") throw Error{help};
+            } else if (arg == "--level" || arg == "--volume-mib") {
+                bool ok = false;
+                const int value = rest[1].toInt(&ok);
+                if (!ok || value < 0 || (arg == "--level" && value > 9)) throw Error{help};
+                if (arg == "--level") pack.level = value;
+                else pack.volumeMiB = value;
+            } else break;
+            rest = rest.mid(2);
+        }
+        if (rest.size() < 2) throw Error{help};
+        const auto op = rest.takeFirst();
+        QElapsedTimer timer;
+        timer.start();
+        QJsonObject out{{"ok", true}};
+        if (op == "--create" && rest.size() >= 2) {
+            pack.path = rest.takeFirst();
+            pack.inputs = rest;
+            pack.password = password;
+            pack.format.clear();
+            for (const auto &fmt : packFormats())
+                if (fmt.size()>pack.format.size() && pack.path.endsWith("." + fmt, Qt::CaseInsensitive)) pack.format = fmt;
+            out["path"] = engine.create(pack);
+            out["engine"] = "7z";
+        } else if (op == "--hash" && rest.size() == 1) {
+            const auto d = engine.hash(rest.first());
+            out["sha256"] = d.sha256;
+            out["sha512"] = d.sha512;
+            out["md5"] = d.md5;
+            out["crc32"] = d.crc32;
+        } else if ((op == "--extract-to" && rest.size() >= 2) ||
+                   ((op == "--test" || op == "--list") && rest.size() == 1)) {
+            if (op == "--extract-to") options.destination = rest.takeFirst();
+            const auto a = engine.open(rest.takeFirst(), password);
+            out["engine"] = a.nativeZip && op != "--test" ? "libdeflate" : "7z";
+            out["format"] = a.format;
+            out["files"] = a.files;
+            out["bytes"] = a.unpacked;
+            out["listMs"] = timer.elapsed();
+            if (op == "--extract-to") {
+                options.selection = rest;
+                const auto info = engine.extract(a, options, password);
+                out["files"] = info.written;
+                out["skipped"] = info.skipped;
+                out["renamed"] = info.renamed;
+                if (!rest.isEmpty()) {
+                    qint64 size = 0;
+                    for (const auto &key : compactSelection(rest)) size += std::max<qint64>(0, a.entry(key).size);
+                    out["bytes"] = size;
+                }
+            } else if (op == "--test") engine.test(a, password);
+            else {
+                QJsonArray entries;
+                for (const auto &item : a.entries) {
+                    entries.append(QJsonObject{{"name", item.path}, {"folder", item.folder}, {"size", item.size},
+                                              {"packed", item.packed}, {"crc", item.crc}, {"encrypted", item.encrypted}});
+                }
+                out["entries"] = entries;
+            }
+        } else throw Error{help};
+        out["elapsedMs"] = timer.elapsed();
+        return result(out);
+    } catch (const Error &e) {
+        return result({{"ok", false}, {"error", e.message}, {"detail", e.detail}}, e.type == Error::Password ? 3 : 2);
+    } catch (const std::exception &e) {
+        return result({{"ok", false}, {"error", QString::fromUtf8(e.what())}}, 2);
+    }
+}
+} // namespace az

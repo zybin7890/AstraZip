@@ -1,0 +1,340 @@
+#include "jobs.h"
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDialog>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFormLayout>
+#include <QFutureWatcher>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTimer>
+#include <QtConcurrentRun>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <wincred.h>
+#endif
+
+namespace az {
+namespace {
+struct Credential {
+    QString name, secret;
+    ~Credential() { secret.fill(QChar(0)); }
+};
+#ifdef Q_OS_WIN
+const QString prefix = "AstraZip:Archive:";
+QList<Credential> entries() {
+    QList<Credential> list;
+    DWORD count = 0;
+    PCREDENTIALW *items = nullptr;
+    auto filter = (prefix + "*").toStdWString();
+    if (CredEnumerateW(filter.c_str(), 0, &count, &items)) {
+        for (DWORD i = 0; i < count; ++i) {
+            const auto *s = items[i];
+            if (s->Type != CRED_TYPE_GENERIC) continue;
+            auto key = QString::fromWCharArray(s->TargetName);
+            if (!key.startsWith(prefix)) continue;
+            list.append(Credential{key.mid(prefix.size()), QString::fromUtf8(
+                reinterpret_cast<const char *>(s->CredentialBlob), s->CredentialBlobSize)});
+        }
+        CredFree(items);
+    }
+    return list;
+}
+bool storeSecret(const Credential &s) {
+    CREDENTIALW c{};
+    auto target = (prefix+s.name).toStdWString();
+    auto data = s.secret.toUtf8();
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = target.data();
+    c.CredentialBlob = reinterpret_cast<LPBYTE>(data.data());
+    c.CredentialBlobSize = DWORD(data.size());
+    c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    bool ok = CredWriteW(&c,0);
+    data.fill('\0');
+    return ok;
+}
+bool removeSecret(const QString &name) {
+    return CredDeleteW((prefix + name).toStdWString().c_str(),CRED_TYPE_GENERIC,0);
+}
+#else
+// No password is written to a file or sent through a shell. On desktops
+// without a keyring backend, manually saved passwords live for this session.
+QList<Credential> session;
+QList<Credential> entries() { return session; }
+bool removeSecret(const QString &name) {
+    return session.removeIf([&](const Credential &x) {return x.name==name;}) > 0;
+}
+bool storeSecret(const Credential &s) {
+    removeSecret(s.name);
+    session.append(s);
+    return true;
+}
+#endif
+
+class Progress final : public QDialog {
+    std::atomic_bool stopped{false}, paused{false};
+    std::mutex mutex;
+    std::condition_variable wake;
+    QLabel *name, *percent, *time;
+    QProgressBar *bar;
+    QPushButton *stop, *pause;
+    QTimer timer;
+    QElapsedTimer elapsed;
+public:
+    explicit Progress(QWidget *p, const QString &title, bool allowPause) : QDialog(p) {
+        setWindowTitle(title);
+        setObjectName("jobDialog");
+        setWindowModality(Qt::ApplicationModal);
+        setFixedWidth(460);
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(17,18,17,14);
+        layout->setSpacing(12);
+        auto *top = new QHBoxLayout;
+        name = new QLabel(title); name->setTextFormat(Qt::PlainText);
+        percent = new QLabel;
+        top->addWidget(name,1); top->addWidget(percent);
+        layout->addLayout(top);
+        bar = new QProgressBar;
+        bar->setTextVisible(false);
+        bar->setFixedHeight(14);
+        bar->setRange(0,0);
+        layout->addWidget(bar);
+        time = new QLabel("已用时间  00:00");
+        time->setObjectName("muted");
+        auto *bottom = new QHBoxLayout;
+        bottom->addWidget(time); bottom->addStretch();
+        pause = button("暂停");
+        pause->setVisible(allowPause);
+        stop = button("停止");
+        bottom->addWidget(pause); bottom->addWidget(stop);
+        layout->addLayout(bottom);
+        connect(stop,&QPushButton::clicked,this,&Progress::reject);
+        connect(pause,&QPushButton::clicked,this,[this] {
+            paused = !paused.load();
+            pause->setText(paused ? "继续" : "暂停");
+            wake.notify_all();
+        });
+        connect(&timer,&QTimer::timeout,this,[this] {
+            const auto s = elapsed.elapsed()/1000;
+            time->setText(QString("已用时间  %1:%2").arg(s/60,2,10,QChar('0')).arg(s%60,2,10,QChar('0')));
+        });
+        elapsed.start();
+        timer.start(500);
+    }
+    void reject() override {
+        stopped = true;
+        paused = false;
+        stop->setEnabled(false); pause->setEnabled(false);
+        stop->setText("正在停止");
+        wake.notify_all();
+    }
+    bool cancellation() {
+        if (paused.load()) {
+            std::unique_lock guard(mutex);
+            while (paused.load() && !stopped.load()) wake.wait_for(guard,std::chrono::milliseconds(120));
+        }
+        return stopped.load();
+    }
+    void setValue(int value, const QString &text) {
+        QMetaObject::invokeMethod(this,[this,value,text] {
+            name->setToolTip(text);
+            name->setText(name->fontMetrics().elidedText(text,Qt::ElideMiddle,365));
+            if (value < 0) { bar->setRange(0,0); percent->clear(); }
+            else {
+                bar->setRange(0,100); bar->setValue(value);
+                percent->setText(QString::number(value)+"%");
+            }
+        },Qt::QueuedConnection);
+    }
+};
+}
+
+void configure(Engine &engine, const Options &opts) {
+    engine.forceExternal = !opts.enabled("parallel",true);
+    engine.threads = std::clamp(opts.number("threads"),0,32);
+    engine.memoryMiB = std::clamp(opts.number("memory",384),32,384);
+    engine.verifyChanges = opts.enabled("testEdit", true);
+    engine.copyZone = opts.enabled("copyZone", true);
+}
+
+bool runJob(QWidget *parent, const Options &options, const QString &title,
+            const std::function<void(Engine &)> &task, QString *password, bool canPause) {
+    for (;;) {
+        Progress dialog(parent,title,canPause);
+        QEventLoop loop;
+        QFutureWatcher<void> watcher;
+        std::optional<Error> error;
+        QTimer show;
+        show.setSingleShot(true);
+        QObject::connect(&show,&QTimer::timeout,&loop,&QEventLoop::quit);
+        QObject::connect(&watcher,&QFutureWatcher<void>::finished,&loop,&QEventLoop::quit);
+        Engine engine;
+        configure(engine, options);
+        engine.cancelled = [&] {return dialog.cancellation();};
+        engine.progress = [&](int percent,const QString &message) {dialog.setValue(percent,message);};
+        auto future = QtConcurrent::run([&] {
+            try { task(engine); }
+            catch (const Error &e) { error = e; }
+            catch (const std::exception &ex) { error = Error{"操作失败。", QString::fromUtf8(ex.what())}; }
+            catch (...) { error = Error{"处理文件时发生未知错误。"}; }
+        });
+        watcher.setFuture(future);
+        show.start(180);
+        // The nested loop prevents changes to the archive snapshot. Modal progress
+        // is delayed to avoid flashing a dialog for ordinary small archives.
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+        if (!future.isFinished()) {
+            dialog.show();
+            loop.exec();
+        }
+        future.waitForFinished();
+        show.stop();
+        dialog.hide();
+        if (!error) return true;
+        if (error->type == Error::Cancelled) return false;
+        if (error->type == Error::Password && password) {
+            auto next = promptPassword(parent,false,error->message);
+            if (!next) return false;
+            *password = *next;
+            continue;
+        }
+        report(parent,title,error->message,error->detail);
+        return false;
+    }
+}
+
+std::optional<QString> promptPassword(QWidget *parent, bool repeat,
+                                      const QString &message, const QString &initial) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle("输入密码");
+    dialog.setObjectName("passwordDialog");
+    dialog.setMinimumWidth(400);
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(15,16,15,14);
+    layout->setSpacing(12);
+    auto *desc = new QLabel(message);
+    desc->setTextFormat(Qt::PlainText);desc->setWordWrap(true);
+    layout->addWidget(desc);
+    auto *form = new QFormLayout;
+    auto *first = new QLineEdit(initial);
+    auto *second = new QLineEdit(initial);
+    first->setObjectName("password");second->setObjectName("confirmPassword");
+    first->setEchoMode(QLineEdit::Password);second->setEchoMode(QLineEdit::Password);
+    form->addRow("输入密码",first);
+    form->addRow("重新输入密码",second);
+    form->setRowVisible(second,repeat);
+    layout->addLayout(form);
+    auto *show = new QCheckBox("显示密码");
+    layout->addWidget(show);
+    auto *row = new QHBoxLayout;
+    auto *manager = button("密码管理器…");
+    auto *ok = button("确定",true);
+    auto *cancel = button("取消");
+    row->addWidget(manager);row->addStretch();row->addWidget(ok);row->addWidget(cancel);
+    layout->addLayout(row);
+    QObject::connect(manager,&QPushButton::clicked,&dialog,[&] {
+        QString value;
+        showPasswords(&dialog,&value);
+        if (!value.isEmpty()) { first->setText(value);second->setText(value); }
+    });
+    QObject::connect(show,&QCheckBox::toggled,&dialog,[=](bool visible) {
+        for (auto *box : {first,second}) box->setEchoMode(visible?QLineEdit::Normal:QLineEdit::Password);
+    });
+    QObject::connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
+    QObject::connect(ok,&QPushButton::clicked,&dialog,[&] {
+        if (!repeat && first->text().isEmpty()) { first->setFocus(); return; }
+        if (repeat && first->text()!=second->text()) {
+            report(&dialog,"输入密码","两次输入的密码不一致。");
+            second->selectAll();second->setFocus();return;
+        }
+        dialog.accept();
+    });
+    ok->setDefault(true);
+    first->selectAll();
+    if (dialog.exec()==QDialog::Accepted) return first->text();
+    return {};
+}
+
+void showPasswords(QWidget *parent, QString *choice) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle("密码管理器");
+    dialog.resize(420,305);
+    auto *layout = new QVBoxLayout(&dialog);
+#ifdef Q_OS_WIN
+    layout->addWidget(new QLabel("手动保存的密码由当前 Windows 用户的凭据管理器保管。"));
+#else
+    layout->addWidget(new QLabel("密码仅保留至本次程序退出，不写入磁盘。"));
+#endif
+    auto *list = new QListWidget;
+    layout->addWidget(list,1);
+    auto *row = new QHBoxLayout;
+    auto *create = button("添加"), *edit = button("编辑"), *remove = button("删除");
+    auto *ok = button(choice ? "使用" : "关闭",true);
+    row->addWidget(create);row->addWidget(edit);row->addWidget(remove);row->addStretch();row->addWidget(ok);
+    layout->addLayout(row);
+    auto saved = entries();
+    auto refresh = [&] {
+        list->clear();
+        for (const auto &e : std::as_const(saved)) list->addItem(e.name);
+        list->setCurrentRow(list->count()>0?0:-1);
+        edit->setEnabled(!saved.isEmpty());remove->setEnabled(!saved.isEmpty());
+        ok->setEnabled(!choice || !saved.isEmpty());
+    };
+    refresh();
+    auto change = [&](int index) {
+        QDialog editor(&dialog);
+        editor.setWindowTitle("密码信息");
+        editor.setMinimumWidth(330);
+        auto *form = new QFormLayout(&editor);
+        auto *name = new QLineEdit;
+        auto *secret = new QLineEdit;
+        if (index>=0) {name->setText(saved.at(index).name);secret->setText(saved.at(index).secret);}
+        name->setReadOnly(index>=0);
+        secret->setEchoMode(QLineEdit::Password);
+        auto *reveal = new QCheckBox("显示密码");
+        form->addRow("显示名称",name);form->addRow("密码",secret);form->addRow("",reveal);
+        auto *save = button("确定",true);
+        form->addRow("",save);
+        QObject::connect(reveal,&QCheckBox::toggled,&editor,[=](bool yes) {
+            secret->setEchoMode(yes?QLineEdit::Normal:QLineEdit::Password);
+        });
+        QObject::connect(save,&QPushButton::clicked,&editor,[&] {
+            Credential s{name->text().trimmed(),secret->text()};
+            if (s.name.isEmpty() || s.secret.isEmpty()) {report(&editor,"密码信息","请输入名称和密码。");return;}
+            if (index<0 && std::any_of(saved.begin(),saved.end(),[&](const auto &item){
+                    return item.name.compare(s.name,Qt::CaseInsensitive)==0;})) {
+                report(&editor,"密码信息","名称已存在。");return;
+            }
+            if (!storeSecret(s)) {report(&editor,"密码信息","无法保存到系统凭据管理器。");return;}
+            editor.accept();
+        });
+        if (editor.exec()==QDialog::Accepted) {saved=entries();refresh();}
+    };
+    QObject::connect(create,&QPushButton::clicked,&dialog,[&] {change(-1);});
+    QObject::connect(edit,&QPushButton::clicked,&dialog,[&] {if (list->currentRow()>=0) change(list->currentRow());});
+    QObject::connect(remove,&QPushButton::clicked,&dialog,[&] {
+        if (list->currentRow()<0) return;
+        auto name = saved.at(list->currentRow()).name;
+        if (confirm(&dialog,"密码管理器","删除保存的密码 “"+name+"”？","删除")) {
+            if (removeSecret(name)) {saved=entries();refresh();}
+            else report(&dialog,"密码管理器","未能删除密码。");
+        }
+    });
+    QObject::connect(ok,&QPushButton::clicked,&dialog,[&] {
+        if (choice && list->currentRow()>=0) *choice=saved.at(list->currentRow()).secret;
+        dialog.accept();
+    });
+    QObject::connect(list,&QListWidget::itemDoubleClicked,&dialog,[&] {if (choice) ok->click();else edit->click();});
+    dialog.exec();
+}
+} // namespace az

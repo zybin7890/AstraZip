@@ -102,7 +102,7 @@ QString Window::displayPath() const {
 void Window::buildUi() {
     menuBar()->setNativeMenuBar(false);
 #ifdef Q_OS_WIN
-    menuBar()->setFixedHeight(22);
+    menuBar()->setFixedHeight(std::max(22,menuBar()->fontMetrics().height()+5));
 #else
     // Linux CJK fonts may need a taller line. Qt hides actions clipped by the bar.
     menuBar()->setMinimumHeight(22);
@@ -256,7 +256,7 @@ void Window::buildUi() {
     stack->addWidget(home);stack->addWidget(browser);
     auto *strip=statusBar();
     strip->setFixedHeight(29);
-    strip->setSizeGripEnabled(false);
+    strip->setSizeGripEnabled(true);
     auto tool=[&](Glyph g,QString hint,auto fn) {
         auto *b=new QToolButton;
         b->setIcon(icon(g,16,colors().subdued));b->setIconSize({16,16});
@@ -274,9 +274,6 @@ void Window::buildUi() {
     gap->setFixedWidth(14);
     strip->addPermanentWidget(gap);
     strip->addPermanentWidget(summary);
-    auto *edge=new QWidget;
-    edge->setFixedWidth(10);
-    strip->addPermanentWidget(edge);
     connect(nav,&Navigator::activated,this,[this](QString path){activate(path);});
     connect(nav,&Navigator::selectionUpdated,this,&Window::updateState);
     connect(nav,&Navigator::contextRequested,this,&Window::fileMenu);
@@ -313,7 +310,8 @@ void Window::applyOptions() {
     tools->setVisible(prefs.number("toolbar")!=2);
     tools->showButtons(prefs.get("hidden").toStringList());
     nav->applyOptions();
-    statusBar()->setStyleSheet("QStatusBar{background:"+QString(colors().dark?"#353535":"#f0f0f0")+";}");
+    statusBar()->setStyleSheet("QStatusBar{background:"+QString(colors().dark?"#353535":"#f0f0f0")+";}"
+                               "QToolButton:checked{background:"+colors().bg.name()+";border:1px solid "+colors().line.name()+";}");
     statusBar()->setVisible(ready() && prefs.enabled("status",true));
     updateState();
 }

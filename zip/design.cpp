@@ -238,13 +238,22 @@ void drawGlyph(QPainter &p, Glyph g, const QColor &ink) {
         }
         break;
     }
-    case Glyph::Documents: {
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#e1edf8"));rounded(5,2,22,28,2.5);
-        p.setBrush(QColor("#85bdf6"));rounded(9,6,9,4,1);
-        p.setBrush(QColor("#4478aa"));
-        for(int i=0;i<3;++i)rounded(9,14+4*i,i==2?10:14,1.7,.75);
+    case Glyph::Documents:
+        p.setPen(Qt::NoPen);p.setBrush(ink);
+        rounded(4,10,17,19,2);
+        p.drawPolygon(QPolygonF{{10,3},{21,3},{28,10},{28,23},{23,23},{23,8},{10,8}});
+        p.setCompositionMode(QPainter::CompositionMode_Clear);
+        rounded(8,15,9,2,1);rounded(8,20,7,2,1);
         break;
+    case Glyph::Panel:
+        p.setPen(Qt::NoPen);p.setBrush(ink);
+        rounded(2,4,28,6,2);rounded(2,12,8,16,1.5);rounded(12,12,18,16,1.5);
+        break;
+    case Glyph::Shield: {
+        QPainterPath shield;
+        shield.moveTo(16,2);shield.lineTo(29,7);shield.lineTo(28,17);
+        shield.quadTo(27,24,16,30);shield.quadTo(5,24,4,17);shield.lineTo(3,7);
+        shield.closeSubpath();p.fillPath(shield,ink);break;
     }
     case Glyph::Photos: {
         p.setPen(Qt::NoPen);
@@ -276,8 +285,11 @@ void drawGlyph(QPainter &p, Glyph g, const QColor &ink) {
     case Glyph::Maximize: rounded(4,4,24,24,1);break;
     case Glyph::Rotate: p.drawArc(QRectF(5,5,22,22),80*16,285*16);line(16,1,21,6);line(21,6,16,11);break;
     case Glyph::Tool:
-        p.drawEllipse(QPointF(16,16),9,9);p.drawEllipse(QPointF(16,16),3,3);
-        p.save();p.translate(16,16);for (int i=0;i<8;++i){line(0,-9,0,-13);p.rotate(45);}p.restore();break;
+        p.setPen(Qt::NoPen);p.setBrush(ink);p.drawEllipse(QPointF(16,16),12,12);
+        p.save();p.translate(16,16);
+        for (int i=0;i<8;++i){rounded(-3,-15,6,6,1.5);p.rotate(45);}
+        p.restore();p.setCompositionMode(QPainter::CompositionMode_Clear);
+        p.drawEllipse(QPointF(16,16),5,5);break;
     }
 }
 

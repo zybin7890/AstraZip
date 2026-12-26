@@ -47,7 +47,7 @@ QFrame *line() {
 QLabel *heading(const QString &text) {
     auto *label=new QLabel(text);
     auto font=label->font();font.setBold(true);label->setFont(font);
-    label->setFixedHeight(20);
+    label->setMinimumHeight(20);
     return label;
 }
 QString native(const QString &path) { return QDir::toNativeSeparators(path); }
@@ -106,7 +106,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     setAcceptDrops(!convert);
     compact(this);
     auto *layout=new QVBoxLayout(this);
-    layout->setContentsMargins(11,11,11,9);
+    layout->setContentsMargins(11,14,11,9);
     layout->setSpacing(9);
     layout->addWidget(heading(convert?"转换压缩格式":"添加文件到压缩文件"));
     sources=new QTreeWidget;
@@ -119,12 +119,11 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     sources->setSelectionMode(QAbstractItemView::ExtendedSelection);
     sources->setUniformRowHeights(true);
     sources->setMinimumHeight(90);
-    sources->header()->setFixedHeight(22);
+    sources->header()->setFixedHeight(std::max(22,sources->header()->fontMetrics().height()+4));
     sources->setStyleSheet(
-        "QTreeWidget#packSources{border-radius:7px;padding:1px;}"
-        "QHeaderView{border:0;background:transparent;}"
-        "QHeaderView::section:first{border-top-left-radius:5px;}"
-        "QHeaderView::section:last{border-top-right-radius:5px;border-right:0;}");
+        "QTreeWidget#packSources{border-radius:0;border-color:"+colors().subdued.name()+";padding:0;}"
+        "QHeaderView{border:0;border-radius:0;background:transparent;}"
+        "QHeaderView::section{border:0;padding:1px 4px;}");
     sources->setToolTip("可直接拖入文件或文件夹。使用 Delete 从列表中移除已选项目。");
     layout->addWidget(sources,1);
     auto *sourceRow=new QHBoxLayout;
@@ -165,6 +164,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
         connect(erase,&QShortcut::activated,remove,&QPushButton::click);
     }
     layout->addWidget(line());
+    layout->addSpacing(4);
     layout->addWidget(heading("压缩文件设置"));
     auto *grid=new QGridLayout;
     grid->setHorizontalSpacing(12);grid->setVerticalSpacing(9);
@@ -208,7 +208,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     layout->addLayout(grid);
     auto *checks=new QWidget;
     auto *checkRow=new QHBoxLayout(checks);
-    checkRow->setContentsMargins(0,3,0,3);checkRow->setSpacing(22);
+    checkRow->setContentsMargins(0,3,0,3);checkRow->setSpacing(32);
     verify=new QCheckBox("测试压缩文件(&T)");verify->setObjectName("packVerify");
     verify->setChecked(prefs.enabled("verify",true));
     discard=new QCheckBox("压缩后删除原始文件");discard->setObjectName("packDiscard");
@@ -467,6 +467,7 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     auto *destLabel=new QLabel("目标路径(&D)");destLabel->setFixedWidth(100);
     folder=new ComboBox;
     folder->setObjectName("extractPath");
+    folder->setStyleSheet("QComboBox{min-height:18px;padding:1px 3px;border-radius:2px;}");
     folder->setEditable(true);folder->setInsertPolicy(QComboBox::NoInsert);
     folder->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
     folder->addItems(prefs.get("destinations").toStringList());
@@ -478,15 +479,15 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     auto *side=new QFrame;
     side->setObjectName("locations");
     side->setStyleSheet(
-        "QFrame#locations{background:"+colors().field.name()+";border:1px solid "+colors().line.name()+";border-radius:7px;}"
+        "QFrame#locations{background:"+colors().field.name()+";border:1px solid "+colors().line.name()+";border-radius:0;}"
         "QToolButton{border-radius:6px;padding:4px 2px;}"
         "QToolButton:focus{border:1px solid "+colors().accent.name()+";}");
     auto *bar=new QVBoxLayout(side);
-    bar->setContentsMargins(4,6,4,6);bar->setSpacing(2);
+    bar->setContentsMargins(4,9,4,6);bar->setSpacing(2);
     side->setFixedWidth(100);
     auto place=[&](Glyph g,QString title,QStandardPaths::StandardLocation location,bool computer=false) {
         auto *key=new QToolButton;
-        key->setIcon(icon(g,22,colors().accent));key->setIconSize({22,22});key->setText(title);
+        key->setIcon(icon(g,21,colors().accent));key->setIconSize({21,21});key->setText(title);
         key->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);key->setAutoRaise(true);
         key->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);key->setMaximumHeight(70);
         key->setMinimumHeight(48);
@@ -498,7 +499,7 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
         bar->addWidget(key,1);
     };
     place(Glyph::Desktop,"桌面",QStandardPaths::DesktopLocation);
-    place(Glyph::Documents,"我的文档",QStandardPaths::DocumentsLocation);
+    place(Glyph::Folder,"我的文档",QStandardPaths::DocumentsLocation);
     place(Glyph::Photos,"我的图片",QStandardPaths::PicturesLocation);
     place(Glyph::Computer,"我的电脑",QStandardPaths::HomeLocation,true);
     bar->addStretch();
@@ -520,15 +521,17 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     paths->header()->setStretchLastSection(false);
     paths->header()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
     paths->setStyleSheet(
-        "QTreeView#extractTree{border-radius:7px;padding:2px;}"
+        "QTreeView#extractTree{border-radius:0;border-color:"+colors().subdued.name()+";padding:0;}"
         "QTreeView::item{min-height:19px;padding:0px;}"
         "QTreeView::item:selected{background:"+colors().hover.name()+";border-radius:3px;}"
         "QTreeView::branch:selected{background:"+colors().hover.name()+";}"
         "QTreeView::corner{background:transparent;}");
     browse->addWidget(paths,1);
     layout->addLayout(browse,1);
+    layout->addSpacing(4);
     layout->addWidget(line());
     auto *choices=new QHBoxLayout;
+    choices->setContentsMargins(0,3,0,3);
     auto *which=new QLabel("解压缩：");which->setFixedWidth(100);
     auto *all=new QRadioButton("全部文件(&A)");
     all->setObjectName("extractAll");
@@ -543,7 +546,7 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     layout->addLayout(choices);
     layout->addWidget(line());
     auto *lower=new QGridLayout;
-    lower->setHorizontalSpacing(12);lower->setVerticalSpacing(4);
+    lower->setHorizontalSpacing(12);lower->setVerticalSpacing(2);
     named=new QCheckBox("解压到选定文件夹下与压缩包同名的文件夹(&E)");
     named->setObjectName("extractNamed");
     named->setChecked(prefs.enabled("named",true));
@@ -571,10 +574,10 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     updateActions();
     auto *ok=button("确定"),*cancel=button("取消");
     ok->setObjectName("extractStart");ok->setDefault(true);
-    for(auto *b:{ok,cancel}) b->setFixedSize(80,32);
+    for(auto *b:{ok,cancel}) {b->setMinimumSize(80,32);b->setSizePolicy(QSizePolicy::Minimum,QSizePolicy::Fixed);}
     lower->addWidget(named,0,0,1,2);lower->addWidget(remember,0,2,1,2,Qt::AlignRight);
-    lower->setColumnMinimumWidth(0,100);lower->setContentsMargins(0,0,14,0);
-    lower->addWidget(afterEnabled,1,0);lower->addWidget(after,1,1);lower->setColumnStretch(1,1);
+    lower->setColumnMinimumWidth(0,109);lower->setContentsMargins(0,0,14,0);
+    lower->addWidget(afterEnabled,1,0,Qt::AlignTop);lower->addWidget(after,1,1,Qt::AlignTop);lower->setColumnStretch(1,1);
     lower->addWidget(ok,1,2);lower->addWidget(cancel,1,3);
     layout->addLayout(lower);
     connect(paths->selectionModel(),&QItemSelectionModel::currentChanged,this,[this](const QModelIndex &idx) {

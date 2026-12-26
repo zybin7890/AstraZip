@@ -39,14 +39,17 @@ SettingsDialog::SettingsDialog(QWidget *parent,Options &options,int initialPage)
     menu->setFixedWidth(145);
     menu->setSpacing(1);
     menu->setStyleSheet("QListWidget{border:0;background:transparent;}"
-        "QListWidget::item{height:32px;padding-left:5px;border-radius:6px;}"
+        "QListWidget::item{height:32px;padding-left:3px;border-radius:5px;}"
         "QListWidget::item:hover:!selected{background:"+colors().raised.name()+";}"
         "QListWidget::item:selected{background:"+colors().hover.name()+";color:"+colors().text.name()+";}");
     menu->setIconSize({18,18});
     const QStringList captions{"常规","文件关联","上下文菜单","解压","压缩","查看","安全","高级"};
-    const QList<Glyph> symbols{Glyph::Tool,Glyph::Copy,Glyph::Find,Glyph::Extract,Glyph::Zip,Glyph::View,Glyph::Scan,Glyph::Sliders};
-    for(int i=0;i<captions.size();++i)
-        new QListWidgetItem(icon(symbols.at(i),18,colors().subdued),captions.at(i),menu);
+    const QList<Glyph> symbols{Glyph::Tool,Glyph::Documents,Glyph::Find,Glyph::Extract,Glyph::Zip,Glyph::Panel,Glyph::Shield,Glyph::Sliders};
+    for(int i=0;i<captions.size();++i) {
+        auto glyph=icon(symbols.at(i),18,colors().subdued);
+        glyph.addPixmap(glyph.pixmap({18,18},2.),QIcon::Selected);
+        new QListWidgetItem(glyph,captions.at(i),menu);
+    }
     auto *language=new QHBoxLayout;
     language->setContentsMargins(6,6,4,7);
     auto *globe=new QLabel;
@@ -85,14 +88,16 @@ void SettingsDialog::initialize() {
         scroll->setWidget(content);pages->addWidget(scroll);
         layout=new QVBoxLayout(content);
         layout->setAlignment(Qt::AlignTop);
-        layout->setSpacing(2);
-        layout->setContentsMargins(2,6,32,10);
+        layout->setSpacing(1);
+        layout->setContentsMargins(2,7,32,10);
         auto *header=new QLabel(title);
         auto font=header->font();font.setBold(true);header->setFont(font);
-        layout->addWidget(header);layout->addSpacing(9);
+        layout->addWidget(header);layout->addSpacing(12);
         auto *rule=new QFrame;
         rule->setObjectName("line");rule->setFixedHeight(1);
-        layout->addWidget(rule);layout->addSpacing(7);
+        auto *divider=new QHBoxLayout;
+        divider->setContentsMargins(0,0,12,0);divider->addWidget(rule);
+        layout->addLayout(divider);layout->addSpacing(7);
     };
     auto check=[&](QString key,QString title,bool defaultValue=false) {
         auto *box=new QCheckBox(title);box->setObjectName("opt-"+key);
@@ -126,7 +131,7 @@ void SettingsDialog::initialize() {
         return box;
     };
     auto section=[&](QString title) {
-        layout->addSpacing(14);
+        layout->addSpacing(18);
         auto *label=new QLabel(title);
         label->setContentsMargins(7,0,0,7);layout->addWidget(label);
     };

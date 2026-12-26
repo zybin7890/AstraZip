@@ -17,6 +17,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTableView>
+#include <QStyleOptionHeader>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -30,6 +31,30 @@ QString grouped(qint64 number) {
 bool isPicture(const QString &name) {
     return QStringLiteral(" jpg jpeg png webp bmp gif avif tiff tif ico ").contains(" "+name.section('.',-1).toLower()+" ");
 }
+// Leave the full text width to the column label. Keep native hit testing,
+// section movement, keyboard sorting and header menus.
+class ArchiveHeader final : public QHeaderView {
+public:
+    explicit ArchiveHeader(QWidget *parent):QHeaderView(Qt::Horizontal,parent) {}
+protected:
+    void initStyleOptionForIndex(QStyleOptionHeader *opt,int index) const override {
+        QHeaderView::initStyleOptionForIndex(opt,index);
+        opt->sortIndicator=QStyleOptionHeader::None;
+    }
+    void paintSection(QPainter *p,const QRect &area,int index) const override {
+        p->save();
+        QHeaderView::paintSection(p,area,index);
+        p->restore();
+        if (!isSortIndicatorShown() || index!=sortIndicatorSection())return;
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setPen(QPen(colors().subdued,1.2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        p->translate(area.center().x(),area.top()+2);
+        const qreal dy=sortIndicatorOrder()==Qt::AscendingOrder ? 1.25 : -1.25;
+        p->drawPolyline(QPolygonF{{-3,dy},{0,-dy},{3,dy}});
+        p->restore();
+    }
+};
 template<class Base> class FileView final : public Base {
     std::function<void()> send;
 public:
@@ -204,6 +229,7 @@ Navigator::Navigator(Options &settings) : prefs(settings) {
     table = new FileView<QTableView>([this]{emit dragRequested();});
     icons = new FileView<QListView>([this]{emit dragRequested();});
     table->setObjectName("fileTable");
+    table->setHorizontalHeader(new ArchiveHeader(table));
     icons->setObjectName("fileIcons");
     pages->addWidget(table);
     pages->addWidget(icons);
@@ -241,8 +267,9 @@ Navigator::Navigator(Options &settings) : prefs(settings) {
     }
     icons->setSelectionModel(table->selectionModel());
     auto *header = table->horizontalHeader();
+    header->setSectionsClickable(true);
     header->setSectionsMovable(true);
-    header->setFixedHeight(21);
+    header->setSortIndicatorShown(true);
     header->setMinimumSectionSize(48);
     header->setDefaultAlignment(Qt::AlignLeft|Qt::AlignVCenter);
     header->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -295,13 +322,14 @@ void Navigator::applyOptions() {
     comment->setVisible(prefs.enabled("comment"));
     table->setShowGrid(prefs.enabled("grid"));
     table->setStyleSheet("QTableView{border:none;border-radius:0;gridline-color:"+colors().line.name()+";}"
-                         "QHeaderView::section{padding:1px 4px;}QTableView::item{padding:0px 2px;}");
+                         "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:3px 4px 0px;border-color:" +colors().field.name()+";}QTableView::item{padding:0px 2px;}");
     table->setSelectionBehavior(prefs.enabled("fullRow",true) ? QAbstractItemView::SelectRows : QAbstractItemView::SelectItems);
     for (int i=1;i<listing->columnCount();++i) table->setColumnHidden(i,!prefs.enabled("column"+QString::number(i),i<=4));
     QFont listFont=font(),treeFont=font();
     if (prefs.enabled("fontCustom")) listFont.fromString(prefs.get("fileFont").toString());
     if (prefs.enabled("treeFontCustom")) treeFont.fromString(prefs.get("treeFont").toString());
     table->setFont(listFont);icons->setFont(listFont);tree->setFont(treeFont);
+    table->horizontalHeader()->setFixedHeight(std::max(21,table->horizontalHeader()->fontMetrics().height()+4));
     table->verticalHeader()->setDefaultSectionSize(std::max(19,QFontMetrics(listFont).height()+2));
     if (!prefs.enabled("imagePreview",true)) image->hide();
     listing->applyOptions(dir,prefs);
@@ -531,6 +559,9 @@ void toolArt(QPainter &p,Glyph g,QColor color) {
     case Glyph::Codepage:
         p.drawEllipse(QPointF(12,12),9.5,9.5);p.drawEllipse(QPointF(12,12),4,9.5);
         line(4,9,20,9);line(4,15,20,15);break;
+    case Glyph::Scan:
+        points({{12,1},{22,5},{21,15},{18,20},{12,23},{6,20},{3,15},{2,5},{12,1}});
+        points({{8,12},{11,15},{16,9}});break;
     case Glyph::Star:
         points({{2,10},{12,2},{22,10},{22,22},{2,22},{2,10}});points({{9,21},{9,13},{15,13},{15,21}});break;
     default: az::icon(g,26,color).paint(&p,-1,-1,26,26);break;
@@ -573,7 +604,7 @@ public:
             return;
         }
         const int size=g==Glyph::Star?17:showText?26:21;
-        p.translate((width()-size)/2,showText?12:(height()-size)/2);
+        p.translate((width()-size)/2.,showText?11.:(height()-size)/2.);
         p.scale(size/24.,size/24.);
         toolArt(p,g,color);
     }
@@ -592,10 +623,10 @@ void Toolbar::build(QAction *open,QMenu *history,QAction *extract,QMenu *destina
         pieces.append(cmd);
         rects.append(QRect(x,3,w,70));
     };
-    push(2,65,Glyph::Open,"打开",open);
-    push(66,17,Glyph::Down,"最近的文件",nullptr,history);
-    push(82,65,Glyph::Extract,"解压",extract);
-    push(146,17,Glyph::Down,"解压菜单",nullptr,destinations);
+    push(2,64,Glyph::Open,"打开",open);
+    push(66,16,Glyph::Down,"最近的文件",nullptr,history);
+    push(82,64,Glyph::Extract,"解压",extract);
+    push(146,16,Glyph::Down,"解压菜单",nullptr,destinations);
     push(182,68,Glyph::New,"新建",create);
     push(276,68,Glyph::Add,"添加",add);
     push(356,68,Glyph::Delete,"删除",remove);
@@ -604,7 +635,6 @@ void Toolbar::build(QAction *open,QMenu *history,QAction *extract,QMenu *destina
     push(624,68,Glyph::View,"查看",nullptr,viewMenu);
     push(704,68,Glyph::Codepage,"代码页",nullptr,codeMenu);
     push(775,28,Glyph::Star,"启动画面",home);
-    separators={170,264,437,611};
     resizeEvent(nullptr);
 }
 void Toolbar::setSize(bool small) {
@@ -622,7 +652,8 @@ void Toolbar::showButtons(const QStringList &hidden) {
     update();
 }
 void Toolbar::resizeEvent(QResizeEvent *) {
-    const double scale=std::min(compact?.76:1.,width()/806.);
+    // Reserve the unscaled Home button before rounding shared edges.
+    const double scale=std::min(compact?.76:1.,std::max(0,width()-32)/772.);
     if (pieces.isEmpty())return;
     // Retain the original inter-group spacing, packing hidden controls out
     // so that a customized toolbar doesn't leave unclickable gaps.
@@ -633,13 +664,12 @@ void Toolbar::resizeEvent(QResizeEvent *) {
         if (pieces.at(i)->isHidden())continue;
         const auto &r=rects.at(i);
         if (last>=0 && group[i]!=group[last]) {
-            const int gap=group[last]==0 ? 19:26;
-            separators<<x+(gap/2);
+            const int gap=group[last]==0 ? 20:26;
+            separators<<qRound((x+gap/2)*scale);
             x+=gap;
-        } else if (last>=0) {
-            x+=group[i]==0 ? -1:12;
-        }
-        pieces[i]->setGeometry(qRound(scale*x),compact?2:r.y(),qRound(scale*r.width()),compact?35:r.height());
+        } else if (last>=0 && group[i]!=0) x+=12;
+        const int left=qRound(scale*x), right=qRound(scale*(x+r.width()));
+        pieces[i]->setGeometry(left,compact?2:r.y(),right-left,compact?35:r.height());
         x+=r.width();
         last=i;
     }
@@ -653,7 +683,6 @@ void Toolbar::paintEvent(QPaintEvent *) {
     } else {fill.setColorAt(0,QColor("#f2f6ff"));fill.setColorAt(1,QColor("#edf1fa"));}
     p.fillRect(rect(),fill);
     p.setPen(colors().line);
-    const double scale=std::min(compact?.76:1.,width()/806.);
-    for(int x: std::as_const(separators)) p.drawLine(qRound(x*scale),compact?6:16,qRound(x*scale),compact?32:47);
+    for(int x: std::as_const(separators)) p.drawLine(x,compact?6:16,x,compact?32:47);
 }
 } // namespace az

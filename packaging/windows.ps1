@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.4.0',
+    [string]$Version='1.5.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -50,6 +50,17 @@ if ($kind -eq 'view') {
                 Copy-BundleFile "$Build\libde265.dll"
                 Copy-BundleFile "$root\codecs\bpg\build-libde265.ps1" 'licenses\AstraBpg'
             }
+        }
+    }
+    if (Test-Path -LiteralPath "$Build\view\libheif.dll") {
+        Copy-BundleFile "$Build\view\libheif.dll"
+        [IO.Directory]::CreateDirectory("$stage\licenses")|Out-Null
+        Copy-Item -LiteralPath "$root\codecs\heif\licenses" -Destination "$stage\licenses\AstraHeif" -Recurse
+        Copy-BundleFile "$root\codecs\heif\build-libheif.ps1" 'licenses\AstraHeif'
+        if (!(Test-Path -LiteralPath "$stage\libde265.dll")) {
+            Copy-BundleFile "$Build\view\libde265.dll"
+            Copy-Item -LiteralPath "$root\codecs\bpg\licenses" -Destination "$stage\licenses\AstraBpg" -Recurse
+            Copy-BundleFile "$root\codecs\bpg\build-libde265.ps1" 'licenses\AstraBpg'
         }
     }
 }

@@ -32,6 +32,10 @@
 
 <img src="docs/thumbnails.png" width="620" alt="ZIP 与 CBZ 的独立封面开关">
 
+## 窄窗口
+
+在较窄的窗口里，「代码页」仍可切换文件名编码，最右侧的小房子打开启动画面。单击文件列表的列名排序，再点一次反向排列。按 F7 可以收起目录树，给长文件名留出位置。
+
 ## 速度与格式
 
 常见的 ZIP 和 ZIP64 文件可并行解压，Windows 版对大文件使用内存映射。符合条件的 7Z 通过同目录的 7-Zip 动态库直接提取，其他格式按需调用 7-Zip。速度受归档结构、磁盘、系统缓存和文件数量影响。
@@ -49,7 +53,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.4.0_amd64.deb
+sudo apt install ./astrazip_1.5.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

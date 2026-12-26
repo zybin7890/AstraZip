@@ -375,6 +375,30 @@ int unpackZip(const Archive &a, const QList<int> &indices, const QString &destin
         std::all_of(files.cbegin(), files.cend(), [&](int i) { return a.entries.at(i).size <= 64 * 1024; }))
         batch = std::min(64, int(files.size()) / (count * 4));
 #endif
+#ifdef Q_OS_WIN
+    // Faulting a large input view and tearing it down after the workers join
+    // can cost more than reading each packed range into a reusable buffer.
+    // Reserve both buffers per worker, without reducing the worker count.
+    std::unique_ptr<void, decltype(&CloseHandle)> input(nullptr, CloseHandle);
+    qint64 packedCapacity = 0;
+    if (!uneven && count > 1 && largest >= chunk && largest < 64 * chunk) {
+        for (int i : std::as_const(files)) {
+            const auto &e = a.entries.at(i);
+            if (e.deflated && e.size <= memory) packedCapacity = std::max(packedCapacity, e.packed);
+        }
+        if (packedCapacity >= chunk && packedCapacity <= memory / count - largest) {
+            const auto name = winName(a.path);
+            HANDLE f = CreateFileW(qUtf16Printable(name), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                input.reset(f);
+                LARGE_INTEGER size{};
+                if (!GetFileSizeEx(f, &size) || size.QuadPart != a.size)
+                    throw Error{"压缩包已更改，请重新打开。", a.path};
+            }
+        }
+    }
+#endif
     std::atomic<int> cursor{0};
     std::atomic<quint64> done{0};
     std::atomic_bool failed{false};
@@ -398,6 +422,9 @@ int unpackZip(const Archive &a, const QList<int> &indices, const QString &destin
                 codec(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
             if (!codec) throw Error{"无法分配解压缓冲区。"};
             std::unique_ptr<char[]> buffer;
+#ifdef Q_OS_WIN
+            std::unique_ptr<char[]> packed;
+#endif
             qint64 capacity = 0;
             int next = 0, end = 0;
             while (!failed.load(std::memory_order_relaxed)) {
@@ -433,6 +460,20 @@ int unpackZip(const Archive &a, const QList<int> &indices, const QString &destin
                             buffer.reset();
                             buffer = std::make_unique_for_overwrite<char[]>(size_t(capacity));
                         }
+#ifdef Q_OS_WIN
+                        if (input && e.packed >= chunk) {
+                            if (!packed) packed = std::make_unique_for_overwrite<char[]>(size_t(packedCapacity));
+                            // Synchronous handle, explicit 64-bit position per read. A separate
+                            // seek would race with reads from other workers on the same handle.
+                            OVERLAPPED pos{};
+                            pos.Offset = DWORD(e.dataOffset);
+                            pos.OffsetHigh = DWORD(e.dataOffset >> 32);
+                            DWORD got = 0;
+                            if (!ReadFile(input.get(), packed.get(), DWORD(e.packed), &got, &pos) ||
+                                got != e.packed) throw Error{"无法读取压缩数据。", e.path};
+                            data = packed.get();
+                        }
+#endif
                         size_t consumed = 0;
                         if (libdeflate_deflate_decompress_ex(codec.get(), data, size_t(e.packed),
                                                               buffer.get(), size_t(e.size),

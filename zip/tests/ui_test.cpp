@@ -8,11 +8,13 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QFile>
+#include <QFontDatabase>
 #include <QFileDialog>
 #include <QFileSystemModel>
 #include <QMessageBox>
 #include <QRadioButton>
 #include <QLineEdit>
+#include <QHeaderView>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenuBar>
@@ -87,6 +89,10 @@ private slots:
             try {sample=Engine().create(plan);}
             catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
         }
+#ifdef Q_OS_WIN
+        if(!pictures.isEmpty() && qApp->platformName()=="offscreen")
+            QFontDatabase::addApplicationFont(qEnvironmentVariable("WINDIR")+"/Fonts/msyh.ttc");
+#endif
         installStyle();
         window=std::make_unique<Window>(temp.filePath("prefs.ini"));
         window->show();
@@ -139,6 +145,38 @@ private slots:
         });
         QTest::mouseClick(window->findChild<QAbstractButton *>("tool-解压"),Qt::LeftButton);
         QVERIFY(dialogShown);
+        window->findChild<QAction *>("act-close")->trigger();
+    }
+    void toolbarLayout() {
+        window->launch({"--browse",sample});
+        auto *toolbar=window->findChild<QWidget *>("archiveToolbar");
+        QVERIFY(toolbar && toolbar->isVisible());
+        const auto buttons=toolbar->findChildren<QAbstractButton *>(Qt::FindDirectChildrenOnly);
+        QVERIFY(buttons.size()>=2);
+        const auto original=window->size();
+        for(int mode:{1,0}) {
+            window->findChild<QAction *>("act-toolbar"+QString::number(mode))->trigger();
+            for(int width:{612,681,805,806,963}) {
+                window->resize(width,original.height());
+                for(auto *a:buttons) {
+                    if(a->isHidden())continue;
+                    QVERIFY(toolbar->rect().contains(a->geometry()));
+                    for(auto *b:buttons)if(a!=b && !b->isHidden())
+                        QVERIFY2(!a->geometry().intersects(b->geometry()),qPrintable(a->text()+" / "+b->text()));
+                }
+                if(width==612 && !mode)shot(window.get(),"narrow");
+            }
+        }
+        window->resize(original);
+        auto *header=window->findChild<QTableView *>("fileTable")->horizontalHeader();
+        QVERIFY(header->sectionsClickable() && header->isSortIndicatorShown());
+        QCOMPARE(header->sortIndicatorSection(),0);
+        auto order=header->sortIndicatorOrder();
+        const QPoint center(header->sectionViewportPosition(0)+header->sectionSize(0)/2,header->height()/2);
+        QTest::mouseClick(header->viewport(),Qt::LeftButton,Qt::NoModifier,center);
+        QVERIFY(header->sortIndicatorOrder()!=order);
+        QTest::mouseClick(header->viewport(),Qt::LeftButton,Qt::NoModifier,center);
+        QCOMPARE(header->sortIndicatorOrder(),order);
         window->findChild<QAction *>("act-close")->trigger();
     }
     void preferences() {

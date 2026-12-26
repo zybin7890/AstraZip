@@ -5,9 +5,26 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace az {
 namespace {
+qint64 availableSpace(const QString &parent, bool nativeZip) {
+#ifdef Q_OS_WIN
+    // Only the quota available to this caller is needed, not the volume metadata.
+    ULARGE_INTEGER available{};
+    if (nativeZip && GetDiskFreeSpaceExW(qUtf16Printable(QDir::toNativeSeparators(parent + '/')),
+                                         &available, nullptr, nullptr))
+        return qint64(std::min<quint64>(available.QuadPart, std::numeric_limits<qint64>::max()));
+#else
+    Q_UNUSED(nativeZip)
+#endif
+    const QStorageInfo disk(parent);
+    return disk.isValid() && disk.isReady() ? disk.bytesAvailable() : -1;
+}
+
 QList<int> selectedItems(const Archive &a, const QStringList &names) {
     QList<int> indices;
     if (names.isEmpty()) {
@@ -182,9 +199,9 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
         throw Error{"请选择普通文件夹作为目标。", target};
     const QString parent = info.exists() ? target : info.absolutePath();
     detail::ensureDirectory(parent);
-    const QStorageInfo disk(parent);
-    if (disk.isValid() && disk.isReady() && disk.bytesAvailable() >= 0 && bytes > disk.bytesAvailable())
-        throw Error{"可用空间不足。", "需要 " + formatSize(bytes) + "，可用 " + formatSize(disk.bytesAvailable())};
+    const auto available = availableSpace(parent, a.nativeZip);
+    if (available >= 0 && bytes > available)
+        throw Error{"可用空间不足。", "需要 " + formatSize(bytes) + "，可用 " + formatSize(available)};
     QTemporaryDir stage(QDir(parent).filePath(".astrazip-XXXXXX"));
     if (!stage.isValid()) throw Error{"无法在目标磁盘创建临时目录。", stage.errorString()};
     int streamed=0;

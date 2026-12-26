@@ -183,7 +183,7 @@ PackDialog::PackDialog(QWidget *parent, Options &prefs, const QStringList &files
     grid->addWidget(browse,0,5);
     format=new ComboBox;
     format->setObjectName("packFormat");
-    format->setMaxVisibleItems(14);
+    format->setMaxVisibleItems(15);
     for (auto ext:packFormats())
         format->addItem(ext=="exe" ? QStringLiteral("EXE  自解压 (7Z)") : ext.toUpper(),ext);
     format->setCurrentIndex(std::max(0,format->findData(prefs.get("format","zip"))));
@@ -306,13 +306,19 @@ void PackDialog::updateName(bool keepStem) {
     const bool canStore=canPassword||fmt=="tar";
     if (!canStore && levels->currentIndex()==0) levels->setCurrentIndex(1);
     if (auto *model=qobject_cast<QStandardItemModel *>(levels->model())) model->item(0)->setEnabled(canStore);
-    levels->setToolTip(canPassword || fmt=="tar" ? "" : "流式压缩最低使用快速压缩等级。");
+    levels->setToolTip(fmt=="zpaq" ? "ZPAQ 可使用 m1、m2、m3 三档。创建后不支持修改、分卷或密码。" :
+                       canPassword || fmt=="tar" ? "" : "流式压缩最低使用快速压缩等级。");
+    const QStringList labels{"快速压缩","标准压缩","极限压缩"};
+    for(int i=1;i<=3;++i) {
+        levels->setItemText(i,(fmt=="zpaq" ? "m" : "")+QString::number(i)+"   "+labels.at(i-1));
+    }
     password->setEnabled(canPassword);
     volumes->setEnabled(canPassword && fmt!="exe");
     volumes->setToolTip(fmt=="zip"?"按 .z01、.z02、.zip 分卷。请将所有分卷放在一起，打开最后的 .zip。":
                          "按 .001、.002 分卷。请将所有分卷放在一起，打开第一卷。");
     if (fmt=="exe") volumes->setCurrentIndex(0);
-    format->setToolTip(fmt=="exe"?"使用标准 7-Zip 自解压窗口。接收方可在 Windows 上选择目录，无需安装解压程序。":"");
+    format->setToolTip(fmt=="zpaq"?"生成标准 ZPAQ 日志式归档。可浏览、预览、测试和解压，不能向原包追加文件。":
+                       fmt=="exe"?"使用标准 7-Zip 自解压窗口。接收方可在 Windows 上选择目录，无需安装解压程序。":"");
     levels->setEnabled(fmt!="tar");
     advanced->setEnabled(canPassword);
     if (!canPassword) {
@@ -390,7 +396,7 @@ void PackDialog::accept() {
         return;
     }
     int mx[]={0,1,5,9};
-    settings.level=mx[std::clamp(levels->currentIndex(),0,3)];
+    settings.level=settings.format=="zpaq" ? levels->currentIndex() : mx[std::clamp(levels->currentIndex(),0,3)];
     settings.verify=verify->isChecked();
     settings.path=QFileInfo(path).absoluteFilePath();
     settings.volumeMiB=0;

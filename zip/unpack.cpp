@@ -208,9 +208,10 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
     if (a.nativeZip) {
         notify("正在并行解压 ZIP");
         streamed=detail::unpackZip(a, indices, stage.path(), *this);
-    } else if (a.extra) {
+    } else if (a.extra || a.zpaq) {
         notify("正在解压 " + a.name());
-        detail::processExtra(a, *this, indices, stage.path());
+        if (a.zpaq) detail::processZpaq(a, *this, indices, stage.path());
+        else detail::processExtra(a, *this, indices, stage.path());
         notify("正在核对文件列表");
         verifyTree(a, indices, stage.path(), *this);
     } else if (a.alzip) {

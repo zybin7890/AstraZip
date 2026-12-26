@@ -31,11 +31,12 @@
 
 | 用途 | 支持范围 |
 | --- | --- |
-| 新建归档 | ZIP、7Z、ZIPX、TAR、TGZ、TBZ、TXZ、TAR.GZ、TAR.BZ2、TAR.XZ |
+| 新建归档 | ZIP、7Z、ZIPX、ZPAQ、TAR、TGZ、TBZ、TXZ、TAR.GZ、TAR.BZ2、TAR.XZ |
 | 单个文件压缩 | GZ、BZ2、XZ |
 | 编辑原包 | 未加密、未分卷、使用默认编码打开的独立 .zip、.7z、.tar |
 | ZIPX 文档回写 | 独立、未加密、未分卷且使用默认编码打开的 .zipx，支持 F3 保存和外部编辑确认更新。仅替换已有文档，不开放添加、删除、重命名或注释编辑 |
 | 打开与提取 | 常规 ZIP 和 7Z 以及 7-Zip 识别的 RAR、CAB、ISO、WIM、DMG、JAR 等，受格式及安全检查限制 |
+| ZPAQ | 支持新建、浏览、查找、只读预览、测试、选择提取和格式转换。仅处理未加密的单卷包，日志式归档显示最近一次更新的内容。不能在原包中添加、删除或改名 |
 | ASAR | 只读内嵌文件和目录，可列目录、预览、测试、提取及“另存为”。按包内声明校验 SHA-256 和分块摘要。拒绝链接和依赖外部 .unpacked 目录的归档，JSON 头最多 64 MiB |
 | UUEncode | 读取 .uue 和 .uu，包括传统空格或反引号编码、多个完整 begin/end 文件段及 begin-base64。支持预览、测试、提取和“另存为”。文件名按 UTF-8 读取，不应用编码中的系统权限 |
 | ALZ 与 EGG | 读取未加密的单卷、非固实包。支持目录、测试、预览、提取和转换。ALZ 支持 Store、Deflate，EGG 还支持 BZip2 和 LZMA（字典最多 256 MiB）。ALZ 变种 BZip2 与 EGG 的 AZO 仅列目录，不能提取这两种方法的文件 |
@@ -52,6 +53,14 @@ ZIP 分卷请将全部文件放在同一文件夹，打开最后的 .zip 或第�
 Windows 自解压文件使用 7-Zip 原版 `7z.sfx`。如需把生成的文件再分发，请同时提供 7-Zip 许可说明和对应源码信息，见 [第三方许可](../THIRD_PARTY.md)。只看内容时，用 AstraZip 打开 EXE 即可，无需运行它。
 
 AstraZip 是独立实现，外观和操作以 Windows 中文版压缩管理器为参照。未提供原产品商业授权、在线更新、论坛入口、自动提权、直接永久删除、RAR/LZH 写入或自动猜测密码。其他语言和原产品的专有设置不能直接导入。
+
+## ZPAQ
+
+在新建压缩文件窗口选择 ZPAQ。展开“更多选项”可选择 m1、m2、m3，依次对应快速、标准、极限。命令行用 --level 1、2、3 指定，省略时使用 m2。生成的单个快照包含目录、空文件和时间戳。若需要修改已有归档，先解压并编辑文件，再另存新包。
+
+内置 libzpaq 7.15 解释器，关闭即时编译，无需安装 zpaq 命令行。读取声明长度并带 SHA-1 的流式或日志式归档。选区只解码相关数据块，完整测试逐块验证。读取多次更新的归档时会应用删除记录并按片段引用重组内容，不提供历史版本浏览。创建时使用标准 UTF-8 文件名，读取时也兼容旧版 Windows zpaq 将表情字符写成成对 UTF-16 代理项编码的文件。上游 Windows 7.15 命令行对标准 UTF-8 补充字符的还原有局限。
+
+单块展开上限 128 MiB，解码模型与展开块合计受内存预算限制。目录元数据上限 64 MiB，另限 20 万个文件和文件夹、100 万个片段及 400 万个引用。超限、校验失败、无效名称、混合流式和日志式或不完整的更新会报错并停止。分卷、加密和隐含外部数据的索引文件不受支持。
 
 ## 修复损坏的 ZIP
 
@@ -83,13 +92,14 @@ AstraZip 是独立实现，外观和操作以 Windows 中文版压缩管理器�
 .\AstraZip.exe --extract-to "D:\输出" "资料.zip" "项目/说明.txt" | ConvertFrom-Json
 .\AstraZip.exe --conflict skip --extract-to "D:\输出" "资料.7z" | ConvertFrom-Json
 .\AstraZip.exe --level 5 --create "资料.tar.gz" "项目" | ConvertFrom-Json
+.\AstraZip.exe --level 2 --create "离线资料.zpaq" "项目" | ConvertFrom-Json
 .\AstraZip.exe --level 5 --volume-mib 100 --create "备份.7z" "目录一" "目录二" | ConvertFrom-Json
 .\AstraZip.exe --hash "资料.zip" | ConvertFrom-Json
 .\AstraZip.exe --repair-to "找回的资料.zip" "未下载完.zip" | ConvertFrom-Json
 ~~~
 
 - 在操作参数和第一个路径之间可以使用 -- 分隔，如 `--list -- "资料 2026.egg"`。Windows 使用 Unicode 命令行读取路径和选区名称。
-- --engine auto 默认自动选择。--engine 7z 可让 ZIP 和 7Z 使用外部 7-Zip 进行对比。ALZ、EGG、ASAR 和 UUEncode 使用内置目录解析器。未带校验信息的 ASAR 和传统 UUEncode 可检查格式及数据长度，无法检出所有内容改动。
+- --engine auto 默认自动选择。--engine 7z 可让 ZIP 和 7Z 使用外部 7-Zip 进行对比。ZPAQ、ALZ、EGG、ASAR 和 UUEncode 使用内置目录解析器。未带校验信息的 ASAR 和传统 UUEncode 可检查格式及数据长度，无法检出所有内容改动。
 - --conflict rename、skip、replace 分别表示改名、跳过、覆盖。默认 rename。--create 依据输出扩展名选择格式，目标已存在时拒绝创建。
 - --password-stdin 从标准输入接收一行 UTF-8 密码，不接受命令行明文密码。
 - --repair-to 依次指定新文件和损坏的 ZIP。成功时，`recovered` 和 `skipped` 分别为已确认的恢复和跳过数量，`unknownTail` 表示是否存在无法继续判断的尾部，`issues` 提供前五条跳过原因。退出码 0 表示已成功生成新包，仍需查看跳过数量。

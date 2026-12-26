@@ -22,7 +22,7 @@ namespace az {
 namespace {
 const QStringList extensions{"zip", "7z", "rar", "alz", "egg", "zipx", "tar", "gz", "tgz", "bz2", "tbz", "tbz2",
     "xz", "txz", "zst", "tzst", "lzma", "lzh", "arj", "cab", "001", "z01", "iso", "wim", "esd", "dmg",
-    "vhd", "vhdx", "vdi", "jar", "apk", "epub", "cbz", "cbr", "deb", "rpm", "xar", "cpio", "ar", "asar", "uue", "uu"};
+    "vhd", "vhdx", "vdi", "jar", "apk", "epub", "cbz", "cbr", "deb", "rpm", "xar", "cpio", "ar", "asar", "uue", "uu", "zpaq"};
 QString fullPath(const QString &s) { return QDir::cleanPath(QFileInfo(s).absoluteFilePath()); }
 bool equivalent(const QString &a, const QString &b) {
 #ifdef Q_OS_WIN
@@ -62,7 +62,7 @@ QString formatSize(qint64 n) {
 }
 QStringList packFormats() {
     QStringList result{"zip", "7z", "zipx", "tar", "tgz", "tbz", "txz", "tar.gz", "tar.xz", "tar.bz2",
-                       "gz", "bz2", "xz"};
+                       "gz", "bz2", "xz", "zpaq"};
 #ifdef Q_OS_WIN
     result.append("exe");
 #endif
@@ -381,7 +381,7 @@ Archive Engine::list(const QString &file, const QString &password, int codepage)
     a.modified = fi.lastModified();
     a.codepage = codepage;
     if ((!forceExternal && !codepage && detail::readZip(a, *this)) ||
-        detail::readAlzip(a,*this) || detail::readExtra(a,*this)) {
+        detail::readZpaq(a,*this) || detail::readAlzip(a,*this) || detail::readExtra(a,*this)) {
         detail::indexEntries(a);
         return a;
     }
@@ -509,8 +509,9 @@ Archive Engine::open(const QString &file, const QString &password, int codepage)
 void Engine::test(const Archive &a, const QString &password) {
     detail::unchanged(a);
     notify("正在测试压缩包");
-    if (a.alzip || a.extra) {
-        if (a.extra) detail::processExtra(a, *this);
+    if (a.alzip || a.extra || a.zpaq) {
+        if (a.zpaq) detail::processZpaq(a, *this);
+        else if (a.extra) detail::processExtra(a, *this);
         else detail::processAlzip(a, *this);
         detail::unchanged(a);
         return;
@@ -529,6 +530,7 @@ QByteArray Engine::preview(const Archive &a, const QString &member, const QStrin
     if (e.encrypted && password.isEmpty()) throw Error{"请输入压缩包密码。", {}, Error::Password};
     notify("正在读取 " + e.name());
     if (a.nativeZip) return detail::readMember(a, e);
+    if (a.zpaq) return detail::processZpaq(a, *this, {a.index.value(member)}, {}, true);
     if (a.alzip) return detail::processAlzip(a, *this, {a.index.value(member)}, {}, true);
     if (a.extra) return detail::processExtra(a, *this, {a.index.value(member)}, {}, true);
     auto args = QStringList{"x", "-so", "-bso2", "-bse2"} + detail::readFlags(a.codepage);
@@ -612,6 +614,15 @@ QString Engine::create(const Pack &s) {
     detail::ensureDirectory(dst.absolutePath());
     QTemporaryDir temp(dst.absolutePath() + "/.astrazip-XXXXXX");
     if (!temp.isValid()) throw Error{"无法创建压缩临时目录。", temp.errorString()};
+    if (format=="zpaq") {
+        const auto part=temp.filePath("archive.zpaq");
+        notify("正在压缩 " + dst.fileName());
+        detail::writeZpaq(part,inputs,s,*this);
+        if (s.verify) test(open(part));
+        notify("正在保存压缩包",100);
+        publish(part,output,s.replace);
+        return output;
+    }
     const QString listFile = temp.filePath("input.txt");
     detail::writeNames(listFile, inputs);
     const auto first = format.section('.', 0, 0);

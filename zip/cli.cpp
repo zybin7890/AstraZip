@@ -105,7 +105,7 @@ int commandLine(const QStringList &args) {
             for (const auto &fmt : packFormats())
                 if (fmt.size()>pack.format.size() && pack.path.endsWith("." + fmt, Qt::CaseInsensitive)) pack.format = fmt;
             out["path"] = engine.create(pack);
-            out["engine"] = "7z";
+            out["engine"] = pack.format=="zpaq" ? "libzpaq" : "7z";
         } else if (op == "--repair-to" && rest.size() == 2) {
             const auto report = engine.repair(rest[1],rest[0]);
             out["path"] = rest[0];
@@ -123,7 +123,7 @@ int commandLine(const QStringList &args) {
                    ((op == "--test" || op == "--list") && rest.size() == 1)) {
             if (op == "--extract-to") options.destination = rest.takeFirst();
             const auto a = engine.open(rest.takeFirst(), password);
-            out["engine"] = (a.alzip || a.extra) ? "AstraZip" : a.nativeZip && op != "--test" ? "libdeflate" : "7z";
+            out["engine"] = a.zpaq ? "libzpaq" : (a.alzip || a.extra) ? "AstraZip" : a.nativeZip && op != "--test" ? "libdeflate" : "7z";
             out["format"] = a.format;
             out["files"] = a.files;
             out["bytes"] = a.unpacked;

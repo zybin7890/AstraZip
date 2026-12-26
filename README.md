@@ -29,6 +29,12 @@
 
 ![按关键词筛选归档内容](docs/find-hit.png)
 
+## 打开和创建 ZPAQ
+
+直接打开未加密的单卷 ZPAQ，查看最近一次更新后的文件，也能只解压选中的项目。新建时在「压缩格式」选 ZPAQ，展开「更多选项」选择快速、标准或极限。默认使用标准模式。已有 ZPAQ 需要先解压再另存，不能直接在包内修改文件。
+
+![新建 ZPAQ 归档](docs/zpaq.png)
+
 ## 编辑 ZIPX 内的文件
 
 选中已有的文本，按 F3 编辑，按 Ctrl+S 写回。也可以在关联程序里修改文档，关闭后确认更新。遇到原包变化或校验失败时，请将修改另存。
@@ -67,7 +73,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.7.0_amd64.deb
+sudo apt install ./astrazip_1.8.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

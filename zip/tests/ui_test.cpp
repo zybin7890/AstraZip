@@ -551,6 +551,66 @@ private slots:
         QVERIFY(!window->current().editable());
     }
 #endif
+    void zpaqWorkflow() {
+        const auto target=temp.filePath("离线资料.zpaq");
+        Window session(temp.filePath("zpaq.ini"));
+        session.show();
+        session.activateWindow();
+        QTRY_VERIFY(session.isVisible());
+        bool accepted=false;
+        auto create=onModal([&]{
+            auto *d=modal("packDialog");
+            if (!d) return;
+            auto *formats=d->findChild<QComboBox *>("packFormat");
+            auto *volumes=d->findChild<QComboBox *>("packVolume");
+            auto *levels=d->findChild<QComboBox *>("packLevel");
+            auto *name=d->findChild<QLineEdit *>("packPath");
+            d->findChild<QCheckBox *>("packMore")->setChecked(true);
+            volumes->setCurrentIndex(1);
+            levels->setCurrentIndex(0);
+            formats->setCurrentIndex(formats->findData("zpaq"));
+            QVERIFY(!volumes->isEnabled() && volumes->currentIndex()==0);
+            QVERIFY(!d->findChild<QPushButton *>("packPassword")->isEnabled());
+            QVERIFY(name->text().endsWith(".zpaq"));
+            QCOMPARE(levels->currentIndex(),1);
+            QVERIFY(!(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled));
+            for (int i=1;i<=3;++i) QVERIFY(levels->itemText(i).startsWith("m"+QString::number(i)));
+            levels->setCurrentIndex(2);
+            name->setText("离线资料.zpaq");
+            if (!pictures.isEmpty()) {
+                auto *source=d->findChild<QTreeWidget *>("packSources")->topLevelItem(0);
+                const auto originalPath=source->text(2);
+                source->setText(2,QDir::toNativeSeparators("项目/资料"));
+                shot(d,"zpaq-create");
+                source->setText(2,originalPath);
+            }
+            name->setText(target);
+            accepted=true;
+            QTest::mouseClick(d->findChild<QPushButton *>("packStart"),Qt::LeftButton);
+        });
+        session.launch({"--pack",fixture+"/资料/示例.txt"});
+        QVERIFY(accepted && QFileInfo::exists(target));
+        QVERIFY(session.current().zpaq);
+        QVERIFY(!session.findChild<QAction *>("act-add")->isEnabled());
+        QVERIFY(session.findChild<QAction *>("act-test")->isEnabled());
+        QVERIFY(session.findChild<QAction *>("act-extract")->isEnabled());
+        auto *table=session.findChild<QTableView *>("fileTable");
+        QCOMPARE(table->model()->index(0,0).data().toString(),QString("示例.txt"));
+        bool previewed=false;
+        auto preview=onModal([&]{
+            auto *d=modal("previewDialog");
+            if (!d) return;
+            auto *text=d->findChild<QPlainTextEdit *>("previewText");
+            previewed=text && text->toPlainText().toUtf8()==original && text->isReadOnly();
+            shot(d,"zpaq-preview");
+        });
+        session.activateWindow();
+        QTRY_VERIFY(session.isActiveWindow());
+        session.findChild<Navigator *>()->selectPath("示例.txt");
+        QVERIFY(session.findChild<QAction *>("act-preview")->isEnabled());
+        QTest::keyClick(&session,Qt::Key_F3);
+        QVERIFY(previewed);
+    }
     void repairArchive() {
         const auto src=temp.filePath("尾部截断.zip"),out=temp.filePath("修复结果.zip");
         Pack plan;

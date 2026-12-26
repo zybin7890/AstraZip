@@ -17,3 +17,5 @@ AstraZip uses the unmodified [7-Zip 26.06](https://www.7-zip.org/download.html) 
 AstraZip contains the standard, unmodified 7-Zip 26.06 `7z.sfx` GUI extraction module on Windows, covered by the LGPL terms above. Selecting EXE embeds that module in the output archive. When distributing these files, include 7-Zip's copyright, license notices, and corresponding source information. AstraZip uses selected C sources of [libdeflate 1.27](https://github.com/ebiggers/libdeflate/tree/v1.27). See zip/third_party/libdeflate/COPYING for the MIT license and author credits.
 
 Large Deflate members use [zlib](https://zlib.net/) when the decoded size exceeds the worker memory budget. Windows builds include zlib 1.4. See licenses/zlib.txt. Debian uses the system zlib1g package.
+
+AstraZip includes [libzpaq 7.15](https://github.com/zpaq/zpaq) in portable interpreter mode (NOJIT). The library is in the public domain except for libdivsufsort-lite, which is provided under the MIT license. See `zip/third_party/libzpaq/COPYING` in the source, `licenses/libzpaq/COPYING` on Windows, or `/usr/share/doc/astrazip/copyright` on Debian.

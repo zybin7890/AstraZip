@@ -63,6 +63,9 @@ mkdir -p "$doc" "$pkg/DEBIAN" debian
     printf '\n\nBundled C sources from libdeflate 1.27\n'
     printf '%s\n\n' 'https://github.com/ebiggers/libdeflate/tree/v1.27'
     cat "$src/zip/third_party/libdeflate/COPYING"
+    printf '\n\nBundled C++ sources from libzpaq 7.15 (including libdivsufsort-lite)\n'
+    printf '%s\n\n' 'https://mattmahoney.net/dc/zpaq.html'
+    cat "$src/zip/third_party/libzpaq/COPYING"
     printf '\n\nQt 6 and 7-Zip are provided by Debian packages.\n'
     printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright, /usr/share/doc/zlib1g/copyright and /usr/share/doc/7zip/copyright.'
 } > "$doc/copyright"

@@ -1,5 +1,6 @@
 #include "archive.h"
 #include <QDirIterator>
+#include <QCryptographicHash>
 #include <QDataStream>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -160,6 +161,108 @@ private slots:
             const auto result = run({"--list", "--", missing}, 2);
             QCOMPARE(result["detail"].toString(), missing);
         }
+    }
+    void zpaqStream() {
+        // A level-2, unmodelled stream with no dependency on the writer.
+        const auto segment=[](const QByteArray &name,const QByteArray &data,const QByteArray &attr="w32") {
+            auto block=QByteArray::fromHex("376b5374a03183d38cb228b0d37a5051020107000000000000000001");
+            block+=name+'\0'+QByteArray::number(data.size())+" 20260102030405 "+attr;
+            block+=QByteArray(2,'\0');
+            const auto size=qToBigEndian(quint32(data.size()+1));
+            block.append(reinterpret_cast<const char *>(&size),4);
+            block+='\0';
+            block+=data;
+            block+=QByteArray::fromHex("00000000fd");
+            block+=QCryptographicHash::hash(data,QCryptographicHash::Sha1);
+            block+=char(255);
+            return block;
+        };
+        const auto name=QByteArray("资料/笔记 ")+QByteArray::fromHex("eda0bdedb880")+".txt";
+        const auto first=segment(name,"part one");
+        const auto second=segment({}," and part two");
+        const auto path=f("stream.ZPAQ");
+        write(path,first+second+segment("more.txt","ok","u33188"));
+        try {
+            const auto a=engine.open(path);
+            QVERIFY(a.zpaq && !a.editable());
+            QCOMPARE(a.files,2);
+            QCOMPARE(a.folders,1);
+            const QString item="资料/笔记 😀.txt";
+            QCOMPARE(engine.preview(a,item),QByteArray("part one and part two"));
+            engine.test(a);
+            const auto dest=f("stream-out");
+            QCOMPARE(engine.extract(a,{dest,{"资料"}}).written,1);
+            QCOMPARE(bytes(dest+'/'+item),QByteArray("part one and part two"));
+            QVERIFY(!QFileInfo::exists(dest+"/more.txt"));
+            auto damaged=first+second;
+            damaged[damaged.size()-2]^=1;
+            write(path,damaged);
+            QVERIFY(fails([&]{engine.test(a);})); // changed since listing
+            const auto broken=engine.open(path);
+            QVERIFY(fails([&]{engine.test(broken);}));
+            QVERIFY(fails([&]{engine.extract(broken,{dest,{},Conflict::Replace});}));
+            QCOMPARE(bytes(dest+'/'+item),QByteArray("part one and part two"));
+            auto tooLarge=first;
+            tooLarge[20]=31; // requested model exceeds the configured memory budget
+            const QList<QByteArray> invalid{tooLarge,first.chopped(5),segment("../outside","x"),
+                segment("link","x","u41471"),segment("junction","x","w1024"),
+                segment("A","1")+segment("a","2"),segment(QByteArray::fromHex("eda0bd"),"x")};
+            for (const auto &blob:invalid) {
+                write(path,blob);
+                QVERIFY(fails([&]{engine.open(path);}));
+            }
+            QVERIFY(!QFileInfo::exists(f("outside")));
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
+
+    void zpaqJournal() {
+        try {
+            Pack p=pack("journal.zpaq");
+            const QString name="测试 🌿.txt";
+            p.inputs={f(name)};
+            const auto content=QByteArray("AstraZip ZPAQ sample\n").repeated(72000);
+            write(p.inputs.constFirst(),content);
+            p.level=1;
+            const auto path=engine.create(p);
+            const auto a=engine.open(path);
+            QVERIFY(a.zpaq && a.solid && !a.editable());
+            QVERIFY(looksLikeArchive(path));
+            QCOMPARE(engine.preview(a,name),content);
+            Engine limited;
+            limited.memoryMiB=1;
+            QVERIFY(fails([&]{limited.test(a);}));
+            Engine cancel;
+            int polls=0;
+            cancel.cancelled=[&]{return ++polls>=32;};
+            const auto dest=f("interrupted");
+            QVERIFY(fails([&]{cancel.extract(a,{dest,{}});},Error::Cancelled));
+            QVERIFY(!QFileInfo::exists(dest+'/'+name));
+            const auto archive=bytes(path);
+            auto broken=archive;
+            const auto tag=QByteArray::fromHex("376b5374a03183d38cb228b0d37a5051");
+            const auto d=broken.indexOf(tag,1),h=broken.indexOf(tag,d+1);
+            QVERIFY(d>0 && h>d+22);
+            broken[h-2]^=1; // data block checksum
+            write(f("bad.zpaq"),broken);
+            const auto bad=engine.open(f("bad.zpaq"));
+            QVERIFY(fails([&]{engine.test(bad);}));
+            QVERIFY(fails([&]{engine.preview(bad,name);}));
+            QVERIFY(fails([&]{engine.extract(bad,{dest,{}});}));
+            QVERIFY(!QFileInfo::exists(dest+'/'+name));
+            write(f("truncated.zpaq"),archive.chopped(11));
+            QVERIFY(fails([&]{engine.open(f("truncated.zpaq"));}));
+            p.replace=true;
+            polls=0;
+            cancel.cancelled=[&]{return ++polls>=8;};
+            QVERIFY(fails([&]{cancel.create(p);},Error::Cancelled));
+            QCOMPARE(bytes(path),archive);
+            p.volumeMiB=1;
+            QVERIFY(fails([&]{engine.create(p);}));
+            p.volumeMiB=0;
+            p.password="test";
+            QVERIFY(fails([&]{engine.create(p);}));
+            QCOMPARE(bytes(path),archive);
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
     }
     void asarReader() {
         const auto path = f("embedded.ASAR");

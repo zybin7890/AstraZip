@@ -358,7 +358,7 @@ void Window::updateSummary() {
     }
     summary->setText(message);
     summary->setToolTip("格式  "+archive.format.toUpper()+"\n原始大小  "+formatSize(archive.unpacked)+
-        (archive.encrypted?"\n已加密":"")+"\n"+((archive.alzip || archive.extra)?"AstraZip":archive.nativeZip?"libdeflate":"7-Zip"));
+        (archive.encrypted?"\n已加密":"")+"\n"+(archive.zpaq?"libzpaq":(archive.alzip || archive.extra)?"AstraZip":archive.nativeZip?"libdeflate":"7-Zip"));
 }
 void Window::changeView(int mode) {prefs.set("view",mode);nav->setView(mode);}
 void Window::updateHistory() {

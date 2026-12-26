@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.6.0',
+    [string]$Version='1.8.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -95,6 +95,7 @@ Get-ChildItem -LiteralPath "$root\licenses" -File | Where-Object {
 } | ForEach-Object { Copy-BundleFile $_.FullName 'licenses' }
 if ($kind -eq 'lyrics') {Copy-BundleFile "$root\lyrics\art\Lucide.txt" 'licenses'}
 if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libdeflate\COPYING" 'licenses\libdeflate'}
+if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libzpaq\COPYING" 'licenses\libzpaq'}
 if ($kind -eq 'view') {
     Copy-Item -LiteralPath "$root\codecs\licenses" -Destination "$stage\licenses\AstraImageFormats" -Recurse
 }

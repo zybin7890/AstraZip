@@ -32,6 +32,7 @@ struct Entry {
 
 struct AlzipIndex;
 struct ExtraIndex;
+struct ZpaqIndex;
 struct Archive {
     QString path, format, comment, method;
     qint64 size = 0, unpacked = 0;
@@ -43,6 +44,7 @@ struct Archive {
     QHash<QString, QList<int>> children;
     std::shared_ptr<const AlzipIndex> alzip;
     std::shared_ptr<const ExtraIndex> extra;
+    std::shared_ptr<const ZpaqIndex> zpaq;
     // Compressed tar uses the inner archive for browsing and extraction.
     std::shared_ptr<QTemporaryDir> cache;
     QString inner;
@@ -154,6 +156,10 @@ void verifyZipPayload(QByteArrayView payload, bool deflated, qint64 size, quint3
 bool readAlzip(Archive &archive, const Engine &engine);
 QByteArray processAlzip(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
                         const QString &stage = {}, bool preview = false);
+bool readZpaq(Archive &archive, const Engine &engine);
+QByteArray processZpaq(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
+                       const QString &stage = {}, bool preview = false);
+void writeZpaq(const QString &part, const QStringList &inputs, const Pack &opts, const Engine &engine);
 bool readExtra(Archive &archive, const Engine &engine);
 QByteArray processExtra(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
                         const QString &stage = {}, bool preview = false);

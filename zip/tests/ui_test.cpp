@@ -1,6 +1,7 @@
-#include "window.h"
 #include "dialogs.h"
 #include "navigator.h"
+#include "window.h"
+
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
@@ -10,22 +11,22 @@
 #include <QDateEdit>
 #include <QDesktopServices>
 #include <QFile>
-#include <QFontDatabase>
 #include <QFileDialog>
 #include <QFileSystemModel>
-#include <QMessageBox>
-#include <QRadioButton>
-#include <QLineEdit>
+#include <QFontDatabase>
 #include <QHeaderView>
 #include <QHelpEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
-#include <QMenuBar>
 #include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScopeGuard>
 #include <QScrollBar>
 #include <QSettings>
@@ -41,1363 +42,1830 @@
 
 using namespace az;
 
-class InterfaceTest final : public QObject {
+class InterfaceTest final : public QObject
+{
     Q_OBJECT
-    QTemporaryDir temp;
-    QString pictures, sample, fixture;
-    QByteArray original="Test data for AstraZip.\n";
+    QTemporaryDir           temp;
+    QString                 pictures, sample, fixture;
+    QByteArray              original = "Test data for AstraZip.\n";
     std::unique_ptr<Window> window;
-    QString externalFile;
-    Q_INVOKABLE void openFixture(QUrl url) {externalFile=url.toLocalFile();}
-    void shot(QWidget *w,const QString &name) {
-        if(pictures.isEmpty())return;
-        QTest::qWait(180);
-        if (!w->grab().save(pictures+"/"+name+".png"))qWarning("Cannot save UI snapshot");
+    QString                 externalFile;
+    Q_INVOKABLE void        openFixture ( QUrl url )
+    {
+        externalFile = url.toLocalFile ();
+    }
+    void shot ( QWidget* w, const QString& name )
+    {
+        if ( pictures.isEmpty () )
+            return;
+        QTest::qWait ( 180 );
+        if ( !w->grab ().save ( pictures + "/" + name + ".png" ) )
+            qWarning ( "Cannot save UI snapshot" );
     }
     // Preview can finish before or after the progress dialog appears. Wait for
     // the real modal and scope its observer to the test owning the captures.
-    auto onModal(auto action) {
-        auto timer=std::make_unique<QTimer>();
-        connect(timer.get(),&QTimer::timeout,this,[t=timer.get(),action] {
-            QPointer<QWidget> w=QApplication::activeModalWidget();
-            if(!w || w->objectName()=="jobDialog" || !w->isVisible()
-               || !w->windowHandle() || !w->windowHandle()->isExposed())return;
-            t->stop();
-            action();
-            if(w && w->isVisible())w->close();
-        });
-        timer->start(25);
+    auto onModal ( auto action )
+    {
+        auto timer = std::make_unique<QTimer> ();
+        connect (
+            timer.get (),
+            &QTimer::timeout,
+            this,
+            [ t = timer.get (), action ]
+            {
+                QPointer<QWidget> w = QApplication::activeModalWidget ();
+                if ( !w || w->objectName () == "jobDialog" || !w->isVisible () || !w->windowHandle ()
+                     || !w->windowHandle ()->isExposed () )
+                    return;
+                t->stop ();
+                action ();
+                if ( w && w->isVisible () )
+                    w->close ();
+            }
+        );
+        timer->start ( 25 );
         return timer;
     }
-    QWidget *modal(const QString &name) {
-        auto *w=QApplication::activeModalWidget();
-        if(!w || w->objectName()!=name) {
-            qWarning()<<"Expected"<<name<<"got"<<w;
-            if(w)w->close();
+    QWidget* modal ( const QString& name )
+    {
+        auto* w = QApplication::activeModalWidget ();
+        if ( !w || w->objectName () != name )
+        {
+            qWarning () << "Expected" << name << "got" << w;
+            if ( w )
+                w->close ();
             return nullptr;
         }
         return w;
     }
-    static Archive findSample() {
+    static Archive findSample ()
+    {
         Archive a;
-        auto add=[&](QString path,qint64 bytes,QString date) {
+        auto    add = [ & ] ( QString path, qint64 bytes, QString date )
+        {
             Entry e;
-            e.path=path;e.size=bytes;e.packed=bytes/2;e.modified=date+" 09:12:05";
-            e.folder=bytes<0;
-            a.entries.append(e);
+            e.path     = path;
+            e.size     = bytes;
+            e.packed   = bytes / 2;
+            e.modified = date + " 09:12:05";
+            e.folder   = bytes < 0;
+            a.entries.append ( e );
         };
-        add("2026/表单/登记.txt",2048,"2026-01-01");
-        add("2026/图册/样张.txt",4096,"2026-12-26");
-        add("2025/归档.csv",6144,"2025-07-20");
-        add("说明.txt",128,"2026-12-25");
-        add("2026",-1,"2026-01-01");
-        add("2026/图册",-1,"2026-12-26");
-        add("2026/表单",-1,"2026-01-01");
-        add("2025",-1,"2025-07-20");
+        add ( "2026/表单/登记.txt", 2048, "2026-01-01" );
+        add ( "2026/图册/样张.txt", 4096, "2026-12-26" );
+        add ( "2025/归档.csv", 6144, "2025-07-20" );
+        add ( "说明.txt", 128, "2026-12-25" );
+        add ( "2026", -1, "2026-01-01" );
+        add ( "2026/图册", -1, "2026-12-26" );
+        add ( "2026/表单", -1, "2026-01-01" );
+        add ( "2025", -1, "2025-07-20" );
         return a;
     }
 private slots:
-    void initTestCase() {
-        QVERIFY(temp.isValid());
-        pictures=qEnvironmentVariable("ASTRAZIP_TEST_SHOTS");
-        if(!pictures.isEmpty()) QVERIFY(QDir().mkpath(pictures));
-        sample=qEnvironmentVariable("ASTRAZIP_TEST_SAMPLE");
-        fixture=temp.filePath("项目");
-        QVERIFY(QDir().mkpath(fixture+"/资料"));
-        QFile f(fixture+"/资料/示例.txt");
-        QVERIFY(f.open(QIODevice::WriteOnly));
-        QCOMPARE(f.write(original),original.size());f.close();
-        if (sample.isEmpty()) {
+    void initTestCase ()
+    {
+        QVERIFY ( temp.isValid () );
+        pictures = qEnvironmentVariable ( "ASTRAZIP_TEST_SHOTS" );
+        if ( !pictures.isEmpty () )
+            QVERIFY ( QDir ().mkpath ( pictures ) );
+        sample  = qEnvironmentVariable ( "ASTRAZIP_TEST_SAMPLE" );
+        fixture = temp.filePath ( "项目" );
+        QVERIFY ( QDir ().mkpath ( fixture + "/资料" ) );
+        QFile f ( fixture + "/资料/示例.txt" );
+        QVERIFY ( f.open ( QIODevice::WriteOnly ) );
+        QCOMPARE ( f.write ( original ), original.size () );
+        f.close ();
+        if ( sample.isEmpty () )
+        {
             Pack plan;
-            plan.path=temp.filePath("样本.zip");
-            plan.inputs={fixture};
-            try {sample=Engine().create(plan);}
-            catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+            plan.path   = temp.filePath ( "样本.zip" );
+            plan.inputs = { fixture };
+            try
+            {
+                sample = Engine ().create ( plan );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
         }
 #ifdef Q_OS_WIN
-        if(!pictures.isEmpty() && qApp->platformName()=="offscreen")
-            QFontDatabase::addApplicationFont(qEnvironmentVariable("WINDIR")+"/Fonts/msyh.ttc");
+        if ( !pictures.isEmpty () && qApp->platformName () == "offscreen" )
+            QFontDatabase::addApplicationFont ( qEnvironmentVariable ( "WINDIR" ) + "/Fonts/msyh.ttc" );
 #endif
-        installStyle();
-        window=std::make_unique<Window>(temp.filePath("prefs.ini"));
-        window->show();
-        window->activateWindow();
-        QTRY_VERIFY(window->isVisible());
-        QTRY_VERIFY(window->isActiveWindow());
+        installStyle ();
+        window = std::make_unique<Window> ( temp.filePath ( "prefs.ini" ) );
+        window->show ();
+        window->activateWindow ();
+        QTRY_VERIFY ( window->isVisible () );
+        QTRY_VERIFY ( window->isActiveWindow () );
     }
-    void welcome() {
-        auto *page=window->findChild<QWidget *>("startPage");
-        QVERIFY(page && page->isVisible());
-        QVERIFY(page->findChild<QAbstractButton *>("startOpen")->isEnabled());
-        shot(window.get(),"home");
-        bool seen=false;
-        auto welcomeDialog=onModal([&] {
-            if(auto *dialog=modal("packDialog")) {
-                shot(dialog,"new");
-                auto *formats=dialog->findChild<QComboBox *>("packFormat");
-                QTest::mouseClick(formats,Qt::LeftButton,Qt::NoModifier,QPoint(formats->width()-10,formats->height()/2));
-                QTest::qWait(220);
-                const bool popup=formats->view()->isVisible();
-                if (popup)shot(formats->view()->window(),"formats");
-                formats->hidePopup();
-                seen=popup;
-                dialog->close();
-            }
-        });
-        QTest::mouseClick(page->findChild<QAbstractButton *>("startNew"),Qt::LeftButton);
-        QVERIFY(seen);
-    }
-    void referenceArchive() {
-        window->launch({"--browse",sample});
-        QCOMPARE(window->current().name(),QFileInfo(sample).fileName());
-        shot(window.get(),"open");
-        auto *bar=window->menuBar();
-        auto *fileMenu=bar->actions().first();
-        auto *file=fileMenu->menu();
-        const auto button=bar->actionGeometry(fileMenu);
-        QVERIFY(bar->rect().contains(button));
-        QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,button.center());
-        QVERIFY(file->isVisible());
-        shot(file,"menu");
-        file->hide();
-        bool dialogShown=false;
-        auto extractPrompt=onModal([&] {
-            if(auto *d=modal("extractDialog")) {
-                dialogShown=true;
-                shot(d,"extract");
-                d->close();
-            }
-        });
-        QTest::mouseClick(window->findChild<QAbstractButton *>("tool-解压"),Qt::LeftButton);
-        QVERIFY(dialogShown);
-        window->findChild<QAction *>("act-close")->trigger();
-    }
-    void toolbarLayout() {
-        window->launch({"--browse",sample});
-        auto *toolbar=window->findChild<QWidget *>("archiveToolbar");
-        QVERIFY(toolbar && toolbar->isVisible());
-        const auto buttons=toolbar->findChildren<QAbstractButton *>(Qt::FindDirectChildrenOnly);
-        QVERIFY(buttons.size()>=2);
-        const auto original=window->size();
-        for(int mode:{1,0}) {
-            window->findChild<QAction *>("act-toolbar"+QString::number(mode))->trigger();
-            for(int width:{612,681,805,806,963}) {
-                window->resize(width,original.height());
-                for(auto *a:buttons) {
-                    if(a->isHidden())continue;
-                    QVERIFY(toolbar->rect().contains(a->geometry()));
-                    for(auto *b:buttons)if(a!=b && !b->isHidden())
-                        QVERIFY2(!a->geometry().intersects(b->geometry()),qPrintable(a->text()+" / "+b->text()));
-                }
-                if(width==612 && !mode)shot(window.get(),"narrow");
-            }
-        }
-        window->resize(original);
-        auto *header=window->findChild<QTableView *>("fileTable")->horizontalHeader();
-        QVERIFY(header->sectionsClickable() && header->isSortIndicatorShown());
-        QCOMPARE(header->sortIndicatorSection(),0);
-        auto order=header->sortIndicatorOrder();
-        const QPoint center(header->sectionViewportPosition(0)+header->sectionSize(0)/2,header->height()/2);
-        QTest::mouseClick(header->viewport(),Qt::LeftButton,Qt::NoModifier,center);
-        QVERIFY(header->sortIndicatorOrder()!=order);
-        QTest::mouseClick(header->viewport(),Qt::LeftButton,Qt::NoModifier,center);
-        QCOMPARE(header->sortIndicatorOrder(),order);
-        window->findChild<QAction *>("act-close")->trigger();
-    }
-    void preferences() {
-        bool seen=false;
-        auto prefsPrompt=onModal([&]{
-            auto *d=modal("settingsDialog");if(!d)return;
-            shot(d,"settings");
-            auto *menu=d->findChild<QListWidget *>("settingsNav");
-            QTest::mouseClick(menu->viewport(),Qt::LeftButton,Qt::NoModifier,menu->visualItemRect(menu->item(3)).center());
-            auto *enabled=d->findChild<QCheckBox *>("opt-parallel");
-            QVERIFY(enabled->isVisible());
-            QVERIFY(enabled->isChecked());
-            shot(d,"settings-unpack");
-            menu->setCurrentRow(0);
-            auto *grid=d->findChild<QCheckBox *>("opt-grid");
-            QTest::mouseClick(grid,Qt::LeftButton,Qt::NoModifier,QPoint(12,grid->height()/2));
-            seen=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("settingsOk"),Qt::LeftButton);
-        });
-        window->findChild<QAction *>("act-settings")->trigger();
-        QVERIFY(seen);
-        QVERIFY(window->findChild<QTableView *>("fileTable")->showGrid());
-    }
-    void updatePreferences() {
-        auto *action=window->findChild<QAction *>("checkForUpdates");
-        QVERIFY(action && action->isEnabled());
-        QCOMPARE(action->text(),QString("检查更新…"));
-        const auto file=temp.filePath("updates.ini");
-        {
-            Options prefs(file);
-            SettingsDialog dialog(window.get(),prefs,0);
-            dialog.show();
-            dialog.activateWindow();
-            QTRY_VERIFY(dialog.isActiveWindow());
-            auto *automatic=dialog.findChild<QCheckBox *>("opt-checkUpdates");
-            auto *preview=dialog.findChild<QCheckBox *>("opt-previewUpdates");
-            auto *verify=dialog.findChild<QCheckBox *>("opt-testEdit");
-            auto *start=dialog.findChild<QCheckBox *>("opt-showStart");
-            auto *geometry=dialog.findChild<QCheckBox *>("opt-rememberWindow");
-            auto *title=dialog.findChild<QCheckBox *>("opt-titlePath");
-            auto *nav=dialog.findChild<QListWidget *>("settingsNav");
-            QVERIFY(automatic && preview && verify && start && geometry && title && nav);
-            QVERIFY(automatic->isVisible() && preview->isVisible() && !start->isVisible());
-            QVERIFY(!automatic->isChecked() && !preview->isChecked() && verify->isChecked());
-            QVERIFY(preview->isEnabled());
-            automatic->click();
-            preview->click();
-            nav->setCurrentRow(7);
-            QVERIFY(start->isVisible() && start->isChecked());
-            QVERIFY(geometry->isVisible() && geometry->isChecked());
-            QVERIFY(title->isVisible() && title->isChecked());
-            start->click();
-            QTest::keyClick(&dialog,Qt::Key_Escape);
-            QVERIFY(!dialog.isVisible());
-            QCOMPARE(dialog.result(),int(QDialog::Rejected));
-            QVERIFY(!prefs.get("checkUpdates").isValid() && !prefs.get("previewUpdates").isValid());
-            QVERIFY(prefs.enabled("showStart",true));
-        }
-        {
-            Options prefs(file);
-            SettingsDialog dialog(window.get(),prefs,0);
-            dialog.show();
-            dialog.findChild<QCheckBox *>("opt-checkUpdates")->click();
-            dialog.findChild<QCheckBox *>("opt-previewUpdates")->click();
-            dialog.findChild<QListWidget *>("settingsNav")->setCurrentRow(7);
-            dialog.findChild<QCheckBox *>("opt-showStart")->click();
-            dialog.findChild<QPushButton *>("settingsOk")->click();
-            QCOMPARE(dialog.result(),int(QDialog::Accepted));
-        }
-        QSettings saved(file,QSettings::IniFormat);
-        QVERIFY(saved.value("checkUpdates").toBool() && saved.value("previewUpdates").toBool());
-        QVERIFY(!saved.value("showStart",true).toBool() && saved.value("testEdit").toBool());
-        Options prefs(file);
-        SettingsDialog dialog(window.get(),prefs,0);
-        dialog.show();
-        auto *automatic=dialog.findChild<QCheckBox *>("opt-checkUpdates");
-        auto *preview=dialog.findChild<QCheckBox *>("opt-previewUpdates");
-        QVERIFY(automatic->isChecked() && preview->isChecked());
-        automatic->click();
-        QVERIFY(preview->isEnabled() && preview->isChecked());
-        dialog.findChild<QPushButton *>("settingsOk")->click();
-        saved.sync();
-        QVERIFY(!saved.value("checkUpdates",true).toBool() && saved.value("previewUpdates").toBool());
-    }
-    void createAndBrowse() {
-        const auto target=temp.filePath("示例.zip");
-        bool seen=false;
-        auto createPrompt=onModal([&]{
-            auto *d=modal("packDialog");if(!d)return;
-            d->findChild<QLineEdit *>("packPath")->setText(target);
-            seen=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("packStart"),Qt::LeftButton);
-        });
-        window->launch({"--pack",fixture});
-        QVERIFY(seen);
-        QVERIFY(QFileInfo::exists(target));
-        QCOMPARE(window->current().name(),QString("示例.zip"));
-        auto *table=window->findChild<QTableView *>("fileTable");
-        QVERIFY(table->isVisible());
-        QCOMPARE(table->model()->rowCount(),1);
-        auto doubleClick=[&](int row) {
-            auto center=table->visualRect(table->model()->index(row,0)).center();
-            QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,center);
-            QTest::mouseDClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,center);
-        };
-        doubleClick(0);
-        QCOMPARE(table->model()->index(1,0).data().toString(),QString("资料"));
-        doubleClick(1);
-        QCOMPARE(table->model()->index(1,0).data().toString(),QString("示例.txt"));
-        bool displayed=false;
-        auto previewPrompt=onModal([&]{
-            auto *d=modal("previewDialog");if(!d)return;
-            auto *text=d->findChild<QPlainTextEdit *>("previewText");
-            displayed=text && text->toPlainText().toUtf8()==original;
-            shot(d,"preview");
-            d->close();
-        });
-        doubleClick(1);
-        QVERIFY(displayed);
-    }
-    void extractAndVerify() {
-        const auto output=temp.filePath("输出目录");
-        bool seen=false;
-        auto extractPrompt=onModal([&] {
-            auto *d=modal("extractDialog");if(!d)return;
-            d->findChild<QComboBox *>("extractPath")->setEditText(output);
-            d->findChild<QCheckBox *>("extractNamed")->setChecked(false);
-            seen=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("extractStart"),Qt::LeftButton);
-        });
-        window->findChild<QAction *>("act-extract")->trigger();
-        QVERIFY(seen);
-        QFile f(output+"/项目/资料/示例.txt");
-        QVERIFY(f.open(QIODevice::ReadOnly));
-        QCOMPARE(f.readAll(),original);
-    }
-    void menusAndEditing() {
-        auto action=[&](QString key){return window->findChild<QAction *>("act-"+key);};
-        bool found=false;
-        auto findPrompt=onModal([&] {
-            auto *d=modal("findDialog");if (!d)return;
-            auto *field=d->findChild<QLineEdit *>("findInput");
-            field->setText("*.txt");
-            QTest::keyClick(field,Qt::Key_Return);
-            auto *results=d->findChild<QTableView *>("findResults");
-            if (results && results->model()->rowCount()==1 &&
-                results->model()->index(0,0).data(Qt::UserRole).toString()=="项目/资料/示例.txt") {
-                found=true;
-                shot(d,"find");
-                QTest::mouseClick(d->findChild<QPushButton *>("findGo"),Qt::LeftButton);
-            } else d->close();
-        });
-        action("find")->trigger();
-        QVERIFY(found);
-        auto *nav=window->findChild<Navigator *>();
-        const QString member="项目/资料/示例.txt";
-        QCOMPARE(nav->selection(),QStringList{member});
-        action("tree")->trigger();action("tree")->trigger();
-        action("comment")->trigger();
-        QVERIFY(window->findChild<QPlainTextEdit *>("archiveComment")->isVisible());
-        action("comment")->trigger();
-        QCOMPARE(nav->selection(),QStringList{member});
-        action("view3")->trigger();
-        QVERIFY(window->findChild<QListView *>("fileIcons")->isVisible());
-        action("view0")->trigger();
-        QCOMPARE(nav->selection(),QStringList{member});
-        action("toolbar1")->trigger();
-        auto *toolbar=window->findChild<QWidget *>("archiveToolbar");
-        QVERIFY(toolbar->height()<50);
-        action("toolbar0")->trigger();
-        QVERIFY(toolbar->height()>60);
-        bool edit=false;
-        auto editPrompt=onModal([&]{
-            auto *d=modal("previewDialog");if(!d)return;
-            auto *text=d->findChild<QPlainTextEdit *>("previewText");
-            if (!text || text->isReadOnly()){d->close();return;}
-            text->moveCursor(QTextCursor::End);
-            text->insertPlainText("修改内容");
-            edit=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("previewCommit"),Qt::LeftButton);
-        });
-        action("preview")->trigger();
-        QVERIFY(edit);
-        try {
-            QCOMPARE(Engine().preview(window->current(),member),original+QByteArray("修改内容"));
-        } catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
-    }
-    void shortcutsAndView() {
-        auto *tree=window->findChild<QTreeWidget *>("folderTree");
-        auto *page=window->findChild<QWidget *>("startPage");
-        QVERIFY(tree->isVisible());
-        window->activateWindow();
-        QTest::qWait(80);
-        QTest::keyClick(window.get(),Qt::Key_F7);
-        QTRY_VERIFY(!tree->isVisible());
-        QTest::keyClick(window.get(),Qt::Key_F7);
-        QTRY_VERIFY(tree->isVisible());
-        QTest::keyClick(window.get(),Qt::Key_F6);
-        QTRY_VERIFY(page->isVisible());
-        QTest::keyClick(window.get(),Qt::Key_F6);
-        QTRY_VERIFY(!page->isVisible());
-        QTest::keyClick(window.get(),Qt::Key_F4);
-        QTRY_VERIFY(page->isVisible());
-        QVERIFY(window->current().path.isEmpty());
-    }
-    void shellCommands() {
-        const auto dir=temp.filePath("右键集成");
-        QVERIFY(QDir().mkpath(dir));
-        const auto input=dir+"/文档.txt";
-        QVERIFY(QFile::copy(fixture+"/资料/示例.txt",input));
-        window->launch({"--quick-zip",input});
-        QCOMPARE(window->current().name(),"文档.zip");
-        window->launch({"--quick-zip",input});
-        QCOMPARE(window->current().name(),"文档 (2).zip");
-        const auto zip=dir+"/文档.zip";
-        window->launch({"--named",zip});
-        QFile named(dir+"/文档/文档.txt");
-        QVERIFY(named.open(QIODevice::ReadOnly));
-        QCOMPARE(named.readAll(),original);
-        named.close();
-        QFile changed(input);
-        QVERIFY(changed.open(QIODevice::WriteOnly));
-        QVERIFY(changed.write("changed")>0);
-        changed.close();
-        window->launch({"--here",zip});
-        QFile unpacked(dir+"/文档 (2).txt");
-        QVERIFY(unpacked.open(QIODevice::ReadOnly));
-        QCOMPARE(unpacked.readAll(),original);
-        unpacked.close();
-        QVERIFY(changed.open(QIODevice::ReadOnly));
-        QCOMPARE(changed.readAll(),"changed");
-        changed.close();
-        window->activateWindow();
-        QTRY_VERIFY_WITH_TIMEOUT(window->isActiveWindow(),1000);
-        QTest::keyClick(window.get(),Qt::Key_S,Qt::ControlModifier|Qt::ShiftModifier);
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(dir+"/文档 (3).txt"),1200);
-        window->launch({"--quick-7z",input});
-        QCOMPARE(window->current().name(),"文档.7z");
-        QVERIFY(!window->findChild<QAbstractButton *>("tool-代码页")->isEnabled());
-        window->launch({"--smart",dir+"/文档.7z"});
-        QFile smart(dir+"/文档 (4).txt");
-        QVERIFY(smart.open(QIODevice::ReadOnly));
-        QCOMPARE(smart.readAll(),"changed");
-    }
-    void checksumAndTheme() {
-        bool checked=false;
-        auto digestPrompt=onModal([&]{
-            auto *d=modal("digestDialog");if(!d)return;
-            auto *result=d->findChild<QLabel *>("digestResult");
-            auto *input=d->findChild<QLineEdit *>("digestCompare");
-            auto *value=d->findChild<QLineEdit *>("digest-SHA-256");
-            input->setText("ff00");
-            const bool mismatch=result->text()=="校验值不一致";
-            input->setText(value->text().toUpper());
-            checked=mismatch && result->text()=="SHA-256 一致";
-            shot(d,"checksum");d->close();
-        });
-        window->launch({"--checksum",fixture+"/资料/示例.txt"});
-        QVERIFY(checked);
-        auto changeTheme=[&](int index){
-            auto settingsPrompt=onModal([&,index]{
-                auto *d=modal("settingsDialog");if (!d)return;
-                d->findChild<QListWidget *>("settingsNav")->setCurrentRow(5);
-                d->findChild<QComboBox *>("opt-theme")->setCurrentIndex(index);
-                QTest::mouseClick(d->findChild<QPushButton *>("settingsOk"),Qt::LeftButton);
-            });
-            window->findChild<QAction *>("act-settings")->trigger();
-        };
-        changeTheme(1);
-        QVERIFY(!colors().dark);
-        shot(window.get(),"light");
-        changeTheme(2);
-        QVERIFY(colors().dark);
-    }
-    void nestedArchiveAndImage() {
-        const auto dir=temp.filePath("嵌套");
-        QVERIFY(QDir().mkpath(dir));
-        const auto picture=temp.filePath("图像.png");
-        QImage img(64,36,QImage::Format_RGB32);
-        img.fill(QColor("#4478ab"));
-        QVERIFY(img.save(picture));
-        Pack inner,outer;
-        inner.path=temp.filePath("内层.zip");inner.inputs={picture};
-        outer.path=dir+"/外层.7z";outer.format="7z";outer.inputs={inner.path};
-        try {Engine().create(inner);Engine().create(outer);}
-        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
-        window->launch({"--browse",outer.path});
-        auto *table=window->findChild<QTableView *>("fileTable");
-        QCOMPARE(table->model()->rowCount(),1);
-        const auto pos=table->visualRect(table->model()->index(0,0)).center();
-        QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
-        QTest::mouseDClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
-        QCOMPARE(window->current().name(),"内层.zip");
-        QVERIFY(window->windowTitle().contains("外层.7z"));
-        table->selectRow(0);
-        auto *image=window->findChild<QLabel *>("sidebarPreview");
-        QTRY_VERIFY_WITH_TIMEOUT(image->isVisible(),2000);
-        auto *toggle=window->findChild<QAction *>("act-imagePreview");
-        toggle->trigger();
-        QVERIFY(!image->isVisible());
-        toggle->trigger();
-        bool seen=false;
-        auto extractPrompt=onModal([&]{
-            if (auto *dialog=modal("extractDialog")) {
-                const auto folder=dialog->findChild<QComboBox *>("extractPath")->currentText();
-                seen=QDir::fromNativeSeparators(folder)==dir;
-                dialog->close();
-            }
-        });
-        window->findChild<QAction *>("act-extract")->trigger();
-        QVERIFY(seen);
-        window->findChild<QAction *>("act-same")->trigger();
-        QCOMPARE(QImage(dir+"/内层/图像.png").size(),img.size());
-        window->findChild<QAction *>("act-close")->trigger();
-        QCOMPARE(window->current().name(),"外层.7z");
-        QCOMPARE(window->findChild<Navigator *>()->selection(),QStringList{"内层.zip"});
-    }
-    void batchArchives() {
-        const auto dup=temp.filePath("第二份.zip");
-        const auto bad=temp.filePath("故障样本.zip");
-        const auto root=temp.filePath("批量导出");
-        QVERIFY(QFile::copy(sample,dup));
-        QFile broken(bad);
-        QVERIFY(broken.open(QIODevice::WriteOnly));
-        broken.write("bad zip");
-        broken.close();
-        const auto old=window->current().path;
-        bool operated=false;
-        auto prompt=onModal([&]{
-            auto *d=modal("batchDialog");
-            QVERIFY(d);
-            auto *mode=d->findChild<QComboBox *>("batchMode");
-            auto *table=d->findChild<QTreeWidget *>("batchFiles");
-            auto *path=d->findChild<QLineEdit *>("batchPath");
-            auto *go=d->findChild<QPushButton *>("batchRun");
-            QVERIFY(mode && table && path && go);
-            QCOMPARE(table->topLevelItemCount(),3);
-            QCOMPARE(mode->currentIndex(),3);
-            QVERIFY(!path->isEnabled());
-            QTest::mouseClick(go,Qt::LeftButton);
-            QCOMPARE(table->topLevelItem(0)->text(2),QString("测试通过"));
-            QVERIFY(table->topLevelItem(1)->text(2)!="测试通过");
-            QCOMPARE(table->topLevelItem(2)->text(2),QString("测试通过"));
-            QVERIFY(!QFileInfo::exists(root));
-            mode->setCurrentIndex(1);
-            QVERIFY(path->isEnabled());
-            path->setText(root);
-            QTest::mouseClick(go,Qt::LeftButton);
-            shot(d,"batch");
-            for(auto index:{0,2}) {
-                auto *item=table->topLevelItem(index);
-                const auto folder=QDir(root).filePath(QFileInfo(item->text(0)).completeBaseName());
-                QCOMPARE(item->data(2,Qt::UserRole).toString(),folder);
-                QVERIFY(QFileInfo(folder).isDir());
-                if(qEnvironmentVariableIsEmpty("ASTRAZIP_TEST_SAMPLE")) {
-                    QFile output(folder+"/项目/资料/示例.txt");
-                    QVERIFY(output.open(QIODevice::ReadOnly));
-                    QCOMPARE(output.readAll(),original);
+    void welcome ()
+    {
+        auto* page = window->findChild<QWidget*> ( "startPage" );
+        QVERIFY ( page && page->isVisible () );
+        QVERIFY ( page->findChild<QAbstractButton*> ( "startOpen" )->isEnabled () );
+        shot ( window.get (), "home" );
+        bool seen          = false;
+        auto welcomeDialog = onModal (
+            [ & ]
+            {
+                if ( auto* dialog = modal ( "packDialog" ) )
+                {
+                    shot ( dialog, "new" );
+                    auto* formats = dialog->findChild<QComboBox*> ( "packFormat" );
+                    QTest::mouseClick (
+                        formats,
+                        Qt::LeftButton,
+                        Qt::NoModifier,
+                        QPoint ( formats->width () - 10, formats->height () / 2 )
+                    );
+                    QTest::qWait ( 220 );
+                    const bool popup = formats->view ()->isVisible ();
+                    if ( popup )
+                        shot ( formats->view ()->window (), "formats" );
+                    formats->hidePopup ();
+                    seen = popup;
+                    dialog->close ();
                 }
             }
-            QVERIFY(!QFileInfo::exists(root+"/故障样本"));
-            operated=true;
-            d->close();
-        });
-        window->launch({"--check",sample,bad,dup,sample});
-        QVERIFY(operated);
-        QCOMPARE(window->current().path,old);
+        );
+        QTest::mouseClick ( page->findChild<QAbstractButton*> ( "startNew" ), Qt::LeftButton );
+        QVERIFY ( seen );
     }
-    void summary() {
-        Options options(temp.filePath("summary.ini"));
-        options.set("stayExtract",true);
-        bool seen=false;
-        auto completePrompt=onModal([&]{
-            if(auto *dialog=modal("summaryDialog")){
-                shot(dialog,"complete");
-                seen=true;
-                dialog->close();
+    void referenceArchive ()
+    {
+        window->launch ( { "--browse", sample } );
+        QCOMPARE ( window->current ().name (), QFileInfo ( sample ).fileName () );
+        shot ( window.get (), "open" );
+        auto*      bar      = window->menuBar ();
+        auto*      fileMenu = bar->actions ().first ();
+        auto*      file     = fileMenu->menu ();
+        const auto button   = bar->actionGeometry ( fileMenu );
+        QVERIFY ( bar->rect ().contains ( button ) );
+        QTest::mouseClick ( bar, Qt::LeftButton, Qt::NoModifier, button.center () );
+        QVERIFY ( file->isVisible () );
+        shot ( file, "menu" );
+        file->hide ();
+        bool dialogShown   = false;
+        auto extractPrompt = onModal (
+            [ & ]
+            {
+                if ( auto* d = modal ( "extractDialog" ) )
+                {
+                    dialogShown = true;
+                    shot ( d, "extract" );
+                    d->close ();
+                }
             }
-        });
-        showSummary(window.get(),options,true,sample,temp.path(),"解压测试文件完成。",315);
-        QVERIFY(seen);
+        );
+        QTest::mouseClick ( window->findChild<QAbstractButton*> ( "tool-解压" ), Qt::LeftButton );
+        QVERIFY ( dialogShown );
+        window->findChild<QAction*> ( "act-close" )->trigger ();
     }
-#ifdef Q_OS_WIN
-    void createSelfExtracting() {
-        const auto target=temp.filePath("离线资料.exe");
-        bool seen=false;
-        auto prompt=onModal([&]{
-            auto *d=modal("packDialog"); if(!d)return;
-            auto *formats=d->findChild<QComboBox *>("packFormat");
-            auto *volumes=d->findChild<QComboBox *>("packVolume");
-            auto *name=d->findChild<QLineEdit *>("packPath");
-            formats->setCurrentIndex(formats->findData("7z"));
-            volumes->setCurrentIndex(1);
-            formats->setCurrentIndex(formats->findData("exe"));
-            QCOMPARE(volumes->currentIndex(),0);
-            QVERIFY(!volumes->isEnabled());
-            QVERIFY(name->text().endsWith(".exe"));
-            QVERIFY(d->findChild<QPushButton *>("packPassword")->isEnabled());
-            shot(d,"create-sfx");
-            name->setText(target);
-            seen=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("packStart"),Qt::LeftButton);
-        });
-        window->launch({"--pack",fixture});
-        QVERIFY(seen);
-        QVERIFY(looksLikeArchive(target));
-        QCOMPARE(window->current().name(),QString("离线资料.exe"));
-        QCOMPARE(window->current().format,QString("7z"));
-        QVERIFY(!window->current().editable());
-    }
-#endif
-    void zpaqWorkflow() {
-        const auto target=temp.filePath("离线资料.zpaq");
-        Window session(temp.filePath("zpaq.ini"));
-        session.show();
-        session.activateWindow();
-        QTRY_VERIFY(session.isVisible());
-        bool accepted=false;
-        auto create=onModal([&]{
-            auto *d=modal("packDialog");
-            if (!d) return;
-            auto *formats=d->findChild<QComboBox *>("packFormat");
-            auto *volumes=d->findChild<QComboBox *>("packVolume");
-            auto *levels=d->findChild<QComboBox *>("packLevel");
-            auto *name=d->findChild<QLineEdit *>("packPath");
-            d->findChild<QCheckBox *>("packMore")->setChecked(true);
-            volumes->setCurrentIndex(1);
-            levels->setCurrentIndex(0);
-            formats->setCurrentIndex(formats->findData("zpaq"));
-            QVERIFY(!volumes->isEnabled() && volumes->currentIndex()==0);
-            QVERIFY(!d->findChild<QPushButton *>("packPassword")->isEnabled());
-            QVERIFY(name->text().endsWith(".zpaq"));
-            QCOMPARE(levels->currentIndex(),1);
-            QVERIFY(!(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled));
-            for (int i=1;i<=3;++i) QVERIFY(levels->itemText(i).startsWith("m"+QString::number(i)));
-            levels->setCurrentIndex(2);
-            name->setText("离线资料.zpaq");
-            if (!pictures.isEmpty()) {
-                auto *source=d->findChild<QTreeWidget *>("packSources")->topLevelItem(0);
-                const auto originalPath=source->text(2);
-                source->setText(2,QDir::toNativeSeparators("项目/资料"));
-                shot(d,"zpaq-create");
-                source->setText(2,originalPath);
+    void toolbarLayout ()
+    {
+        window->launch ( { "--browse", sample } );
+        auto* toolbar = window->findChild<QWidget*> ( "archiveToolbar" );
+        QVERIFY ( toolbar && toolbar->isVisible () );
+        const auto buttons = toolbar->findChildren<QAbstractButton*> ( Qt::FindDirectChildrenOnly );
+        QVERIFY ( buttons.size () >= 2 );
+        const auto original = window->size ();
+        for ( int mode : { 1, 0 } )
+        {
+            window->findChild<QAction*> ( "act-toolbar" + QString::number ( mode ) )->trigger ();
+            for ( int width : { 612, 681, 805, 806, 963 } )
+            {
+                window->resize ( width, original.height () );
+                for ( auto* a : buttons )
+                {
+                    if ( a->isHidden () )
+                        continue;
+                    QVERIFY ( toolbar->rect ().contains ( a->geometry () ) );
+                    for ( auto* b : buttons )
+                        if ( a != b && !b->isHidden () )
+                            QVERIFY2 (
+                                !a->geometry ().intersects ( b->geometry () ),
+                                qPrintable ( a->text () + " / " + b->text () )
+                            );
+                }
+                if ( width == 612 && !mode )
+                    shot ( window.get (), "narrow" );
             }
-            name->setText(target);
-            accepted=true;
-            QTest::mouseClick(d->findChild<QPushButton *>("packStart"),Qt::LeftButton);
-        });
-        session.launch({"--pack",fixture+"/资料/示例.txt"});
-        QVERIFY(accepted && QFileInfo::exists(target));
-        QVERIFY(session.current().zpaq);
-        QVERIFY(!session.findChild<QAction *>("act-add")->isEnabled());
-        QVERIFY(session.findChild<QAction *>("act-test")->isEnabled());
-        QVERIFY(session.findChild<QAction *>("act-extract")->isEnabled());
-        auto *table=session.findChild<QTableView *>("fileTable");
-        QCOMPARE(table->model()->index(0,0).data().toString(),QString("示例.txt"));
-        bool previewed=false;
-        auto preview=onModal([&]{
-            auto *d=modal("previewDialog");
-            if (!d) return;
-            auto *text=d->findChild<QPlainTextEdit *>("previewText");
-            previewed=text && text->toPlainText().toUtf8()==original && text->isReadOnly();
-            shot(d,"zpaq-preview");
-        });
-        session.activateWindow();
-        QTRY_VERIFY(session.isActiveWindow());
-        session.findChild<Navigator *>()->selectPath("示例.txt");
-        QVERIFY(session.findChild<QAction *>("act-preview")->isEnabled());
-        QTest::keyClick(&session,Qt::Key_F3);
-        QVERIFY(previewed);
-    }
-    void keyboardAfterOpening() {
-        Window session(temp.filePath("keyboard.ini"));
-        session.show();
-        session.activateWindow();
-        QTRY_VERIFY(session.isActiveWindow());
-        session.launch({"--browse", sample});
-        auto *table=session.findChild<QTableView *>("fileTable");
-        QVERIFY(table && table->isVisible());
-        QCOMPARE(session.focusWidget(), static_cast<QWidget *>(table));
-        QTest::keyClick(session.focusWidget(),Qt::Key_Down);
-        QVERIFY(table->currentIndex().isValid());
-        QTest::keyClick(session.focusWidget(),Qt::Key_F6);
-        QTRY_VERIFY(!table->isVisible());
-        QTest::keyClick(session.focusWidget(),Qt::Key_F6);
-        QTRY_VERIFY(table->isVisible());
-        QCOMPARE(session.focusWidget(), static_cast<QWidget *>(table));
-    }
-    void repairArchive() {
-        const auto src=temp.filePath("尾部截断.zip"),out=temp.filePath("修复结果.zip");
-        Pack plan;
-        plan.path=temp.filePath("待修复原型.zip");
-        plan.inputs={fixture+"/资料/示例.txt"};
-        try {Engine().create(plan);}
-        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
-        QFile prototype(plan.path);
-        QVERIFY(prototype.open(QIODevice::ReadOnly));
-        auto data=prototype.readAll();
-        const auto central=data.indexOf("PK\x01\x02");
-        QVERIFY(central>0);
-        data=data.left(central)+"PK\x03\x04...";
-        QFile broken(src);
-        QVERIFY(broken.open(QIODevice::WriteOnly));
-        QCOMPARE(broken.write(data),data.size());
-        broken.close();
-        bool completed=false;
-        std::unique_ptr<QTimer> summary;
-        auto prompt=onModal([&]{
-            auto *d=modal("repairDialog");
-            QVERIFY(d);
-            auto *source=d->findChild<QLineEdit *>("repairSource");
-            auto *target=d->findChild<QLineEdit *>("repairTarget");
-            auto *go=d->findChild<QPushButton *>("startRepair");
-            QVERIFY(source&&target&&go);
-            source->setText(src);
-            QVERIFY(target->text().endsWith("-repaired.zip"));
-            target->setText(src);
-            QVERIFY(!go->isEnabled());
-            target->setText(plan.path);
-            QVERIFY(!go->isEnabled());
-            target->setText(out);
-            QVERIFY(go->isEnabled());
-            shot(d,"repair");
-            QTest::mouseClick(go,Qt::LeftButton);
-            summary=onModal([&]{
-                auto *result=QApplication::activeModalWidget();
-                QCOMPARE(result->windowTitle(),QString("修复已完成"));
-                const auto report=result->findChild<QLabel *>()->text();
-                QVERIFY(report.contains("已恢复 1 项，已跳过 1 项"));
-                QVERIFY(report.contains("截断"));
-                shot(result,"repair-result");
-                completed=true;
-                result->close();
-            });
-        });
-        window->findChild<QAction *>("act-repair")->trigger();
-        QVERIFY(completed);
-        QCOMPARE(window->current().name(),QString("修复结果.zip"));
-        QVERIFY(broken.open(QIODevice::ReadOnly));
-        QCOMPARE(broken.readAll(),data);
-        try {QCOMPARE(Engine().preview(window->current(),"示例.txt"),original);}
-        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
-    }
-    void compressionOptions() {
-        Options prefs(temp.filePath("compression.ini"));
-        SettingsDialog settings(window.get(),prefs,4);
-        settings.show();
-        QTRY_VERIFY(settings.isVisible());
-        auto *format=settings.findChild<QComboBox *>("opt-format");
-        auto *path=settings.findChild<QLineEdit *>("opt-packDirectory");
-        auto *more=settings.findChild<QCheckBox *>("opt-morePack");
-        QVERIFY(format&&path&&more);
-        format->setCurrentIndex(format->findData("7z"));
-        const auto base=temp.filePath("压缩目标");
-        path->setText(QDir::toNativeSeparators(base));
-        more->setChecked(false);
-        shot(&settings,"settings-pack");
-        QTest::mouseClick(settings.findChild<QPushButton *>("settingsOk"),Qt::LeftButton);
-        QCOMPARE(settings.result(),int(QDialog::Accepted));
-        QCOMPARE(prefs.get("format").toString(),QString("7z"));
-        QCOMPARE(prefs.get("packDirectory").toString(),base);
-        PackDialog dialog(window.get(),prefs,{fixture});
-        dialog.show();
-        QTRY_VERIFY(dialog.isVisible());
-        auto *show=dialog.findChild<QCheckBox *>("packMore");
-        auto *remove=dialog.findChild<QCheckBox *>("packDiscard");
-        auto *verify=dialog.findChild<QCheckBox *>("packVerify");
-        auto *each=dialog.findChild<QCheckBox *>("packEach");
-        auto *levels=dialog.findChild<QComboBox *>("packLevel");
-        auto *formats=dialog.findChild<QComboBox *>("packFormat");
-        QVERIFY(show&&remove&&verify&&each&&levels&&formats);
-        QCOMPARE(formats->currentData().toString(),QString("7z"));
-        QVERIFY(!show->isChecked() && !levels->isVisible());
-        show->setChecked(true);
-        QVERIFY(levels->isVisible());
-        levels->setCurrentIndex(0);
-        formats->setCurrentIndex(formats->findData("tgz"));
-        QCOMPARE(levels->currentIndex(),1);
-        QVERIFY(!(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled));
-        formats->setCurrentIndex(formats->findData("7z"));
-        QVERIFY(levels->model()->index(0,0).flags()&Qt::ItemIsEnabled);
-        remove->setChecked(true);each->setChecked(true);
-        QVERIFY(verify->isChecked() && !verify->isEnabled());
-        show->setChecked(false);
-        QVERIFY(!remove->isChecked() && !each->isChecked());
-        QVERIFY(verify->isEnabled());
-        QTest::mouseClick(dialog.findChild<QPushButton *>("packStart"),Qt::LeftButton);
-        QCOMPARE(dialog.result(),int(QDialog::Accepted));
-        QCOMPARE(dialog.plans.size(),1);
-        QCOMPARE(dialog.plans.first().path,base+"/项目.7z");
-        QVERIFY(!dialog.recycle);
-    }
-    void findSearch() {
-        bool seen=false;
-        auto prompt=onModal([&] {
-            auto *d=modal("findDialog");if(!d)return;
-            auto *input=d->findChild<QLineEdit *>("findInput");
-            auto *table=d->findChild<QTableView *>("findResults");
-            auto *model=table->model();
-            auto *remove=d->findChild<QPushButton *>("findRemove");
-            QCOMPARE(model->columnCount(),5);
-            QCOMPARE(model->rowCount(),4);
-            QVERIFY(!remove->isEnabled() && !d->findChild<QWidget *>("findFilters")->isVisible());
-            shot(d,"find-home");
-            input->setText("登记");
-            QTRY_COMPARE(model->rowCount(),1);
-            QCOMPARE(model->index(0,0).data().toString(),QDir::toNativeSeparators("2026/表单/登记.txt"));
-            shot(d,"find-hit");
-            const QList<QPair<QString,int>> cases={
-                {"txt",3},{"TXT",3},{"*.txt",3},{"2026",2},{"2026\\图册",1},
-#ifdef Q_OS_WIN
-                {"2026/图册",0},
-#else
-                {"2026/图册",1},
-#endif
-                {"图册 txt",0},{"TXT|csv",0},{"*.txt;*.csv",4},{"登记",1},{"202?",0},
-                {"txt;csv",0},{"txt;登",0},{"登记.txt",1},{"202?*",3},{"*图册*",1},
-                {"样张.*",0},{" 说明 ",0},{"2026*txt",2}};
-            for(const auto &[query,expected]:cases) {
-                input->setFocus();input->setText(query);
-                QVERIFY(!remove->isEnabled());
-                QTest::keyClick(input,Qt::Key_Return);
-                QVERIFY2(model->rowCount()==expected,qPrintable(query));
-            }
-            QVERIFY(remove->isEnabled());
-            seen=true;
-            QTest::mouseClick(remove,Qt::LeftButton);
-        });
-        const auto result=findEntries(window.get(),findSample(),{},true,{});
-        QVERIFY(seen);
-        QCOMPARE(result.operation,FindResult::Remove);
-        QCOMPARE(result.paths,QStringList{"2026/表单/登记.txt"});
-    }
-    void findAdvanced() {
-        bool seen=false;
-        auto prompt=onModal([&] {
-            auto *d=modal("findDialog");if(!d)return;
-            auto *input=d->findChild<QLineEdit *>("findInput");
-            auto *table=d->findChild<QTableView *>("findResults");
-            auto *status=d->findChild<QLabel *>("findCount");
-            auto *extract=d->findChild<QPushButton *>("findExtract");
-            auto *scope=d->findChild<QComboBox *>("findScope");
-            auto *kind=d->findChild<QComboBox *>("findKind");
-            auto *min=d->findChild<QLineEdit *>("findMin"),*max=d->findChild<QLineEdit *>("findMax");
-            auto *from=d->findChild<QDateEdit *>("findStart"),*to=d->findChild<QDateEdit *>("findEnd");
-            auto count=[&] {
-                input->setFocus();
-                QTest::keyClick(input,Qt::Key_Return);
-                return table->model()->rowCount();
-            };
-            QTest::mouseClick(d->findChild<QToolButton *>("findAdvanced"),Qt::LeftButton);
-            scope->setCurrentIndex(1);
-            input->setText("*.txt;*.csv");
-            d->findChild<QComboBox *>("findUnit")->setCurrentIndex(1);
-            min->setText("2");max->setText("4");
-            d->findChild<QComboBox *>("findPeriod")->setCurrentIndex(4);
-            from->setDate(QDate(2026,1,1));to->setDate(QDate(2026,12,26));
-            QTRY_COMPARE(table->model()->rowCount(),2);
-            shot(d,"find-filter");
-            d->resize(632,368);
-            QTest::mouseClick(from,Qt::LeftButton,Qt::NoModifier,QPoint(from->width()-12,from->height()/2));
-            QTRY_VERIFY(from->calendarWidget()->isVisible());
-            QTest::keyClick(from->calendarWidget(),Qt::Key_Escape);
-            QTRY_VERIFY(!from->calendarWidget()->isVisible());
-            QCOMPARE(count(),2);
-            QVERIFY(extract->isEnabled() && !d->findChild<QPushButton *>("findRemove")->isEnabled());
-            shot(d,"find-narrow");
-            to->setDate(QDate(2026,12,25));QCOMPARE(count(),1);
-            to->setDate(QDate(2025,12,25));QCOMPARE(count(),0);
-            QVERIFY(status->text().contains("日期"));
-            max->setText("1");QCOMPARE(count(),0);
-            QVERIFY(status->text().contains("最小值"));
-            max->setText("9223372036854775807");QCOMPARE(count(),0);
-            QVERIFY(status->text().contains("超出"));
-            QTest::mouseClick(d->findChild<QPushButton *>("findReset"),Qt::LeftButton);
-            QCOMPARE(input->text(),QString("*.txt;*.csv"));
-            QCOMPARE(count(),4);
-            scope->setCurrentIndex(2);input->clear();
-            QCOMPARE(count(),0);
-            kind->setCurrentIndex(1);QCOMPARE(count(),2);
-            kind->setCurrentIndex(2);scope->setCurrentIndex(1);QCOMPARE(count(),4);
-            input->setText("样张.*");QCOMPARE(count(),0);
-            d->findChild<QCheckBox *>("findNameOnly")->setChecked(true);QCOMPARE(count(),1);
-            input->setText("TXT");QCOMPARE(count(),2);
-            d->findChild<QCheckBox *>("findCase")->setChecked(true);QCOMPARE(count(),0);
-            QVERIFY(!extract->isEnabled());
-            seen=true;d->close();
-        });
-        const auto result=findEntries(window.get(),findSample(),"2026",false,{});
-        QVERIFY(seen && result.paths.isEmpty());
-    }
-    void findMany() {
-        Archive a;
-        constexpr int count=6007;
-        for(int i=0;i<count;++i) {
-            Entry e;
-            e.path=QString("目录/条目%1.txt").arg(i);e.size=i;
-            a.entries.append(e);
         }
-        auto prompt=onModal([&] {
-            auto *d=modal("findDialog");if(!d)return;
-            auto *table=d->findChild<QTableView *>("findResults");
-            auto *model=table->model();
-            d->findChild<QLineEdit *>("findInput")->setText("*.txt");
-            QTRY_COMPARE(model->rowCount(),count);
-            table->selectRow(count-1);
-            table->sortByColumn(2,Qt::DescendingOrder);
-            QVERIFY(table->selectionModel()->isRowSelected(0));
-            QCOMPARE(model->index(0,0).data(Qt::UserRole).toString(),a.entries.last().path);
-            table->selectionModel()->select(model->index(1,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
-            QVERIFY(!d->findChild<QPushButton *>("findGo")->isVisible());
-            QTest::mouseClick(d->findChild<QPushButton *>("findExtract"),Qt::LeftButton);
-        });
-        const auto result=findEntries(window.get(),a,{},false,{});
-        QCOMPARE(result.operation,FindResult::Extract);
-        QCOMPARE(result.paths.size(),2);
-        QVERIFY(result.paths.contains(a.entries.last().path));
-        QVERIFY(result.paths.contains(a.entries.at(count-2).path));
+        window->resize ( original );
+        auto* header = window->findChild<QTableView*> ( "fileTable" )->horizontalHeader ();
+        QVERIFY ( header->sectionsClickable () && header->isSortIndicatorShown () );
+        QCOMPARE ( header->sortIndicatorSection (), 0 );
+        auto         order = header->sortIndicatorOrder ();
+        const QPoint center (
+            header->sectionViewportPosition ( 0 ) + header->sectionSize ( 0 ) / 2,
+            header->height () / 2
+        );
+        QTest::mouseClick ( header->viewport (), Qt::LeftButton, Qt::NoModifier, center );
+        QVERIFY ( header->sortIndicatorOrder () != order );
+        QTest::mouseClick ( header->viewport (), Qt::LeftButton, Qt::NoModifier, center );
+        QCOMPARE ( header->sortIndicatorOrder (), order );
+        window->findChild<QAction*> ( "act-close" )->trigger ();
     }
-    void findPreview() {
-        Pack plan;
-        plan.path=temp.filePath("查找预览.zip");plan.inputs={fixture};
-        window->launch({"--browse",Engine().create(plan)});
-        bool readOnly=false;
-        auto prompt=onModal([&] {
-            auto *d=modal("findDialog");if(!d)return;
-            auto *input=d->findChild<QLineEdit *>("findInput");
-            auto *table=d->findChild<QTableView *>("findResults");
-            input->setText("*.txt");
-            QTest::keyClick(input,Qt::Key_Return);
-            QVERIFY(d->findChild<QPushButton *>("findPreview")->isEnabled());
-            auto preview=onModal([&] {
-                auto *view=modal("previewDialog");if(!view)return;
-                auto *text=view->findChild<QPlainTextEdit *>("previewText");
-                readOnly=text && text->isReadOnly() && text->toPlainText().toUtf8()==original;
-                shot(view,"find-preview");
-                view->close();
-            });
-            QTest::keyClick(table,Qt::Key_F3);
-            QVERIFY(readOnly && d->isVisible());
-            QCOMPARE(input->text(),QString("*.txt"));
-            const auto pos=table->visualRect(table->model()->index(0,0)).center();
-            QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
-            QTest::mouseDClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
-        });
-        window->findChild<QAction *>("act-find")->trigger();
-        QVERIFY(readOnly);
-        QCOMPARE(window->findChild<Navigator *>()->selection(),QStringList{"项目/资料/示例.txt"});
-        window->findChild<QAction *>("act-close")->trigger();
+    void preferences ()
+    {
+        bool seen        = false;
+        auto prefsPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "settingsDialog" );
+                if ( !d )
+                    return;
+                shot ( d, "settings" );
+                auto* menu = d->findChild<QListWidget*> ( "settingsNav" );
+                QTest::mouseClick (
+                    menu->viewport (),
+                    Qt::LeftButton,
+                    Qt::NoModifier,
+                    menu->visualItemRect ( menu->item ( 3 ) ).center ()
+                );
+                auto* enabled = d->findChild<QCheckBox*> ( "opt-parallel" );
+                QVERIFY ( enabled->isVisible () );
+                QVERIFY ( enabled->isChecked () );
+                shot ( d, "settings-unpack" );
+                menu->setCurrentRow ( 0 );
+                auto* grid = d->findChild<QCheckBox*> ( "opt-grid" );
+                QTest::mouseClick ( grid, Qt::LeftButton, Qt::NoModifier, QPoint ( 12, grid->height () / 2 ) );
+                seen = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "settingsOk" ), Qt::LeftButton );
+            }
+        );
+        window->findChild<QAction*> ( "act-settings" )->trigger ();
+        QVERIFY ( seen );
+        QVERIFY ( window->findChild<QTableView*> ( "fileTable" )->showGrid () );
     }
-    void findActions() {
-        const auto keep=temp.filePath("保留.csv"),out=temp.filePath("查找解压");
-        QVERIFY(QFile::copy(fixture+"/资料/示例.txt",keep));
-        Pack plan;
-        plan.path=temp.filePath("查找测试.zip");plan.inputs={fixture,keep};
-        const QString member="项目/资料/示例.txt";
-        window->launch({"--browse",Engine().create(plan)});
-        QCOMPARE(window->current().files,2);
-        for(int step=0;step<3;++step) {
-            bool prompted=false;
-            std::unique_ptr<QTimer> next;
-            auto choose=onModal([&] {
-                auto *d=modal("findDialog");if(!d)return;
-                auto *input=d->findChild<QLineEdit *>("findInput");
-                input->setText("*.txt");
-                QTest::keyClick(input,Qt::Key_Down);
-                auto *action=d->findChild<QPushButton *>(step?"findRemove":"findExtract");
-                QVERIFY(action->isEnabled());
-                next=onModal([&] {
-                    if(!step) {
-                        auto *dest=modal("extractDialog");if(!dest)return;
-                        QVERIFY(dest->findChild<QRadioButton *>("extractSelected")->isChecked());
-                        dest->findChild<QComboBox *>("extractPath")->setEditText(out);
-                        dest->findChild<QCheckBox *>("extractNamed")->setChecked(false);
-                        prompted=true;
-                        QTest::mouseClick(dest->findChild<QPushButton *>("extractStart"),Qt::LeftButton);
-                    } else {
-                        auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                        QVERIFY(box && box->windowTitle()=="删除文件");
-                        const auto expected=step==1?QMessageBox::RejectRole:QMessageBox::AcceptRole;
-                        for(auto *b:box->buttons())if(box->buttonRole(b)==expected) {
-                            prompted=true;
-                            QTest::mouseClick(b,Qt::LeftButton);
-                            break;
-                        }
+    void updatePreferences ()
+    {
+        auto* action = window->findChild<QAction*> ( "checkForUpdates" );
+        QVERIFY ( action && action->isEnabled () );
+        QCOMPARE ( action->text (), QString ( "检查更新…" ) );
+        const auto file = temp.filePath ( "updates.ini" );
+        {
+            Options        prefs ( file );
+            SettingsDialog dialog ( window.get (), prefs, 0 );
+            dialog.show ();
+            dialog.activateWindow ();
+            QTRY_VERIFY ( dialog.isActiveWindow () );
+            auto* automatic = dialog.findChild<QCheckBox*> ( "opt-checkUpdates" );
+            auto* preview   = dialog.findChild<QCheckBox*> ( "opt-previewUpdates" );
+            auto* verify    = dialog.findChild<QCheckBox*> ( "opt-testEdit" );
+            auto* start     = dialog.findChild<QCheckBox*> ( "opt-showStart" );
+            auto* geometry  = dialog.findChild<QCheckBox*> ( "opt-rememberWindow" );
+            auto* title     = dialog.findChild<QCheckBox*> ( "opt-titlePath" );
+            auto* nav       = dialog.findChild<QListWidget*> ( "settingsNav" );
+            QVERIFY ( automatic && preview && verify && start && geometry && title && nav );
+            QVERIFY ( automatic->isVisible () && preview->isVisible () && !start->isVisible () );
+            QVERIFY ( !automatic->isChecked () && !preview->isChecked () && verify->isChecked () );
+            QVERIFY ( preview->isEnabled () );
+            automatic->click ();
+            preview->click ();
+            nav->setCurrentRow ( 7 );
+            QVERIFY ( start->isVisible () && start->isChecked () );
+            QVERIFY ( geometry->isVisible () && geometry->isChecked () );
+            QVERIFY ( title->isVisible () && title->isChecked () );
+            start->click ();
+            QTest::keyClick ( &dialog, Qt::Key_Escape );
+            QVERIFY ( !dialog.isVisible () );
+            QCOMPARE ( dialog.result (), int ( QDialog::Rejected ) );
+            QVERIFY ( !prefs.get ( "checkUpdates" ).isValid () && !prefs.get ( "previewUpdates" ).isValid () );
+            QVERIFY ( prefs.enabled ( "showStart", true ) );
+        }
+        {
+            Options        prefs ( file );
+            SettingsDialog dialog ( window.get (), prefs, 0 );
+            dialog.show ();
+            dialog.findChild<QCheckBox*> ( "opt-checkUpdates" )->click ();
+            dialog.findChild<QCheckBox*> ( "opt-previewUpdates" )->click ();
+            dialog.findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 7 );
+            dialog.findChild<QCheckBox*> ( "opt-showStart" )->click ();
+            dialog.findChild<QPushButton*> ( "settingsOk" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+        }
+        QSettings saved ( file, QSettings::IniFormat );
+        QVERIFY ( saved.value ( "checkUpdates" ).toBool () && saved.value ( "previewUpdates" ).toBool () );
+        QVERIFY ( !saved.value ( "showStart", true ).toBool () && saved.value ( "testEdit" ).toBool () );
+        Options        prefs ( file );
+        SettingsDialog dialog ( window.get (), prefs, 0 );
+        dialog.show ();
+        auto* automatic = dialog.findChild<QCheckBox*> ( "opt-checkUpdates" );
+        auto* preview   = dialog.findChild<QCheckBox*> ( "opt-previewUpdates" );
+        QVERIFY ( automatic->isChecked () && preview->isChecked () );
+        automatic->click ();
+        QVERIFY ( preview->isEnabled () && preview->isChecked () );
+        dialog.findChild<QPushButton*> ( "settingsOk" )->click ();
+        saved.sync ();
+        QVERIFY ( !saved.value ( "checkUpdates", true ).toBool () && saved.value ( "previewUpdates" ).toBool () );
+    }
+    void createAndBrowse ()
+    {
+        const auto target       = temp.filePath ( "示例.zip" );
+        bool       seen         = false;
+        auto       createPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "packDialog" );
+                if ( !d )
+                    return;
+                d->findChild<QLineEdit*> ( "packPath" )->setText ( target );
+                seen = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "packStart" ), Qt::LeftButton );
+            }
+        );
+        window->launch ( { "--pack", fixture } );
+        QVERIFY ( seen );
+        QVERIFY ( QFileInfo::exists ( target ) );
+        QCOMPARE ( window->current ().name (), QString ( "示例.zip" ) );
+        auto* table = window->findChild<QTableView*> ( "fileTable" );
+        QVERIFY ( table->isVisible () );
+        QCOMPARE ( table->model ()->rowCount (), 1 );
+        auto doubleClick = [ & ] ( int row )
+        {
+            auto center = table->visualRect ( table->model ()->index ( row, 0 ) ).center ();
+            QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, center );
+            QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, center );
+        };
+        doubleClick ( 0 );
+        QCOMPARE ( table->model ()->index ( 1, 0 ).data ().toString (), QString ( "资料" ) );
+        doubleClick ( 1 );
+        QCOMPARE ( table->model ()->index ( 1, 0 ).data ().toString (), QString ( "示例.txt" ) );
+        bool displayed     = false;
+        auto previewPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "previewDialog" );
+                if ( !d )
+                    return;
+                auto* text = d->findChild<QPlainTextEdit*> ( "previewText" );
+                displayed  = text && text->toPlainText ().toUtf8 () == original;
+                shot ( d, "preview" );
+                d->close ();
+            }
+        );
+        doubleClick ( 1 );
+        QVERIFY ( displayed );
+    }
+    void extractAndVerify ()
+    {
+        const auto output        = temp.filePath ( "输出目录" );
+        bool       seen          = false;
+        auto       extractPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "extractDialog" );
+                if ( !d )
+                    return;
+                d->findChild<QComboBox*> ( "extractPath" )->setEditText ( output );
+                d->findChild<QCheckBox*> ( "extractNamed" )->setChecked ( false );
+                seen = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "extractStart" ), Qt::LeftButton );
+            }
+        );
+        window->findChild<QAction*> ( "act-extract" )->trigger ();
+        QVERIFY ( seen );
+        QFile f ( output + "/项目/资料/示例.txt" );
+        QVERIFY ( f.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( f.readAll (), original );
+    }
+    void menusAndEditing ()
+    {
+        auto action = [ & ] ( QString key )
+        {
+            return window->findChild<QAction*> ( "act-" + key );
+        };
+        bool found      = false;
+        auto findPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "findDialog" );
+                if ( !d )
+                    return;
+                auto* field = d->findChild<QLineEdit*> ( "findInput" );
+                field->setText ( "*.txt" );
+                QTest::keyClick ( field, Qt::Key_Return );
+                auto* results = d->findChild<QTableView*> ( "findResults" );
+                if ( results && results->model ()->rowCount () == 1
+                     && results->model ()->index ( 0, 0 ).data ( Qt::UserRole ).toString () == "项目/资料/示例.txt" )
+                {
+                    found = true;
+                    shot ( d, "find" );
+                    QTest::mouseClick ( d->findChild<QPushButton*> ( "findGo" ), Qt::LeftButton );
+                }
+                else
+                    d->close ();
+            }
+        );
+        action ( "find" )->trigger ();
+        QVERIFY ( found );
+        auto*         nav    = window->findChild<Navigator*> ();
+        const QString member = "项目/资料/示例.txt";
+        QCOMPARE ( nav->selection (), QStringList{ member } );
+        action ( "tree" )->trigger ();
+        action ( "tree" )->trigger ();
+        action ( "comment" )->trigger ();
+        QVERIFY ( window->findChild<QPlainTextEdit*> ( "archiveComment" )->isVisible () );
+        action ( "comment" )->trigger ();
+        QCOMPARE ( nav->selection (), QStringList{ member } );
+        action ( "view3" )->trigger ();
+        QVERIFY ( window->findChild<QListView*> ( "fileIcons" )->isVisible () );
+        action ( "view0" )->trigger ();
+        QCOMPARE ( nav->selection (), QStringList{ member } );
+        action ( "toolbar1" )->trigger ();
+        auto* toolbar = window->findChild<QWidget*> ( "archiveToolbar" );
+        QVERIFY ( toolbar->height () < 50 );
+        action ( "toolbar0" )->trigger ();
+        QVERIFY ( toolbar->height () > 60 );
+        bool edit       = false;
+        auto editPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "previewDialog" );
+                if ( !d )
+                    return;
+                auto* text = d->findChild<QPlainTextEdit*> ( "previewText" );
+                if ( !text || text->isReadOnly () )
+                {
+                    d->close ();
+                    return;
+                }
+                text->moveCursor ( QTextCursor::End );
+                text->insertPlainText ( "修改内容" );
+                edit = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "previewCommit" ), Qt::LeftButton );
+            }
+        );
+        action ( "preview" )->trigger ();
+        QVERIFY ( edit );
+        try
+        {
+            QCOMPARE ( Engine ().preview ( window->current (), member ), original + QByteArray ( "修改内容" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void shortcutsAndView ()
+    {
+        auto* tree = window->findChild<QTreeWidget*> ( "folderTree" );
+        auto* page = window->findChild<QWidget*> ( "startPage" );
+        QVERIFY ( tree->isVisible () );
+        window->activateWindow ();
+        QTest::qWait ( 80 );
+        QTest::keyClick ( window.get (), Qt::Key_F7 );
+        QTRY_VERIFY ( !tree->isVisible () );
+        QTest::keyClick ( window.get (), Qt::Key_F7 );
+        QTRY_VERIFY ( tree->isVisible () );
+        QTest::keyClick ( window.get (), Qt::Key_F6 );
+        QTRY_VERIFY ( page->isVisible () );
+        QTest::keyClick ( window.get (), Qt::Key_F6 );
+        QTRY_VERIFY ( !page->isVisible () );
+        QTest::keyClick ( window.get (), Qt::Key_F4 );
+        QTRY_VERIFY ( page->isVisible () );
+        QVERIFY ( window->current ().path.isEmpty () );
+    }
+    void shellCommands ()
+    {
+        const auto dir = temp.filePath ( "右键集成" );
+        QVERIFY ( QDir ().mkpath ( dir ) );
+        const auto input = dir + "/文档.txt";
+        QVERIFY ( QFile::copy ( fixture + "/资料/示例.txt", input ) );
+        window->launch ( { "--quick-zip", input } );
+        QCOMPARE ( window->current ().name (), "文档.zip" );
+        window->launch ( { "--quick-zip", input } );
+        QCOMPARE ( window->current ().name (), "文档 (2).zip" );
+        const auto zip = dir + "/文档.zip";
+        window->launch ( { "--named", zip } );
+        QFile named ( dir + "/文档/文档.txt" );
+        QVERIFY ( named.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( named.readAll (), original );
+        named.close ();
+        QFile changed ( input );
+        QVERIFY ( changed.open ( QIODevice::WriteOnly ) );
+        QVERIFY ( changed.write ( "changed" ) > 0 );
+        changed.close ();
+        window->launch ( { "--here", zip } );
+        QFile unpacked ( dir + "/文档 (2).txt" );
+        QVERIFY ( unpacked.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( unpacked.readAll (), original );
+        unpacked.close ();
+        QVERIFY ( changed.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( changed.readAll (), "changed" );
+        changed.close ();
+        window->activateWindow ();
+        QTRY_VERIFY_WITH_TIMEOUT ( window->isActiveWindow (), 1000 );
+        QTest::keyClick ( window.get (), Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier );
+        QTRY_VERIFY_WITH_TIMEOUT ( QFileInfo::exists ( dir + "/文档 (3).txt" ), 1200 );
+        window->launch ( { "--quick-7z", input } );
+        QCOMPARE ( window->current ().name (), "文档.7z" );
+        QVERIFY ( !window->findChild<QAbstractButton*> ( "tool-代码页" )->isEnabled () );
+        window->launch ( { "--smart", dir + "/文档.7z" } );
+        QFile smart ( dir + "/文档 (4).txt" );
+        QVERIFY ( smart.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( smart.readAll (), "changed" );
+    }
+    void checksumAndTheme ()
+    {
+        bool checked      = false;
+        auto digestPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "digestDialog" );
+                if ( !d )
+                    return;
+                auto* result = d->findChild<QLabel*> ( "digestResult" );
+                auto* input  = d->findChild<QLineEdit*> ( "digestCompare" );
+                auto* value  = d->findChild<QLineEdit*> ( "digest-SHA-256" );
+                input->setText ( "ff00" );
+                const bool mismatch = result->text () == "校验值不一致";
+                input->setText ( value->text ().toUpper () );
+                checked = mismatch && result->text () == "SHA-256 一致";
+                shot ( d, "checksum" );
+                d->close ();
+            }
+        );
+        window->launch ( { "--checksum", fixture + "/资料/示例.txt" } );
+        QVERIFY ( checked );
+        auto changeTheme = [ & ] ( int index )
+        {
+            auto settingsPrompt = onModal (
+                [ &, index ]
+                {
+                    auto* d = modal ( "settingsDialog" );
+                    if ( !d )
+                        return;
+                    d->findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 5 );
+                    d->findChild<QComboBox*> ( "opt-theme" )->setCurrentIndex ( index );
+                    QTest::mouseClick ( d->findChild<QPushButton*> ( "settingsOk" ), Qt::LeftButton );
+                }
+            );
+            window->findChild<QAction*> ( "act-settings" )->trigger ();
+        };
+        changeTheme ( 1 );
+        QVERIFY ( !colors ().dark );
+        shot ( window.get (), "light" );
+        changeTheme ( 2 );
+        QVERIFY ( colors ().dark );
+    }
+    void nestedArchiveAndImage ()
+    {
+        const auto dir = temp.filePath ( "嵌套" );
+        QVERIFY ( QDir ().mkpath ( dir ) );
+        const auto picture = temp.filePath ( "图像.png" );
+        QImage     img ( 64, 36, QImage::Format_RGB32 );
+        img.fill ( QColor ( "#4478ab" ) );
+        QVERIFY ( img.save ( picture ) );
+        Pack inner, outer;
+        inner.path   = temp.filePath ( "内层.zip" );
+        inner.inputs = { picture };
+        outer.path   = dir + "/外层.7z";
+        outer.format = "7z";
+        outer.inputs = { inner.path };
+        try
+        {
+            Engine ().create ( inner );
+            Engine ().create ( outer );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        window->launch ( { "--browse", outer.path } );
+        auto* table = window->findChild<QTableView*> ( "fileTable" );
+        QCOMPARE ( table->model ()->rowCount (), 1 );
+        const auto pos = table->visualRect ( table->model ()->index ( 0, 0 ) ).center ();
+        QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+        QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+        QCOMPARE ( window->current ().name (), "内层.zip" );
+        QVERIFY ( window->windowTitle ().contains ( "外层.7z" ) );
+        table->selectRow ( 0 );
+        auto* image = window->findChild<QLabel*> ( "sidebarPreview" );
+        QTRY_VERIFY_WITH_TIMEOUT ( image->isVisible (), 2000 );
+        auto* toggle = window->findChild<QAction*> ( "act-imagePreview" );
+        toggle->trigger ();
+        QVERIFY ( !image->isVisible () );
+        toggle->trigger ();
+        bool seen          = false;
+        auto extractPrompt = onModal (
+            [ & ]
+            {
+                if ( auto* dialog = modal ( "extractDialog" ) )
+                {
+                    const auto folder = dialog->findChild<QComboBox*> ( "extractPath" )->currentText ();
+                    seen              = QDir::fromNativeSeparators ( folder ) == dir;
+                    dialog->close ();
+                }
+            }
+        );
+        window->findChild<QAction*> ( "act-extract" )->trigger ();
+        QVERIFY ( seen );
+        window->findChild<QAction*> ( "act-same" )->trigger ();
+        QCOMPARE ( QImage ( dir + "/内层/图像.png" ).size (), img.size () );
+        window->findChild<QAction*> ( "act-close" )->trigger ();
+        QCOMPARE ( window->current ().name (), "外层.7z" );
+        QCOMPARE ( window->findChild<Navigator*> ()->selection (), QStringList{ "内层.zip" } );
+    }
+    void batchArchives ()
+    {
+        const auto dup  = temp.filePath ( "第二份.zip" );
+        const auto bad  = temp.filePath ( "故障样本.zip" );
+        const auto root = temp.filePath ( "批量导出" );
+        QVERIFY ( QFile::copy ( sample, dup ) );
+        QFile broken ( bad );
+        QVERIFY ( broken.open ( QIODevice::WriteOnly ) );
+        broken.write ( "bad zip" );
+        broken.close ();
+        const auto old      = window->current ().path;
+        bool       operated = false;
+        auto       prompt   = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "batchDialog" );
+                QVERIFY ( d );
+                auto* mode  = d->findChild<QComboBox*> ( "batchMode" );
+                auto* table = d->findChild<QTreeWidget*> ( "batchFiles" );
+                auto* path  = d->findChild<QLineEdit*> ( "batchPath" );
+                auto* go    = d->findChild<QPushButton*> ( "batchRun" );
+                QVERIFY ( mode && table && path && go );
+                QCOMPARE ( table->topLevelItemCount (), 3 );
+                QCOMPARE ( mode->currentIndex (), 3 );
+                QVERIFY ( !path->isEnabled () );
+                QTest::mouseClick ( go, Qt::LeftButton );
+                QCOMPARE ( table->topLevelItem ( 0 )->text ( 2 ), QString ( "测试通过" ) );
+                QVERIFY ( table->topLevelItem ( 1 )->text ( 2 ) != "测试通过" );
+                QCOMPARE ( table->topLevelItem ( 2 )->text ( 2 ), QString ( "测试通过" ) );
+                QVERIFY ( !QFileInfo::exists ( root ) );
+                mode->setCurrentIndex ( 1 );
+                QVERIFY ( path->isEnabled () );
+                path->setText ( root );
+                QTest::mouseClick ( go, Qt::LeftButton );
+                shot ( d, "batch" );
+                for ( auto index : { 0, 2 } )
+                {
+                    auto*      item   = table->topLevelItem ( index );
+                    const auto folder = QDir ( root ).filePath ( QFileInfo ( item->text ( 0 ) ).completeBaseName () );
+                    QCOMPARE ( item->data ( 2, Qt::UserRole ).toString (), folder );
+                    QVERIFY ( QFileInfo ( folder ).isDir () );
+                    if ( qEnvironmentVariableIsEmpty ( "ASTRAZIP_TEST_SAMPLE" ) )
+                    {
+                        QFile output ( folder + "/项目/资料/示例.txt" );
+                        QVERIFY ( output.open ( QIODevice::ReadOnly ) );
+                        QCOMPARE ( output.readAll (), original );
                     }
-                });
-                QTest::mouseClick(action,Qt::LeftButton);
-            });
-            window->activateWindow();
-            QTRY_VERIFY(window->isActiveWindow());
-            QTest::keyClick(window.get(),Qt::Key_F,Qt::ControlModifier);
-            QVERIFY(prompted);
-            QVERIFY(window->current().index.contains("保留.csv"));
-            QCOMPARE(window->current().index.contains(member),step!=2);
-            if(step==2)QCOMPARE(Engine().preview(window->current(),"保留.csv"),original);
-            if(!step) {
-                QFile extracted(out+"/"+member);
-                QVERIFY(extracted.open(QIODevice::ReadOnly));
-                QCOMPARE(extracted.readAll(),original);
-                QVERIFY(!QFileInfo::exists(out+"/保留.csv"));
+                }
+                QVERIFY ( !QFileInfo::exists ( root + "/故障样本" ) );
+                operated = true;
+                d->close ();
+            }
+        );
+        window->launch ( { "--check", sample, bad, dup, sample } );
+        QVERIFY ( operated );
+        QCOMPARE ( window->current ().path, old );
+    }
+    void summary ()
+    {
+        Options options ( temp.filePath ( "summary.ini" ) );
+        options.set ( "stayExtract", true );
+        bool seen           = false;
+        auto completePrompt = onModal (
+            [ & ]
+            {
+                if ( auto* dialog = modal ( "summaryDialog" ) )
+                {
+                    shot ( dialog, "complete" );
+                    seen = true;
+                    dialog->close ();
+                }
+            }
+        );
+        showSummary ( window.get (), options, true, sample, temp.path (), "解压测试文件完成。", 315 );
+        QVERIFY ( seen );
+    }
+#ifdef Q_OS_WIN
+    void createSelfExtracting ()
+    {
+        const auto target = temp.filePath ( "离线资料.exe" );
+        bool       seen   = false;
+        auto       prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "packDialog" );
+                if ( !d )
+                    return;
+                auto* formats = d->findChild<QComboBox*> ( "packFormat" );
+                auto* volumes = d->findChild<QComboBox*> ( "packVolume" );
+                auto* name    = d->findChild<QLineEdit*> ( "packPath" );
+                formats->setCurrentIndex ( formats->findData ( "7z" ) );
+                volumes->setCurrentIndex ( 1 );
+                formats->setCurrentIndex ( formats->findData ( "exe" ) );
+                QCOMPARE ( volumes->currentIndex (), 0 );
+                QVERIFY ( !volumes->isEnabled () );
+                QVERIFY ( name->text ().endsWith ( ".exe" ) );
+                QVERIFY ( d->findChild<QPushButton*> ( "packPassword" )->isEnabled () );
+                shot ( d, "create-sfx" );
+                name->setText ( target );
+                seen = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "packStart" ), Qt::LeftButton );
+            }
+        );
+        window->launch ( { "--pack", fixture } );
+        QVERIFY ( seen );
+        QVERIFY ( looksLikeArchive ( target ) );
+        QCOMPARE ( window->current ().name (), QString ( "离线资料.exe" ) );
+        QCOMPARE ( window->current ().format, QString ( "7z" ) );
+        QVERIFY ( !window->current ().editable () );
+    }
+#endif
+    void zpaqWorkflow ()
+    {
+        const auto target = temp.filePath ( "离线资料.zpaq" );
+        Window     session ( temp.filePath ( "zpaq.ini" ) );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isVisible () );
+        bool accepted = false;
+        auto create   = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "packDialog" );
+                if ( !d )
+                    return;
+                auto* formats = d->findChild<QComboBox*> ( "packFormat" );
+                auto* volumes = d->findChild<QComboBox*> ( "packVolume" );
+                auto* levels  = d->findChild<QComboBox*> ( "packLevel" );
+                auto* name    = d->findChild<QLineEdit*> ( "packPath" );
+                d->findChild<QCheckBox*> ( "packMore" )->setChecked ( true );
+                volumes->setCurrentIndex ( 1 );
+                levels->setCurrentIndex ( 0 );
+                formats->setCurrentIndex ( formats->findData ( "zpaq" ) );
+                QVERIFY ( !volumes->isEnabled () && volumes->currentIndex () == 0 );
+                QVERIFY ( !d->findChild<QPushButton*> ( "packPassword" )->isEnabled () );
+                QVERIFY ( name->text ().endsWith ( ".zpaq" ) );
+                QCOMPARE ( levels->currentIndex (), 1 );
+                QVERIFY ( !( levels->model ()->index ( 0, 0 ).flags () & Qt::ItemIsEnabled ) );
+                for ( int i = 1; i <= 3; ++i )
+                    QVERIFY ( levels->itemText ( i ).startsWith ( "m" + QString::number ( i ) ) );
+                levels->setCurrentIndex ( 2 );
+                name->setText ( "离线资料.zpaq" );
+                if ( !pictures.isEmpty () )
+                {
+                    auto*      source       = d->findChild<QTreeWidget*> ( "packSources" )->topLevelItem ( 0 );
+                    const auto originalPath = source->text ( 2 );
+                    source->setText ( 2, QDir::toNativeSeparators ( "项目/资料" ) );
+                    shot ( d, "zpaq-create" );
+                    source->setText ( 2, originalPath );
+                }
+                name->setText ( target );
+                accepted = true;
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "packStart" ), Qt::LeftButton );
+            }
+        );
+        session.launch ( { "--pack", fixture + "/资料/示例.txt" } );
+        QVERIFY ( accepted && QFileInfo::exists ( target ) );
+        QVERIFY ( session.current ().zpaq );
+        QVERIFY ( !session.findChild<QAction*> ( "act-add" )->isEnabled () );
+        QVERIFY ( session.findChild<QAction*> ( "act-test" )->isEnabled () );
+        QVERIFY ( session.findChild<QAction*> ( "act-extract" )->isEnabled () );
+        auto* table = session.findChild<QTableView*> ( "fileTable" );
+        QCOMPARE ( table->model ()->index ( 0, 0 ).data ().toString (), QString ( "示例.txt" ) );
+        bool previewed = false;
+        auto preview   = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "previewDialog" );
+                if ( !d )
+                    return;
+                auto* text = d->findChild<QPlainTextEdit*> ( "previewText" );
+                previewed  = text && text->toPlainText ().toUtf8 () == original && text->isReadOnly ();
+                shot ( d, "zpaq-preview" );
+            }
+        );
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        session.findChild<Navigator*> ()->selectPath ( "示例.txt" );
+        QVERIFY ( session.findChild<QAction*> ( "act-preview" )->isEnabled () );
+        QTest::keyClick ( &session, Qt::Key_F3 );
+        QVERIFY ( previewed );
+    }
+    void keyboardAfterOpening ()
+    {
+        Window session ( temp.filePath ( "keyboard.ini" ) );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        session.launch ( { "--browse", sample } );
+        auto* table = session.findChild<QTableView*> ( "fileTable" );
+        QVERIFY ( table && table->isVisible () );
+        QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Down );
+        QVERIFY ( table->currentIndex ().isValid () );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_F6 );
+        QTRY_VERIFY ( !table->isVisible () );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_F6 );
+        QTRY_VERIFY ( table->isVisible () );
+        QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+    }
+    void repairArchive ()
+    {
+        const auto src = temp.filePath ( "尾部截断.zip" ), out = temp.filePath ( "修复结果.zip" );
+        Pack       plan;
+        plan.path   = temp.filePath ( "待修复原型.zip" );
+        plan.inputs = { fixture + "/资料/示例.txt" };
+        try
+        {
+            Engine ().create ( plan );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        QFile prototype ( plan.path );
+        QVERIFY ( prototype.open ( QIODevice::ReadOnly ) );
+        auto       data    = prototype.readAll ();
+        const auto central = data.indexOf ( "PK\x01\x02" );
+        QVERIFY ( central > 0 );
+        data = data.left ( central ) + "PK\x03\x04...";
+        QFile broken ( src );
+        QVERIFY ( broken.open ( QIODevice::WriteOnly ) );
+        QCOMPARE ( broken.write ( data ), data.size () );
+        broken.close ();
+        bool                    completed = false;
+        std::unique_ptr<QTimer> summary;
+        auto                    prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "repairDialog" );
+                QVERIFY ( d );
+                auto* source = d->findChild<QLineEdit*> ( "repairSource" );
+                auto* target = d->findChild<QLineEdit*> ( "repairTarget" );
+                auto* go     = d->findChild<QPushButton*> ( "startRepair" );
+                QVERIFY ( source && target && go );
+                source->setText ( src );
+                QVERIFY ( target->text ().endsWith ( "-repaired.zip" ) );
+                target->setText ( src );
+                QVERIFY ( !go->isEnabled () );
+                target->setText ( plan.path );
+                QVERIFY ( !go->isEnabled () );
+                target->setText ( out );
+                QVERIFY ( go->isEnabled () );
+                shot ( d, "repair" );
+                QTest::mouseClick ( go, Qt::LeftButton );
+                summary = onModal (
+                    [ & ]
+                    {
+                        auto* result = QApplication::activeModalWidget ();
+                        QCOMPARE ( result->windowTitle (), QString ( "修复已完成" ) );
+                        const auto report = result->findChild<QLabel*> ()->text ();
+                        QVERIFY ( report.contains ( "已恢复 1 项，已跳过 1 项" ) );
+                        QVERIFY ( report.contains ( "截断" ) );
+                        shot ( result, "repair-result" );
+                        completed = true;
+                        result->close ();
+                    }
+                );
+            }
+        );
+        window->findChild<QAction*> ( "act-repair" )->trigger ();
+        QVERIFY ( completed );
+        QCOMPARE ( window->current ().name (), QString ( "修复结果.zip" ) );
+        QVERIFY ( broken.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( broken.readAll (), data );
+        try
+        {
+            QCOMPARE ( Engine ().preview ( window->current (), "示例.txt" ), original );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void compressionOptions ()
+    {
+        Options        prefs ( temp.filePath ( "compression.ini" ) );
+        SettingsDialog settings ( window.get (), prefs, 4 );
+        settings.show ();
+        QTRY_VERIFY ( settings.isVisible () );
+        auto* format = settings.findChild<QComboBox*> ( "opt-format" );
+        auto* path   = settings.findChild<QLineEdit*> ( "opt-packDirectory" );
+        auto* more   = settings.findChild<QCheckBox*> ( "opt-morePack" );
+        QVERIFY ( format && path && more );
+        format->setCurrentIndex ( format->findData ( "7z" ) );
+        const auto base = temp.filePath ( "压缩目标" );
+        path->setText ( QDir::toNativeSeparators ( base ) );
+        more->setChecked ( false );
+        shot ( &settings, "settings-pack" );
+        QTest::mouseClick ( settings.findChild<QPushButton*> ( "settingsOk" ), Qt::LeftButton );
+        QCOMPARE ( settings.result (), int ( QDialog::Accepted ) );
+        QCOMPARE ( prefs.get ( "format" ).toString (), QString ( "7z" ) );
+        QCOMPARE ( prefs.get ( "packDirectory" ).toString (), base );
+        PackDialog dialog ( window.get (), prefs, { fixture } );
+        dialog.show ();
+        QTRY_VERIFY ( dialog.isVisible () );
+        auto* show    = dialog.findChild<QCheckBox*> ( "packMore" );
+        auto* remove  = dialog.findChild<QCheckBox*> ( "packDiscard" );
+        auto* verify  = dialog.findChild<QCheckBox*> ( "packVerify" );
+        auto* each    = dialog.findChild<QCheckBox*> ( "packEach" );
+        auto* levels  = dialog.findChild<QComboBox*> ( "packLevel" );
+        auto* formats = dialog.findChild<QComboBox*> ( "packFormat" );
+        QVERIFY ( show && remove && verify && each && levels && formats );
+        QCOMPARE ( formats->currentData ().toString (), QString ( "7z" ) );
+        QVERIFY ( !show->isChecked () && !levels->isVisible () );
+        show->setChecked ( true );
+        QVERIFY ( levels->isVisible () );
+        levels->setCurrentIndex ( 0 );
+        formats->setCurrentIndex ( formats->findData ( "tgz" ) );
+        QCOMPARE ( levels->currentIndex (), 1 );
+        QVERIFY ( !( levels->model ()->index ( 0, 0 ).flags () & Qt::ItemIsEnabled ) );
+        formats->setCurrentIndex ( formats->findData ( "7z" ) );
+        QVERIFY ( levels->model ()->index ( 0, 0 ).flags () & Qt::ItemIsEnabled );
+        remove->setChecked ( true );
+        each->setChecked ( true );
+        QVERIFY ( verify->isChecked () && !verify->isEnabled () );
+        show->setChecked ( false );
+        QVERIFY ( !remove->isChecked () && !each->isChecked () );
+        QVERIFY ( verify->isEnabled () );
+        QTest::mouseClick ( dialog.findChild<QPushButton*> ( "packStart" ), Qt::LeftButton );
+        QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+        QCOMPARE ( dialog.plans.size (), 1 );
+        QCOMPARE ( dialog.plans.first ().path, base + "/项目.7z" );
+        QVERIFY ( !dialog.recycle );
+    }
+    void findSearch ()
+    {
+        bool seen   = false;
+        auto prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "findDialog" );
+                if ( !d )
+                    return;
+                auto* input  = d->findChild<QLineEdit*> ( "findInput" );
+                auto* table  = d->findChild<QTableView*> ( "findResults" );
+                auto* model  = table->model ();
+                auto* remove = d->findChild<QPushButton*> ( "findRemove" );
+                QCOMPARE ( model->columnCount (), 5 );
+                QCOMPARE ( model->rowCount (), 4 );
+                QVERIFY ( !remove->isEnabled () && !d->findChild<QWidget*> ( "findFilters" )->isVisible () );
+                shot ( d, "find-home" );
+                input->setText ( "登记" );
+                QTRY_COMPARE ( model->rowCount (), 1 );
+                QCOMPARE (
+                    model->index ( 0, 0 ).data ().toString (),
+                    QDir::toNativeSeparators ( "2026/表单/登记.txt" )
+                );
+                shot ( d, "find-hit" );
+                const QList<QPair<QString, int>> cases = {
+                    { "txt", 3 },
+                    { "TXT", 3 },
+                    { "*.txt", 3 },
+                    { "2026", 2 },
+                    { "2026\\图册", 1 },
+#ifdef Q_OS_WIN
+                    { "2026/图册", 0 },
+#else
+                    { "2026/图册", 1 },
+#endif
+                    { "图册 txt", 0 },
+                    { "TXT|csv", 0 },
+                    { "*.txt;*.csv", 4 },
+                    { "登记", 1 },
+                    { "202?", 0 },
+                    { "txt;csv", 0 },
+                    { "txt;登", 0 },
+                    { "登记.txt", 1 },
+                    { "202?*", 3 },
+                    { "*图册*", 1 },
+                    { "样张.*", 0 },
+                    { " 说明 ", 0 },
+                    { "2026*txt", 2 }
+                };
+                for ( const auto& [ query, expected ] : cases )
+                {
+                    input->setFocus ();
+                    input->setText ( query );
+                    QVERIFY ( !remove->isEnabled () );
+                    QTest::keyClick ( input, Qt::Key_Return );
+                    QVERIFY2 ( model->rowCount () == expected, qPrintable ( query ) );
+                }
+                QVERIFY ( remove->isEnabled () );
+                seen = true;
+                QTest::mouseClick ( remove, Qt::LeftButton );
+            }
+        );
+        const auto result = findEntries ( window.get (), findSample (), {}, true, {} );
+        QVERIFY ( seen );
+        QCOMPARE ( result.operation, FindResult::Remove );
+        QCOMPARE ( result.paths, QStringList{ "2026/表单/登记.txt" } );
+    }
+    void findAdvanced ()
+    {
+        bool seen   = false;
+        auto prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "findDialog" );
+                if ( !d )
+                    return;
+                auto* input   = d->findChild<QLineEdit*> ( "findInput" );
+                auto* table   = d->findChild<QTableView*> ( "findResults" );
+                auto* status  = d->findChild<QLabel*> ( "findCount" );
+                auto* extract = d->findChild<QPushButton*> ( "findExtract" );
+                auto* scope   = d->findChild<QComboBox*> ( "findScope" );
+                auto* kind    = d->findChild<QComboBox*> ( "findKind" );
+                auto *min = d->findChild<QLineEdit*> ( "findMin" ), *max = d->findChild<QLineEdit*> ( "findMax" );
+                auto *from = d->findChild<QDateEdit*> ( "findStart" ), *to = d->findChild<QDateEdit*> ( "findEnd" );
+                auto  count = [ & ]
+                {
+                    input->setFocus ();
+                    QTest::keyClick ( input, Qt::Key_Return );
+                    return table->model ()->rowCount ();
+                };
+                QTest::mouseClick ( d->findChild<QToolButton*> ( "findAdvanced" ), Qt::LeftButton );
+                scope->setCurrentIndex ( 1 );
+                input->setText ( "*.txt;*.csv" );
+                d->findChild<QComboBox*> ( "findUnit" )->setCurrentIndex ( 1 );
+                min->setText ( "2" );
+                max->setText ( "4" );
+                d->findChild<QComboBox*> ( "findPeriod" )->setCurrentIndex ( 4 );
+                from->setDate ( QDate ( 2026, 1, 1 ) );
+                to->setDate ( QDate ( 2026, 12, 26 ) );
+                QTRY_COMPARE ( table->model ()->rowCount (), 2 );
+                shot ( d, "find-filter" );
+                d->resize ( 632, 368 );
+                QTest::mouseClick (
+                    from,
+                    Qt::LeftButton,
+                    Qt::NoModifier,
+                    QPoint ( from->width () - 12, from->height () / 2 )
+                );
+                QTRY_VERIFY ( from->calendarWidget ()->isVisible () );
+                QTest::keyClick ( from->calendarWidget (), Qt::Key_Escape );
+                QTRY_VERIFY ( !from->calendarWidget ()->isVisible () );
+                QCOMPARE ( count (), 2 );
+                QVERIFY ( extract->isEnabled () && !d->findChild<QPushButton*> ( "findRemove" )->isEnabled () );
+                shot ( d, "find-narrow" );
+                to->setDate ( QDate ( 2026, 12, 25 ) );
+                QCOMPARE ( count (), 1 );
+                to->setDate ( QDate ( 2025, 12, 25 ) );
+                QCOMPARE ( count (), 0 );
+                QVERIFY ( status->text ().contains ( "日期" ) );
+                max->setText ( "1" );
+                QCOMPARE ( count (), 0 );
+                QVERIFY ( status->text ().contains ( "最小值" ) );
+                max->setText ( "9223372036854775807" );
+                QCOMPARE ( count (), 0 );
+                QVERIFY ( status->text ().contains ( "超出" ) );
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "findReset" ), Qt::LeftButton );
+                QCOMPARE ( input->text (), QString ( "*.txt;*.csv" ) );
+                QCOMPARE ( count (), 4 );
+                scope->setCurrentIndex ( 2 );
+                input->clear ();
+                QCOMPARE ( count (), 0 );
+                kind->setCurrentIndex ( 1 );
+                QCOMPARE ( count (), 2 );
+                kind->setCurrentIndex ( 2 );
+                scope->setCurrentIndex ( 1 );
+                QCOMPARE ( count (), 4 );
+                input->setText ( "样张.*" );
+                QCOMPARE ( count (), 0 );
+                d->findChild<QCheckBox*> ( "findNameOnly" )->setChecked ( true );
+                QCOMPARE ( count (), 1 );
+                input->setText ( "TXT" );
+                QCOMPARE ( count (), 2 );
+                d->findChild<QCheckBox*> ( "findCase" )->setChecked ( true );
+                QCOMPARE ( count (), 0 );
+                QVERIFY ( !extract->isEnabled () );
+                seen = true;
+                d->close ();
+            }
+        );
+        const auto result = findEntries ( window.get (), findSample (), "2026", false, {} );
+        QVERIFY ( seen && result.paths.isEmpty () );
+    }
+    void findMany ()
+    {
+        Archive       a;
+        constexpr int count = 6007;
+        for ( int i = 0; i < count; ++i )
+        {
+            Entry e;
+            e.path = QString ( "目录/条目%1.txt" ).arg ( i );
+            e.size = i;
+            a.entries.append ( e );
+        }
+        auto prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "findDialog" );
+                if ( !d )
+                    return;
+                auto* table = d->findChild<QTableView*> ( "findResults" );
+                auto* model = table->model ();
+                d->findChild<QLineEdit*> ( "findInput" )->setText ( "*.txt" );
+                QTRY_COMPARE ( model->rowCount (), count );
+                table->selectRow ( count - 1 );
+                table->sortByColumn ( 2, Qt::DescendingOrder );
+                QVERIFY ( table->selectionModel ()->isRowSelected ( 0 ) );
+                QCOMPARE ( model->index ( 0, 0 ).data ( Qt::UserRole ).toString (), a.entries.last ().path );
+                table->selectionModel ()->select (
+                    model->index ( 1, 0 ),
+                    QItemSelectionModel::Select | QItemSelectionModel::Rows
+                );
+                QVERIFY ( !d->findChild<QPushButton*> ( "findGo" )->isVisible () );
+                QTest::mouseClick ( d->findChild<QPushButton*> ( "findExtract" ), Qt::LeftButton );
+            }
+        );
+        const auto result = findEntries ( window.get (), a, {}, false, {} );
+        QCOMPARE ( result.operation, FindResult::Extract );
+        QCOMPARE ( result.paths.size (), 2 );
+        QVERIFY ( result.paths.contains ( a.entries.last ().path ) );
+        QVERIFY ( result.paths.contains ( a.entries.at ( count - 2 ).path ) );
+    }
+    void findPreview ()
+    {
+        Pack plan;
+        plan.path   = temp.filePath ( "查找预览.zip" );
+        plan.inputs = { fixture };
+        window->launch ( { "--browse", Engine ().create ( plan ) } );
+        bool readOnly = false;
+        auto prompt   = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "findDialog" );
+                if ( !d )
+                    return;
+                auto* input = d->findChild<QLineEdit*> ( "findInput" );
+                auto* table = d->findChild<QTableView*> ( "findResults" );
+                input->setText ( "*.txt" );
+                QTest::keyClick ( input, Qt::Key_Return );
+                QVERIFY ( d->findChild<QPushButton*> ( "findPreview" )->isEnabled () );
+                auto preview = onModal (
+                    [ & ]
+                    {
+                        auto* view = modal ( "previewDialog" );
+                        if ( !view )
+                            return;
+                        auto* text = view->findChild<QPlainTextEdit*> ( "previewText" );
+                        readOnly   = text && text->isReadOnly () && text->toPlainText ().toUtf8 () == original;
+                        shot ( view, "find-preview" );
+                        view->close ();
+                    }
+                );
+                QTest::keyClick ( table, Qt::Key_F3 );
+                QVERIFY ( readOnly && d->isVisible () );
+                QCOMPARE ( input->text (), QString ( "*.txt" ) );
+                const auto pos = table->visualRect ( table->model ()->index ( 0, 0 ) ).center ();
+                QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+            }
+        );
+        window->findChild<QAction*> ( "act-find" )->trigger ();
+        QVERIFY ( readOnly );
+        QCOMPARE ( window->findChild<Navigator*> ()->selection (), QStringList{ "项目/资料/示例.txt" } );
+        window->findChild<QAction*> ( "act-close" )->trigger ();
+    }
+    void findActions ()
+    {
+        const auto keep = temp.filePath ( "保留.csv" ), out = temp.filePath ( "查找解压" );
+        QVERIFY ( QFile::copy ( fixture + "/资料/示例.txt", keep ) );
+        Pack plan;
+        plan.path            = temp.filePath ( "查找测试.zip" );
+        plan.inputs          = { fixture, keep };
+        const QString member = "项目/资料/示例.txt";
+        window->launch ( { "--browse", Engine ().create ( plan ) } );
+        QCOMPARE ( window->current ().files, 2 );
+        for ( int step = 0; step < 3; ++step )
+        {
+            bool                    prompted = false;
+            std::unique_ptr<QTimer> next;
+            auto                    choose = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "findDialog" );
+                    if ( !d )
+                        return;
+                    auto* input = d->findChild<QLineEdit*> ( "findInput" );
+                    input->setText ( "*.txt" );
+                    QTest::keyClick ( input, Qt::Key_Down );
+                    auto* action = d->findChild<QPushButton*> ( step ? "findRemove" : "findExtract" );
+                    QVERIFY ( action->isEnabled () );
+                    next = onModal (
+                        [ & ]
+                        {
+                            if ( !step )
+                            {
+                                auto* dest = modal ( "extractDialog" );
+                                if ( !dest )
+                                    return;
+                                QVERIFY ( dest->findChild<QRadioButton*> ( "extractSelected" )->isChecked () );
+                                dest->findChild<QComboBox*> ( "extractPath" )->setEditText ( out );
+                                dest->findChild<QCheckBox*> ( "extractNamed" )->setChecked ( false );
+                                prompted = true;
+                                QTest::mouseClick ( dest->findChild<QPushButton*> ( "extractStart" ), Qt::LeftButton );
+                            }
+                            else
+                            {
+                                auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                                QVERIFY ( box && box->windowTitle () == "删除文件" );
+                                const auto expected = step == 1 ? QMessageBox::RejectRole : QMessageBox::AcceptRole;
+                                for ( auto* b : box->buttons () )
+                                    if ( box->buttonRole ( b ) == expected )
+                                    {
+                                        prompted = true;
+                                        QTest::mouseClick ( b, Qt::LeftButton );
+                                        break;
+                                    }
+                            }
+                        }
+                    );
+                    QTest::mouseClick ( action, Qt::LeftButton );
+                }
+            );
+            window->activateWindow ();
+            QTRY_VERIFY ( window->isActiveWindow () );
+            QTest::keyClick ( window.get (), Qt::Key_F, Qt::ControlModifier );
+            QVERIFY ( prompted );
+            QVERIFY ( window->current ().index.contains ( "保留.csv" ) );
+            QCOMPARE ( window->current ().index.contains ( member ), step != 2 );
+            if ( step == 2 )
+                QCOMPARE ( Engine ().preview ( window->current (), "保留.csv" ), original );
+            if ( !step )
+            {
+                QFile extracted ( out + "/" + member );
+                QVERIFY ( extracted.open ( QIODevice::ReadOnly ) );
+                QCOMPARE ( extracted.readAll (), original );
+                QVERIFY ( !QFileInfo::exists ( out + "/保留.csv" ) );
             }
         }
-        window->findChild<QAction *>("act-close")->trigger();
+        window->findChild<QAction*> ( "act-close" )->trigger ();
     }
-    void extractTreePosition() {
-        const QString top=temp.filePath("解压树"), normal=top+"/01 目标";
-        const auto wide=top+"/02 "+QString(58,'W')+" 末段";
-        const auto deep=normal+QString("/x").repeated(26)+"/深层目标";
-        QVERIFY(QDir().mkpath(deep));
-        QVERIFY(QDir().mkpath(wide));
-        Options prefs(temp.filePath("tree.ini"));
-        prefs.set("rememberExtract",true);
-        prefs.set("destinations",QStringList{QDir::toNativeSeparators(normal),
-                  QDir::toNativeSeparators(deep),QDir::toNativeSeparators(wide)});
-        Archive a; a.path=sample;
-        ExtractDialog dialog(window.get(),prefs,a,{});
-        dialog.show();
-        dialog.activateWindow();
-        QTRY_VERIFY(dialog.isActiveWindow());
-        auto *tree=dialog.findChild<QTreeView *>("extractTree");
-        auto *dest=dialog.findChild<QComboBox *>("extractPath");
-        QVERIFY(tree && dest);
-        auto *bar=tree->horizontalScrollBar();
-        auto path=[&] {return tree->currentIndex().data(QFileSystemModel::FilePathRole).toString();};
-        auto visible=[&] {
-            const auto index=tree->currentIndex();
-            const auto rect=tree->visualRect(index);
-            return tree->viewport()->rect().contains(rect.left(),rect.center().y()) &&
-                   rect.left()+tree->sizeHintForIndex(index).width()<=tree->viewport()->width();
-        };
-        QTRY_COMPARE(path(),normal);
-        QTRY_VERIFY(bar->maximum()>0);
-        QTRY_VERIFY(visible());
-        shot(&dialog,"extract-tree");
-        QCOMPARE(bar->value(),0);
-        QVERIFY(visible());
-
-        dest->setFocus();
-        QTest::keyClick(dest,Qt::Key_Down);
-        QTRY_COMPARE(path(),deep);
-        QTRY_VERIFY(visible());
-        shot(&dialog,"extract-deep");
-        QVERIFY(bar->value()>0);
-        dialog.resize(dialog.minimumWidth(),dialog.height());
-        QTRY_VERIFY(visible());
-        shot(&dialog,"extract-narrow");
-        QCOMPARE(tree->currentIndex().data(Qt::ToolTipRole).toString(),QDir::toNativeSeparators(deep));
-        bar->triggerAction(QAbstractSlider::SliderToMinimum);
-        QCOMPARE(bar->value(),0);
-        tree->setFocus();
-        QTest::keyClick(tree,Qt::Key_Up);
-        QTRY_COMPARE(path(),QFileInfo(deep).absolutePath());
-        QTRY_VERIFY(visible());
-        QCOMPARE(dest->currentText(),QDir::toNativeSeparators(path()));
-        QTest::keyClick(tree,Qt::Key_Down);
-        QTRY_COMPARE(path(),deep);
-        QTRY_VERIFY(visible());
-        const auto parent=tree->currentIndex().parent();
-        const auto box=tree->visualRect(parent);
-        const QPoint point(box.left()+6,box.center().y());
-        QVERIFY(tree->viewport()->rect().contains(point));
-        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,point);
-        QTRY_COMPARE(tree->currentIndex(),parent);
-        QCOMPARE(dest->currentText(),QDir::toNativeSeparators(path()));
-
-        dest->setFocus();
-        QTest::keyClick(dest,Qt::Key_Down);
-        QTRY_COMPARE(path(),wide);
-        shot(&dialog,"extract-wide");
-        const auto label=tree->visualRect(tree->currentIndex());
-        const QPoint tip(label.left()+24,label.center().y());
-        QVERIFY(label.left()>=0 && tree->viewport()->rect().contains(tip));
-        QHelpEvent help(QEvent::ToolTip,tip,tree->viewport()->mapToGlobal(tip));
-        QApplication::sendEvent(tree->viewport(),&help);
-        QCOMPARE(QToolTip::text(),QDir::toNativeSeparators(wide));
-        QToolTip::hideText();
-        QVERIFY(bar->value()<bar->maximum());
-        bar->triggerAction(QAbstractSlider::SliderToMaximum);
-        QCOMPARE(bar->value(),bar->maximum());
-        dialog.resize(dialog.width()+30,dialog.height());
-        QTRY_COMPARE(bar->value(),bar->maximum());
-        QVERIFY(bar->value()>0);
-    }
-    void extractActions() {
-        Options prefs(temp.filePath("extraction.ini"));
+    void extractTreePosition ()
+    {
+        const QString top = temp.filePath ( "解压树" ), normal = top + "/01 目标";
+        const auto    wide = top + "/02 " + QString ( 58, 'W' ) + " 末段";
+        const auto    deep = normal + QString ( "/x" ).repeated ( 26 ) + "/深层目标";
+        QVERIFY ( QDir ().mkpath ( deep ) );
+        QVERIFY ( QDir ().mkpath ( wide ) );
+        Options prefs ( temp.filePath ( "tree.ini" ) );
+        prefs.set ( "rememberExtract", true );
+        prefs.set (
+            "destinations",
+            QStringList{
+                QDir::toNativeSeparators ( normal ),
+                QDir::toNativeSeparators ( deep ),
+                QDir::toNativeSeparators ( wide )
+            }
+        );
         Archive a;
-        try {a=Engine().open(sample);}
-        catch(const Error &e){QFAIL(qPrintable(e.message+" "+e.detail));}
-        ExtractDialog dialog(window.get(),prefs,a,{"项目/资料/示例.txt"});
-        dialog.show();
-        dialog.activateWindow();
-        QTRY_VERIFY(dialog.isActiveWindow());
-        auto *all=dialog.findChild<QRadioButton *>("extractAll");
-        auto *tree=dialog.findChild<QTreeView *>("extractTree");
-        auto *destination=dialog.findChild<QComboBox *>("extractPath");
-        auto *after=dialog.findChild<QComboBox *>("extractAfter");
-        auto *enable=dialog.findChild<QCheckBox *>("extractAfterEnabled");
-        auto *go=dialog.findChild<QPushButton *>("extractStart");
-        QVERIFY(all&&tree&&destination&&after&&enable&&go);
-        QVERIFY(!all->isChecked());
-        QCOMPARE(after->currentIndex(),1);
-        QVERIFY(!(after->model()->index(0,0).flags()&Qt::ItemIsEnabled));
-        QVERIFY(!(after->model()->index(2,0).flags()&Qt::ItemIsEnabled));
-        all->setChecked(true);
-        QVERIFY(after->model()->index(0,0).flags()&Qt::ItemIsEnabled);
-        tree->setFocus();
-        QTRY_VERIFY(tree->hasFocus()&&tree->currentIndex().isValid());
-        const auto initial=tree->currentIndex();
-        QTest::keyClick(tree,Qt::Key_Up);
-        QTRY_VERIFY(tree->currentIndex()!=initial);
-        const auto expected=tree->currentIndex().data(QFileSystemModel::FilePathRole).toString();
-        QCOMPARE(QDir::fromNativeSeparators(destination->currentText()),expected);
-        destination->setEditText(temp.filePath("仅选择目标"));
-        enable->setChecked(true);
-        after->setCurrentIndex(2);
-        bool declined=false;
-        auto confirm=onModal([&]{
-            auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            QVERIFY(box);
-            declined=true;
-            box->reject();
-        });
-        QTest::mouseClick(go,Qt::LeftButton);
-        QVERIFY(declined&&dialog.isVisible());
-        enable->setChecked(false);
-        QTest::mouseClick(go,Qt::LeftButton);
-        QCOMPARE(dialog.result(),int(QDialog::Accepted));
-        QVERIFY(!dialog.recycle&&!dialog.quit);
-        QVERIFY(dialog.request.selection.isEmpty());
-        QVERIFY(QFileInfo::exists(sample));
-    }
-    void zipxPreviewEdit() {
-        const QString member="项目/资料/示例.txt";
-        const auto path=temp.filePath("中文 归档.ZiPx");
-        Engine engine;
-        try {
-            engine.create({path,{fixture},"zipx"});
-            window->launch({"--browse",path});
-            auto *nav=window->findChild<Navigator *>();
-            nav->selectPath(member);
-            for (auto key:{"add","rename","remove","commentEdit"})
-                QVERIFY(!window->findChild<QAction *>("act-"+QString(key))->isEnabled());
-            const QString content=QString("更新文档内容。").repeated(2000);
-            bool edited=false;
-            auto prompt=onModal([&]{
-                auto *dialog=modal("previewDialog");
-                if (!dialog)return;
-                auto *text=dialog->findChild<QPlainTextEdit *>("previewText");
-                QVERIFY(text && !text->isReadOnly());
-                text->selectAll();
-                text->insertPlainText(content);
-                edited=true;
-                QTest::keyClick(text,Qt::Key_S,Qt::ControlModifier);
-            });
-            window->activateWindow();
-            QTRY_VERIFY(window->isActiveWindow());
-            QTest::keyClick(window.get(),Qt::Key_F3);
-            QVERIFY(edited);
-            const auto saved=engine.open(path);
-            QCOMPARE(saved.format,QString("zip"));
-            QCOMPARE(engine.preview(saved,member),content.toUtf8());
-            QCOMPARE(nav->selection(),QStringList{member});
-            window->findChild<QAction *>("act-close")->trigger();
-        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
-    }
-    void externalEdit_data() {
-        QTest::addColumn<QString>("action");
-        for (auto mode:{"decline","unchanged","update","root-docx","zipx-docx","update-zipx","zipx-conflict","repeat-7z","update-tar","save-as",
-                        "keep","close-at-save","sibling","conflict","read-only","existing"})
-            QTest::newRow(mode)<<QString::fromLatin1(mode);
-    }
-    void externalEdit() {
-        QFETCH(QString,action);
-        QTemporaryDir folder(temp.filePath("外部编辑-XXXXXX"));
-        QVERIFY(folder.isValid());
-        const bool office=action=="root-docx" || action=="zipx-docx";
-        const bool zipx=action=="zipx-docx" || action=="update-zipx" || action=="zipx-conflict";
-        const bool conflict=action=="conflict" || action=="zipx-conflict";
-        const bool replace=action=="update" || action=="update-zipx" || office || action=="repeat-7z" || action=="update-tar";
-        QString dir=folder.filePath("资料"), member=office?"编辑草稿.docx":"资料/编辑草稿.txt";
-        const auto target=folder.filePath("导出副本.txt");
-        QByteArray originalText="AstraZip fixture v1\n", updatedText="AstraZip fixture v2\n";
-        auto write=[](QString path,QByteArray bytes) {
-            QFile f(path);
-            return f.open(QIODevice::WriteOnly|QIODevice::NewOnly) && f.write(bytes)==bytes.size();
+        a.path = sample;
+        ExtractDialog dialog ( window.get (), prefs, a, {} );
+        dialog.show ();
+        dialog.activateWindow ();
+        QTRY_VERIFY ( dialog.isActiveWindow () );
+        auto* tree = dialog.findChild<QTreeView*> ( "extractTree" );
+        auto* dest = dialog.findChild<QComboBox*> ( "extractPath" );
+        QVERIFY ( tree && dest );
+        auto* bar  = tree->horizontalScrollBar ();
+        auto  path = [ & ]
+        {
+            return tree->currentIndex ().data ( QFileSystemModel::FilePathRole ).toString ();
         };
-        auto read=[](QString path) {
-            QFile f(path);
-            return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};
+        auto visible = [ & ]
+        {
+            const auto index = tree->currentIndex ();
+            const auto rect  = tree->visualRect ( index );
+            return tree->viewport ()->rect ().contains ( rect.left (), rect.center ().y () )
+                && rect.left () + tree->sizeHintForIndex ( index ).width () <= tree->viewport ()->width ();
         };
-        QVERIFY(QDir().mkpath(dir));
-        if (office) {
+        QTRY_COMPARE ( path (), normal );
+        QTRY_VERIFY ( bar->maximum () > 0 );
+        QTRY_VERIFY ( visible () );
+        shot ( &dialog, "extract-tree" );
+        QCOMPARE ( bar->value (), 0 );
+        QVERIFY ( visible () );
+
+        dest->setFocus ();
+        QTest::keyClick ( dest, Qt::Key_Down );
+        QTRY_COMPARE ( path (), deep );
+        QTRY_VERIFY ( visible () );
+        shot ( &dialog, "extract-deep" );
+        QVERIFY ( bar->value () > 0 );
+        dialog.resize ( dialog.minimumWidth (), dialog.height () );
+        QTRY_VERIFY ( visible () );
+        shot ( &dialog, "extract-narrow" );
+        QCOMPARE ( tree->currentIndex ().data ( Qt::ToolTipRole ).toString (), QDir::toNativeSeparators ( deep ) );
+        bar->triggerAction ( QAbstractSlider::SliderToMinimum );
+        QCOMPARE ( bar->value (), 0 );
+        tree->setFocus ();
+        QTest::keyClick ( tree, Qt::Key_Up );
+        QTRY_COMPARE ( path (), QFileInfo ( deep ).absolutePath () );
+        QTRY_VERIFY ( visible () );
+        QCOMPARE ( dest->currentText (), QDir::toNativeSeparators ( path () ) );
+        QTest::keyClick ( tree, Qt::Key_Down );
+        QTRY_COMPARE ( path (), deep );
+        QTRY_VERIFY ( visible () );
+        const auto   parent = tree->currentIndex ().parent ();
+        const auto   box    = tree->visualRect ( parent );
+        const QPoint point ( box.left () + 6, box.center ().y () );
+        QVERIFY ( tree->viewport ()->rect ().contains ( point ) );
+        QTest::mouseClick ( tree->viewport (), Qt::LeftButton, Qt::NoModifier, point );
+        QTRY_COMPARE ( tree->currentIndex (), parent );
+        QCOMPARE ( dest->currentText (), QDir::toNativeSeparators ( path () ) );
+
+        dest->setFocus ();
+        QTest::keyClick ( dest, Qt::Key_Down );
+        QTRY_COMPARE ( path (), wide );
+        shot ( &dialog, "extract-wide" );
+        const auto   label = tree->visualRect ( tree->currentIndex () );
+        const QPoint tip ( label.left () + 24, label.center ().y () );
+        QVERIFY ( label.left () >= 0 && tree->viewport ()->rect ().contains ( tip ) );
+        QHelpEvent help ( QEvent::ToolTip, tip, tree->viewport ()->mapToGlobal ( tip ) );
+        QApplication::sendEvent ( tree->viewport (), &help );
+        QCOMPARE ( QToolTip::text (), QDir::toNativeSeparators ( wide ) );
+        QToolTip::hideText ();
+        QVERIFY ( bar->value () < bar->maximum () );
+        bar->triggerAction ( QAbstractSlider::SliderToMaximum );
+        QCOMPARE ( bar->value (), bar->maximum () );
+        dialog.resize ( dialog.width () + 30, dialog.height () );
+        QTRY_COMPARE ( bar->value (), bar->maximum () );
+        QVERIFY ( bar->value () > 0 );
+    }
+    void extractActions ()
+    {
+        Options prefs ( temp.filePath ( "extraction.ini" ) );
+        Archive a;
+        try
+        {
+            a = Engine ().open ( sample );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        ExtractDialog dialog ( window.get (), prefs, a, { "项目/资料/示例.txt" } );
+        dialog.show ();
+        dialog.activateWindow ();
+        QTRY_VERIFY ( dialog.isActiveWindow () );
+        auto* all         = dialog.findChild<QRadioButton*> ( "extractAll" );
+        auto* tree        = dialog.findChild<QTreeView*> ( "extractTree" );
+        auto* destination = dialog.findChild<QComboBox*> ( "extractPath" );
+        auto* after       = dialog.findChild<QComboBox*> ( "extractAfter" );
+        auto* enable      = dialog.findChild<QCheckBox*> ( "extractAfterEnabled" );
+        auto* go          = dialog.findChild<QPushButton*> ( "extractStart" );
+        QVERIFY ( all && tree && destination && after && enable && go );
+        QVERIFY ( !all->isChecked () );
+        QCOMPARE ( after->currentIndex (), 1 );
+        QVERIFY ( !( after->model ()->index ( 0, 0 ).flags () & Qt::ItemIsEnabled ) );
+        QVERIFY ( !( after->model ()->index ( 2, 0 ).flags () & Qt::ItemIsEnabled ) );
+        all->setChecked ( true );
+        QVERIFY ( after->model ()->index ( 0, 0 ).flags () & Qt::ItemIsEnabled );
+        tree->setFocus ();
+        QTRY_VERIFY ( tree->hasFocus () && tree->currentIndex ().isValid () );
+        const auto initial = tree->currentIndex ();
+        QTest::keyClick ( tree, Qt::Key_Up );
+        QTRY_VERIFY ( tree->currentIndex () != initial );
+        const auto expected = tree->currentIndex ().data ( QFileSystemModel::FilePathRole ).toString ();
+        QCOMPARE ( QDir::fromNativeSeparators ( destination->currentText () ), expected );
+        destination->setEditText ( temp.filePath ( "仅选择目标" ) );
+        enable->setChecked ( true );
+        after->setCurrentIndex ( 2 );
+        bool declined = false;
+        auto confirm  = onModal (
+            [ & ]
+            {
+                auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                QVERIFY ( box );
+                declined = true;
+                box->reject ();
+            }
+        );
+        QTest::mouseClick ( go, Qt::LeftButton );
+        QVERIFY ( declined && dialog.isVisible () );
+        enable->setChecked ( false );
+        QTest::mouseClick ( go, Qt::LeftButton );
+        QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+        QVERIFY ( !dialog.recycle && !dialog.quit );
+        QVERIFY ( dialog.request.selection.isEmpty () );
+        QVERIFY ( QFileInfo::exists ( sample ) );
+    }
+    void zipxPreviewEdit ()
+    {
+        const QString member = "项目/资料/示例.txt";
+        const auto    path   = temp.filePath ( "中文 归档.ZiPx" );
+        Engine        engine;
+        try
+        {
+            engine.create ( { path, { fixture }, "zipx" } );
+            window->launch ( { "--browse", path } );
+            auto* nav = window->findChild<Navigator*> ();
+            nav->selectPath ( member );
+            for ( auto key : { "add", "rename", "remove", "commentEdit" } )
+                QVERIFY ( !window->findChild<QAction*> ( "act-" + QString ( key ) )->isEnabled () );
+            const QString content = QString ( "更新文档内容。" ).repeated ( 2000 );
+            bool          edited  = false;
+            auto          prompt  = onModal (
+                [ & ]
+                {
+                    auto* dialog = modal ( "previewDialog" );
+                    if ( !dialog )
+                        return;
+                    auto* text = dialog->findChild<QPlainTextEdit*> ( "previewText" );
+                    QVERIFY ( text && !text->isReadOnly () );
+                    text->selectAll ();
+                    text->insertPlainText ( content );
+                    edited = true;
+                    QTest::keyClick ( text, Qt::Key_S, Qt::ControlModifier );
+                }
+            );
+            window->activateWindow ();
+            QTRY_VERIFY ( window->isActiveWindow () );
+            QTest::keyClick ( window.get (), Qt::Key_F3 );
+            QVERIFY ( edited );
+            const auto saved = engine.open ( path );
+            QCOMPARE ( saved.format, QString ( "zip" ) );
+            QCOMPARE ( engine.preview ( saved, member ), content.toUtf8 () );
+            QCOMPARE ( nav->selection (), QStringList{ member } );
+            window->findChild<QAction*> ( "act-close" )->trigger ();
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void externalEdit_data ()
+    {
+        QTest::addColumn<QString> ( "action" );
+        for (
+            auto mode :
+            { "decline",
+                "unchanged",
+                "update",
+                "root-docx",
+                "zipx-docx",
+                "update-zipx",
+                "zipx-conflict",
+                "repeat-7z",
+                "update-tar",
+                "save-as",
+                "keep",
+                "close-at-save",
+                "sibling",
+                "conflict",
+                "read-only",
+                "existing" }
+        )
+            QTest::newRow ( mode ) << QString::fromLatin1 ( mode );
+    }
+    void externalEdit ()
+    {
+        QFETCH ( QString, action );
+        QTemporaryDir folder ( temp.filePath ( "外部编辑-XXXXXX" ) );
+        QVERIFY ( folder.isValid () );
+        const bool office   = action == "root-docx" || action == "zipx-docx";
+        const bool zipx     = action == "zipx-docx" || action == "update-zipx" || action == "zipx-conflict";
+        const bool conflict = action == "conflict" || action == "zipx-conflict";
+        const bool replace =
+            action == "update" || action == "update-zipx" || office || action == "repeat-7z" || action == "update-tar";
+        QString    dir = folder.filePath ( "资料" ), member = office ? "编辑草稿.docx" : "资料/编辑草稿.txt";
+        const auto target       = folder.filePath ( "导出副本.txt" );
+        QByteArray originalText = "AstraZip fixture v1\n", updatedText = "AstraZip fixture v2\n";
+        auto       write = [] ( QString path, QByteArray bytes )
+        {
+            QFile f ( path );
+            return f.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) && f.write ( bytes ) == bytes.size ();
+        };
+        auto read = [] ( QString path )
+        {
+            QFile f ( path );
+            return f.open ( QIODevice::ReadOnly ) ? f.readAll () : QByteArray{};
+        };
+        QVERIFY ( QDir ().mkpath ( dir ) );
+        if ( office )
+        {
             // Create two tiny OOXML documents to exercise a ZIP inside a ZIP.
-            auto document=[&](QString version) {
-                const auto root=folder.filePath("office"+version);
-                if (!QDir().mkpath(root+"/_rels") || !QDir().mkpath(root+"/word") ||
-                    !write(root+"/[Content_Types].xml",
-                        "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'>"
-                        "<Default Extension='rels'"
-                        " ContentType='application/vnd.openxmlformats-package.relationships+xml'/>"
-                        "<Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>") ||
-                    !write(root+"/_rels/.rels",
-                        "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>"
-                        "<Relationship Id='rId1'"
-                        " Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='word/document.xml'/></Relationships>") ||
-                    !write(root+"/word/document.xml",
-                        "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body><w:p><w:r><w:t>"+
-                        version.toUtf8()+"</w:t></w:r></w:p></w:body></w:document>")) return QByteArray{};
-                Pack plan{root+".docx",{root}};
-                plan.skipRoot=true;
-                return read(Engine().create(plan));
+            auto document = [ & ] ( QString version )
+            {
+                const auto root = folder.filePath ( "office" + version );
+                if ( !QDir ().mkpath ( root + "/_rels" ) || !QDir ().mkpath ( root + "/word" )
+                     || !write (
+                         root + "/[Content_Types].xml",
+                         "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'>"
+                         "<Default Extension='rels'"
+                         " ContentType='application/vnd.openxmlformats-package.relationships+xml'/>"
+                         "<Override PartName='/word/document.xml' "
+                         "ContentType='application/"
+                         "vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>"
+                     )
+                     || !write (
+                         root + "/_rels/.rels",
+                         "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>"
+                         "<Relationship Id='rId1'"
+                         " Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' "
+                         "Target='word/document.xml'/></Relationships>"
+                     )
+                     || !write (
+                         root + "/word/document.xml",
+                         "<w:document "
+                         "xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/"
+                         "main'><w:body><w:p><w:r><w:t>"
+                             + version.toUtf8 () + "</w:t></w:r></w:p></w:body></w:document>"
+                     ) )
+                    return QByteArray{};
+                Pack plan{ root + ".docx", { root } };
+                plan.skipRoot = true;
+                return read ( Engine ().create ( plan ) );
             };
-            try {originalText=document("初稿");updatedText=document("定稿");}
-            catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
-            QVERIFY(!originalText.isEmpty() && !updatedText.isEmpty() && originalText!=updatedText);
+            try
+            {
+                originalText = document ( "初稿" );
+                updatedText  = document ( "定稿" );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+            QVERIFY ( !originalText.isEmpty () && !updatedText.isEmpty () && originalText != updatedText );
         }
-        QVERIFY(write(folder.filePath(member),originalText));
-        QVERIFY(write(dir+"/other.txt","intact"));
-        if (action=="existing") QVERIFY(write(target,"existing"));
-        const QString type=zipx?"zipx":action=="repeat-7z"?"7z":action=="update-tar"?"tar":"zip";
-        Pack pack{folder.filePath("原件."+type),{dir},type};
-        if (office) pack.inputs<<folder.filePath(member);
-        if (type=="zip" || zipx) pack.comment="source note";
+        QVERIFY ( write ( folder.filePath ( member ), originalText ) );
+        QVERIFY ( write ( dir + "/other.txt", "intact" ) );
+        if ( action == "existing" )
+            QVERIFY ( write ( target, "existing" ) );
+        const QString type = zipx ? "zipx" : action == "repeat-7z" ? "7z" : action == "update-tar" ? "tar" : "zip";
+        Pack          pack{ folder.filePath ( "原件." + type ), { dir }, type };
+        if ( office )
+            pack.inputs << folder.filePath ( member );
+        if ( type == "zip" || zipx )
+            pack.comment = "source note";
         QString path;
-        try {path=Engine().create(pack);}
-        catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
-        if (action=="read-only") {
-            const auto alias=folder.filePath("只读.cbz");
-            QVERIFY(QFile::rename(path,alias));path=alias;
+        try
+        {
+            path = Engine ().create ( pack );
         }
-        auto expected=read(path);
-        window->launch({"--browse",path});
-        auto *nav=window->findChild<Navigator *>();
-        nav->selectPath(member);
-        auto *open=window->findChild<QAction *>("act-external");
-        QVERIFY(open && open->isEnabled());
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        if ( action == "read-only" )
+        {
+            const auto alias = folder.filePath ( "只读.cbz" );
+            QVERIFY ( QFile::rename ( path, alias ) );
+            path = alias;
+        }
+        auto expected = read ( path );
+        window->launch ( { "--browse", path } );
+        auto* nav = window->findChild<Navigator*> ();
+        nav->selectPath ( member );
+        auto* open = window->findChild<QAction*> ( "act-external" );
+        QVERIFY ( open && open->isEnabled () );
 
         // Route file: URLs to this test only. Never invoke the desktop association.
-        externalFile.clear();
-        QDesktopServices::setUrlHandler("file",this,"openFixture");
-        const bool nativeDisabled=QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
-        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
-        const auto cleanup=qScopeGuard([&]{
-            QDesktopServices::unsetUrlHandler("file");
-            QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs,nativeDisabled);
-            window->findChild<QAction *>("act-close")->trigger();
-            QDir dir=QFileInfo(externalFile).dir();
-            QDir root=dir;
-            if (externalFile.endsWith("/"+QFileInfo(member).fileName()) && dir.dirName().startsWith("AstraZip-edit-") &&
-                root.cdUp() && root.canonicalPath()==QDir(QDir::tempPath()).canonicalPath() &&
-                !QFileInfo(dir.absolutePath()).isSymLink() && (read(externalFile)==updatedText ||
-                    (action=="sibling" && read(externalFile)==originalText && read(dir.filePath("副稿.txt"))=="second copy")))
-                dir.removeRecursively();
-        });
-        bool prompt=false,session=false,kept=false,picked=false;
+        externalFile.clear ();
+        QDesktopServices::setUrlHandler ( "file", this, "openFixture" );
+        const bool nativeDisabled = QCoreApplication::testAttribute ( Qt::AA_DontUseNativeDialogs );
+        QCoreApplication::setAttribute ( Qt::AA_DontUseNativeDialogs );
+        const auto cleanup = qScopeGuard (
+            [ & ]
+            {
+                QDesktopServices::unsetUrlHandler ( "file" );
+                QCoreApplication::setAttribute ( Qt::AA_DontUseNativeDialogs, nativeDisabled );
+                window->findChild<QAction*> ( "act-close" )->trigger ();
+                QDir dir  = QFileInfo ( externalFile ).dir ();
+                QDir root = dir;
+                if ( externalFile.endsWith ( "/" + QFileInfo ( member ).fileName () )
+                     && dir.dirName ().startsWith ( "AstraZip-edit-" ) && root.cdUp ()
+                     && root.canonicalPath () == QDir ( QDir::tempPath () ).canonicalPath ()
+                     && !QFileInfo ( dir.absolutePath () ).isSymLink ()
+                     && ( read ( externalFile ) == updatedText
+                          || ( action == "sibling" && read ( externalFile ) == originalText
+                               && read ( dir.filePath ( "副稿.txt" ) ) == "second copy" ) ) )
+                    dir.removeRecursively ();
+            }
+        );
+        bool    prompt = false, session = false, kept = false, picked = false;
         QString warning;
-        QTimer messages;
-        connect(&messages,&QTimer::timeout,this,[&]{
-            auto *w=QApplication::activeModalWidget();
-            if (!w || !w->isVisible())return;
-            if (auto *box=qobject_cast<QMessageBox*>(w)) {
-                if (box->windowTitle()=="打开外部文档") {
-                    prompt=true;
-                    QVERIFY(externalFile.isEmpty());
-                    if (action=="decline") {box->reject();return;}
-                    for (auto *b:box->buttons()) if (box->buttonRole(b)==QMessageBox::AcceptRole) {b->click();return;}
+        QTimer  messages;
+        connect (
+            &messages,
+            &QTimer::timeout,
+            this,
+            [ & ]
+            {
+                auto* w = QApplication::activeModalWidget ();
+                if ( !w || !w->isVisible () )
+                    return;
+                if ( auto* box = qobject_cast<QMessageBox*> ( w ) )
+                {
+                    if ( box->windowTitle () == "打开外部文档" )
+                    {
+                        prompt = true;
+                        QVERIFY ( externalFile.isEmpty () );
+                        if ( action == "decline" )
+                        {
+                            box->reject ();
+                            return;
+                        }
+                        for ( auto* b : box->buttons () )
+                            if ( box->buttonRole ( b ) == QMessageBox::AcceptRole )
+                            {
+                                b->click ();
+                                return;
+                            }
+                    }
+                    warning = box->text ();
+                    box->reject ();
                 }
-                warning=box->text();box->reject();
-            } else if (auto *picker=qobject_cast<QFileDialog*>(w)) {
-                picker->selectFile(target);picked=true;
-                static_cast<QDialog*>(picker)->accept();
-            } else if (w->windowTitle()=="已保留文档副本") {
-                const auto expectedPath=action=="sibling"?QFileInfo(externalFile).absolutePath():externalFile;
-                kept=w->findChild<QLabel*>()->text().contains(QDir::toNativeSeparators(expectedPath));
-                w->close();
+                else if ( auto* picker = qobject_cast<QFileDialog*> ( w ) )
+                {
+                    picker->selectFile ( target );
+                    picked = true;
+                    static_cast<QDialog*> ( picker )->accept ();
+                }
+                else if ( w->windowTitle () == "已保留文档副本" )
+                {
+                    const auto expectedPath =
+                        action == "sibling" ? QFileInfo ( externalFile ).absolutePath () : externalFile;
+                    kept = w->findChild<QLabel*> ()->text ().contains ( QDir::toNativeSeparators ( expectedPath ) );
+                    w->close ();
+                }
             }
-        });
-        messages.start(10);
+        );
+        messages.start ( 10 );
         QTimer interact;
-        connect(&interact,&QTimer::timeout,this,[&]{
-            auto *d=QApplication::activeModalWidget();
-            if (!d || d->objectName()!="externalEdit" || !d->isVisible())return;
-            interact.stop();
-            const auto close=qScopeGuard([&]{if(d->isVisible())d->close();});
-            session=true;
-            QTRY_VERIFY_WITH_TIMEOUT(!externalFile.isEmpty(),2000);
-            QVERIFY(prompt);
-            QCOMPARE(read(externalFile),originalText);
-            auto *save=d->findChild<QPushButton*>("editSaveAs");
-            auto *update=d->findChild<QPushButton*>("editUpdate");
-            auto *cancel=d->findChild<QPushButton*>("editCancel");
-            auto *status=d->findChild<QLabel*>("editStatus");
-            QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(),3000);
-            QVERIFY(!update->isEnabled());
-            if (action=="unchanged") {cancel->click();return;}
-            if (action=="sibling") {
-                QVERIFY(write(QFileInfo(externalFile).dir().filePath("副稿.txt"),"second copy"));
-                cancel->click();
-                return;
-            }
+        connect (
+            &interact,
+            &QTimer::timeout,
+            this,
+            [ & ]
+            {
+                auto* d = QApplication::activeModalWidget ();
+                if ( !d || d->objectName () != "externalEdit" || !d->isVisible () )
+                    return;
+                interact.stop ();
+                const auto close = qScopeGuard (
+                    [ & ]
+                    {
+                        if ( d->isVisible () )
+                            d->close ();
+                    }
+                );
+                session = true;
+                QTRY_VERIFY_WITH_TIMEOUT ( !externalFile.isEmpty (), 2000 );
+                QVERIFY ( prompt );
+                QCOMPARE ( read ( externalFile ), originalText );
+                auto* save   = d->findChild<QPushButton*> ( "editSaveAs" );
+                auto* update = d->findChild<QPushButton*> ( "editUpdate" );
+                auto* cancel = d->findChild<QPushButton*> ( "editCancel" );
+                auto* status = d->findChild<QLabel*> ( "editStatus" );
+                QTRY_VERIFY_WITH_TIMEOUT ( save->isEnabled (), 3000 );
+                QVERIFY ( !update->isEnabled () );
+                if ( action == "unchanged" )
+                {
+                    cancel->click ();
+                    return;
+                }
+                if ( action == "sibling" )
+                {
+                    QVERIFY ( write ( QFileInfo ( externalFile ).dir ().filePath ( "副稿.txt" ), "second copy" ) );
+                    cancel->click ();
+                    return;
+                }
 
-            QProcess editor;
-            auto env=QProcessEnvironment::systemEnvironment();
-            env.insert("ASTRAZIP_FIXTURE_PATH",externalFile);
-            if (office) {
-                env.insert("ASTRAZIP_OLD_DOCX",QString::fromLatin1(originalText.toBase64()));
-                env.insert("ASTRAZIP_NEW_DOCX",QString::fromLatin1(updatedText.toBase64()));
-            }
-            editor.setProcessEnvironment(env);
-            auto program=QCoreApplication::applicationDirPath()+"/zip_test_editor";
+                QProcess editor;
+                auto     env = QProcessEnvironment::systemEnvironment ();
+                env.insert ( "ASTRAZIP_FIXTURE_PATH", externalFile );
+                if ( office )
+                {
+                    env.insert ( "ASTRAZIP_OLD_DOCX", QString::fromLatin1 ( originalText.toBase64 () ) );
+                    env.insert ( "ASTRAZIP_NEW_DOCX", QString::fromLatin1 ( updatedText.toBase64 () ) );
+                }
+                editor.setProcessEnvironment ( env );
+                auto program = QCoreApplication::applicationDirPath () + "/zip_test_editor";
 #ifdef Q_OS_WIN
-            program+=".exe";
+                program += ".exe";
 #endif
-            const auto oldTime=QFileInfo(externalFile).lastModified();
-            editor.start(program);
-            QVERIFY(editor.waitForFinished(5000));
-            QCOMPARE(editor.exitCode(),0);
-            QCOMPARE(read(externalFile),updatedText);
-            QCOMPARE(QFileInfo(externalFile).lastModified(),oldTime);
-            if (action=="close-at-save") {cancel->click();return;}
-            QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已修改"),5000);
-            if (action=="repeat-7z") {
-                QFile restore(externalFile);
-                QVERIFY(restore.open(QIODevice::WriteOnly));
-                QCOMPARE(restore.write(originalText),originalText.size());
-                restore.close();
-                QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("等待"),5000);
-                QVERIFY(!update->isEnabled());
-                editor.start(program);
-                QVERIFY(editor.waitForFinished(5000));
-                QCOMPARE(editor.exitCode(),0);
-                QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已修改"),5000);
+                const auto oldTime = QFileInfo ( externalFile ).lastModified ();
+                editor.start ( program );
+                QVERIFY ( editor.waitForFinished ( 5000 ) );
+                QCOMPARE ( editor.exitCode (), 0 );
+                QCOMPARE ( read ( externalFile ), updatedText );
+                QCOMPARE ( QFileInfo ( externalFile ).lastModified (), oldTime );
+                if ( action == "close-at-save" )
+                {
+                    cancel->click ();
+                    return;
+                }
+                QTRY_VERIFY_WITH_TIMEOUT ( status->text ().contains ( "已修改" ), 5000 );
+                if ( action == "repeat-7z" )
+                {
+                    QFile restore ( externalFile );
+                    QVERIFY ( restore.open ( QIODevice::WriteOnly ) );
+                    QCOMPARE ( restore.write ( originalText ), originalText.size () );
+                    restore.close ();
+                    QTRY_VERIFY_WITH_TIMEOUT ( status->text ().contains ( "等待" ), 5000 );
+                    QVERIFY ( !update->isEnabled () );
+                    editor.start ( program );
+                    QVERIFY ( editor.waitForFinished ( 5000 ) );
+                    QCOMPARE ( editor.exitCode (), 0 );
+                    QTRY_VERIFY_WITH_TIMEOUT ( status->text ().contains ( "已修改" ), 5000 );
+                }
+                QCOMPARE ( update->isEnabled (), action != "read-only" );
+                QCOMPARE ( read ( path ), expected );
+                if ( action == "keep" )
+                {
+                    cancel->click ();
+                    return;
+                }
+                if ( conflict )
+                {
+                    // Another writer changed the archive, restoring its size and mtime.
+                    const auto mtime = QFileInfo ( path ).lastModified ();
+                    QVERIFY ( expected.endsWith ( "source note" ) );
+                    expected.replace ( "source note", "changed tag" );
+                    QFile changed ( path );
+                    QVERIFY ( changed.open ( QIODevice::ReadWrite ) );
+                    QCOMPARE ( changed.write ( expected ), expected.size () );
+                    QVERIFY ( changed.flush () );
+                    QVERIFY ( changed.setFileTime ( mtime, QFileDevice::FileModificationTime ) );
+                    changed.close ();
+                    QCOMPARE ( QFileInfo ( path ).lastModified (), mtime );
+                    update->click ();
+                    QVERIFY2 ( warning.contains ( "已被其他程序修改" ), qPrintable ( warning ) );
+                    QTRY_VERIFY_WITH_TIMEOUT ( save->isEnabled (), 3000 );
+                    QVERIFY ( !update->isEnabled () );
+                    shot ( d, "external-conflict" );
+                }
+                if ( replace )
+                {
+                    if ( action == "update" || office )
+                        shot ( d, office ? "external-docx" : "external-edit" );
+                    update->click ();
+                    QVERIFY2 ( warning.isEmpty (), qPrintable ( warning ) );
+                }
+                else
+                {
+                    save->click ();
+                    QVERIFY ( picked );
+                    if ( action == "existing" )
+                    {
+                        QVERIFY2 ( warning.contains ( "尚不存在" ), qPrintable ( warning ) );
+                        cancel->click ();
+                    }
+                    else
+                        QVERIFY2 ( warning.isEmpty () || conflict, qPrintable ( warning ) );
+                }
             }
-            QCOMPARE(update->isEnabled(),action!="read-only");
-            QCOMPARE(read(path),expected);
-            if (action=="keep") {cancel->click();return;}
-            if (conflict) {
-                // Another writer changed the archive, restoring its size and mtime.
-                const auto mtime=QFileInfo(path).lastModified();
-                QVERIFY(expected.endsWith("source note"));
-                expected.replace("source note","changed tag");
-                QFile changed(path);
-                QVERIFY(changed.open(QIODevice::ReadWrite));
-                QCOMPARE(changed.write(expected),expected.size());
-                QVERIFY(changed.flush());
-                QVERIFY(changed.setFileTime(mtime,QFileDevice::FileModificationTime));
-                changed.close();
-                QCOMPARE(QFileInfo(path).lastModified(),mtime);
-                update->click();
-                QVERIFY2(warning.contains("已被其他程序修改"),qPrintable(warning));
-                QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(),3000);
-                QVERIFY(!update->isEnabled());
-                shot(d,"external-conflict");
-            }
-            if (replace) {
-                if (action=="update" || office) shot(d,office?"external-docx":"external-edit");
-                update->click();
-                QVERIFY2(warning.isEmpty(),qPrintable(warning));
-            } else {
-                save->click();
-                QVERIFY(picked);
-                if (action=="existing") {
-                    QVERIFY2(warning.contains("尚不存在"),qPrintable(warning));
-                    cancel->click();
-                } else QVERIFY2(warning.isEmpty() || conflict,qPrintable(warning));
-            }
-        });
-        interact.start(25);
-        open->trigger();
-        QVERIFY(prompt);
-        QCOMPARE(session,action!="decline");
-        QCOMPARE(kept,action=="keep" || action=="existing" || action=="close-at-save" || action=="sibling");
-        if (action=="sibling") {
-            QCOMPARE(read(externalFile),originalText);
-            QCOMPARE(read(QFileInfo(externalFile).dir().filePath("副稿.txt")),QByteArray("second copy"));
+        );
+        interact.start ( 25 );
+        open->trigger ();
+        QVERIFY ( prompt );
+        QCOMPARE ( session, action != "decline" );
+        QCOMPARE ( kept, action == "keep" || action == "existing" || action == "close-at-save" || action == "sibling" );
+        if ( action == "sibling" )
+        {
+            QCOMPARE ( read ( externalFile ), originalText );
+            QCOMPARE (
+                read ( QFileInfo ( externalFile ).dir ().filePath ( "副稿.txt" ) ),
+                QByteArray ( "second copy" )
+            );
         }
-        else if (kept) QCOMPARE(read(externalFile),updatedText);
-        else QVERIFY(!QFileInfo::exists(externalFile));
-        if (!replace) QCOMPARE(read(path),expected);
-        if (picked) QCOMPARE(read(target),action=="existing"?QByteArray("existing"):updatedText);
-        try {
-            Engine engine;
-            const auto a=engine.open(path);
-            engine.test(a);
-            if (zipx) {
-                QVERIFY(path.endsWith(".zipx"));
-                QCOMPARE(a.format,QString("zip"));
-                QVERIFY(read(path).endsWith(conflict?"changed tag":"source note"));
+        else if ( kept )
+            QCOMPARE ( read ( externalFile ), updatedText );
+        else
+            QVERIFY ( !QFileInfo::exists ( externalFile ) );
+        if ( !replace )
+            QCOMPARE ( read ( path ), expected );
+        if ( picked )
+            QCOMPARE ( read ( target ), action == "existing" ? QByteArray ( "existing" ) : updatedText );
+        try
+        {
+            Engine     engine;
+            const auto a = engine.open ( path );
+            engine.test ( a );
+            if ( zipx )
+            {
+                QVERIFY ( path.endsWith ( ".zipx" ) );
+                QCOMPARE ( a.format, QString ( "zip" ) );
+                QVERIFY ( read ( path ).endsWith ( conflict ? "changed tag" : "source note" ) );
             }
-            QCOMPARE(engine.preview(a,member),replace?updatedText:originalText);
-            QCOMPARE(engine.preview(a,"资料/other.txt"),QByteArray("intact"));
-        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
-        if (replace) QCOMPARE(nav->selection(),QStringList{member});
+            QCOMPARE ( engine.preview ( a, member ), replace ? updatedText : originalText );
+            QCOMPARE ( engine.preview ( a, "资料/other.txt" ), QByteArray ( "intact" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        if ( replace )
+            QCOMPARE ( nav->selection (), QStringList{ member } );
     }
-    void cleanupTestCase(){window.reset();}
+    void cleanupTestCase ()
+    {
+        window.reset ();
+    }
 };
-QTEST_MAIN(InterfaceTest)
+QTEST_MAIN ( InterfaceTest )
 #include "ui_test.moc"

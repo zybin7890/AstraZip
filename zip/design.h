@@ -2,9 +2,9 @@
 
 #include <QColor>
 #include <QComboBox>
-#include <QSpinBox>
 #include <QIcon>
 #include <QSettings>
+#include <QSpinBox>
 #include <QWidget>
 
 class QMenu;
@@ -13,63 +13,132 @@ class QAbstractButton;
 class QAction;
 class QMimeData;
 
-namespace az {
-enum class Glyph {
-    Open, New, Extract, Test, View, Scan, Codepage, Add, Delete, Close, Up, Down, Arrow,
-    Folder, File, Picture, Video, Music, Text, Zip, Tool, Info, Lock, Find, Computer, Desktop,
-    Back, Next, Copy, Save, Check, Pause, Stop, Star, Maximize, Rotate,
-    Documents, Photos, Globe, Sliders, Panel, Shield, Gallery, ArchiveLocation
+namespace az
+{
+enum class Glyph
+{
+    Open,
+    New,
+    Extract,
+    Test,
+    View,
+    Scan,
+    Codepage,
+    Add,
+    Delete,
+    Close,
+    Up,
+    Down,
+    Arrow,
+    Folder,
+    File,
+    Picture,
+    Video,
+    Music,
+    Text,
+    Zip,
+    Tool,
+    Info,
+    Lock,
+    Find,
+    Computer,
+    Desktop,
+    Back,
+    Next,
+    Copy,
+    Save,
+    Check,
+    Pause,
+    Stop,
+    Star,
+    Maximize,
+    Rotate,
+    Documents,
+    Photos,
+    Globe,
+    Sliders,
+    Panel,
+    Shield,
+    Gallery,
+    ArchiveLocation
 };
 
-struct Colors {
+struct Colors
+{
     QColor bg, field, raised, text, subdued, line, hover, accent, selected;
-    bool dark = true;
+    bool   dark = true;
 };
 
-class Options {
+class Options
+{
     QSettings ini;
+
 public:
-    explicit Options(const QString &path);
-    static QString defaultPath();
-    QVariant get(const QString &name, const QVariant &fallback = {}) const { return ini.value(name, fallback); }
-    bool enabled(const QString &name, bool fallback = false) const { return get(name, fallback).toBool(); }
-    int number(const QString &name, int fallback = 0) const { return get(name, fallback).toInt(); }
-    void set(const QString &name, const QVariant &value) { ini.setValue(name, value); }
-    QStringList recent() const;
-    void remember(const QString &path);
-    void reset();
-    bool sync() { ini.sync(); return ini.status() == QSettings::NoError; }
-    QString path() const { return ini.fileName(); }
+    explicit Options ( const QString& path );
+    static QString defaultPath ();
+    QVariant       get ( const QString& name, const QVariant& fallback = {} ) const
+    {
+        return ini.value ( name, fallback );
+    }
+    bool enabled ( const QString& name, bool fallback = false ) const
+    {
+        return get ( name, fallback ).toBool ();
+    }
+    int number ( const QString& name, int fallback = 0 ) const
+    {
+        return get ( name, fallback ).toInt ();
+    }
+    void set ( const QString& name, const QVariant& value )
+    {
+        ini.setValue ( name, value );
+    }
+    QStringList recent () const;
+    void        remember ( const QString& path );
+    void        reset ();
+    bool        sync ()
+    {
+        ini.sync ();
+        return ini.status () == QSettings::NoError;
+    }
+    QString path () const
+    {
+        return ini.fileName ();
+    }
 };
 
-const Colors &colors();
-void installStyle();
-void applyTheme(const Options &prefs);
-QIcon icon(Glyph glyph, int size = 24, QColor color = {});
-QIcon entryIcon(const QString &name, bool folder, int size = 20);
-QString fileType(const QString &name, bool folder);
-QPushButton *button(const QString &text, bool primary = false);
-void showFolder(QWidget *parent, const QString &folder);
-void report(QWidget *parent, const QString &title, const QString &message, const QString &details = {});
-bool confirm(QWidget *parent, const QString &title, const QString &message, const QString &action = "确定");
-QStringList localPaths(const QMimeData *data);
+const Colors& colors ();
+void          installStyle ();
+void          applyTheme ( const Options& prefs );
+QIcon         icon ( Glyph glyph, int size = 24, QColor color = {} );
+QIcon         entryIcon ( const QString& name, bool folder, int size = 20 );
+QString       fileType ( const QString& name, bool folder );
+QPushButton*  button ( const QString& text, bool primary = false );
+void          showFolder ( QWidget* parent, const QString& folder );
+void          report ( QWidget* parent, const QString& title, const QString& message, const QString& details = {} );
+bool          confirm ( QWidget* parent, const QString& title, const QString& message, const QString& action = "确定" );
+QStringList   localPaths ( const QMimeData* data );
 
-class ComboBox final : public QComboBox {
-    void paintEvent(QPaintEvent *) override;
+class ComboBox final : public QComboBox
+{
+    void paintEvent ( QPaintEvent* ) override;
 };
 
-class SpinBox final : public QSpinBox {
-    void paintEvent(QPaintEvent *) override;
+class SpinBox final : public QSpinBox
+{
+    void paintEvent ( QPaintEvent* ) override;
 };
 
-class StartPage : public QWidget {
+class StartPage : public QWidget
+{
     QAbstractButton *open, *create, *recent, *help;
+
 public:
-    StartPage(QAction *openAction, QAction *newAction, QMenu *history, QMenu *helpMenu);
+    StartPage ( QAction* openAction, QAction* newAction, QMenu* history, QMenu* helpMenu );
+
 protected:
-    void resizeEvent(QResizeEvent *) override;
-    void paintEvent(QPaintEvent *) override;
-    void mouseMoveEvent(QMouseEvent *) override;
-    void leaveEvent(QEvent *) override;
+    void resizeEvent ( QResizeEvent* ) override;
+    void paintEvent ( QPaintEvent* ) override;
+    void mouseMoveEvent ( QMouseEvent* ) override;
+    void leaveEvent ( QEvent* ) override;
 };
 } // namespace az

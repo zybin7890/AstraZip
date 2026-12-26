@@ -2,6 +2,7 @@
 
 #include "archive.h"
 #include "design.h"
+
 #include <QMainWindow>
 #include <QPointer>
 
@@ -10,78 +11,94 @@ class QLabel;
 class QToolButton;
 class QActionGroup;
 
-namespace az {
+namespace az
+{
 class Navigator;
 class Toolbar;
-class Window final : public QMainWindow {
+class Window final : public QMainWindow
+{
     Q_OBJECT
     Options prefs;
     Archive archive;
-    struct Frame { Archive archive; QString folder, password; };
-    QList<Frame> back;
+    struct Frame
+    {
+        Archive archive;
+        QString folder, password;
+    };
+    QList<Frame>                          back;
     QList<std::shared_ptr<QTemporaryDir>> scratch;
-    QString password, lastFolder;
-    QStackedWidget *stack = nullptr;
-    StartPage *home = nullptr;
-    QWidget *browser = nullptr;
-    Navigator *nav = nullptr;
-    Toolbar *tools = nullptr;
-    QLabel *summary = nullptr;
-    QToolButton *detailToggle = nullptr, *iconToggle = nullptr, *location = nullptr;
-    QMenu *history = nullptr, *extractMenu = nullptr, *codeMenu = nullptr, *displayMenu = nullptr;
-    QHash<QString,QAction *> commands;
-    bool ready() const;
-    QString outerDirectory() const;
-    QString displayPath() const;
-    void buildUi();
-    void shortcuts();
-    void updateState();
-    void updateHistory();
-    void updateSummary();
-    void applyOptions();
-    void changeView(int mode);
-    void start(bool show);
-    void closeArchive();
-    void closeEvent(QCloseEvent *e) override;
-    void moveEvent(QMoveEvent *e) override;
-    void dragEnterEvent(QDragEnterEvent *e) override;
-    void dropEvent(QDropEvent *e) override;
-    void openPicker();
-    bool isArchiveList(const QStringList &paths) const;
-    void batch(QStringList paths, const QString &operation = {});
-    bool openFile(const QString &path,int codepage=-1,QString secret={},QString dir={},bool nested=false);
-    void runArchiveCommand(QString mode);
-    void fileMenu(QPoint point);
-    void activate(const QString &path,bool edit=false,bool external=false);
-    void editDocument(const Entry &entry);
-    void showSettings(int page=0);
-    void customize();
-    void editComment();
-    void pack(QStringList paths={}, bool convert=false);
-    void createPackages(const QList<Pack> &plans, bool convert, bool recycle);
-    void quickPack(const QStringList &inputs, const QString &format);
-    bool modify(const Edit &op);
-    void add(const QStringList &files);
-    void rename(bool folder);
-    void removeFiles(QStringList paths={});
-    void previewSelection();
-    void extractDialog(QStringList requested={},bool all=false);
-    void extract(Unpack options,bool recycle=false,bool quit=false);
-    void testArchive();
-    void scanArchive();
-    void find();
-    void repair();
-    void copyFiles(bool drag=false);
-    void copyNames();
-    void openFolder();
-    void newWindow();
-    void trashArchive();
-    void toggleTop(bool enabled);
-    QStringList materialize(const QStringList &paths);
-    bool recognized(const QString &name) const;
+    QString                               password, lastFolder;
+    QStackedWidget*                       stack        = nullptr;
+    StartPage*                            home         = nullptr;
+    QWidget*                              browser      = nullptr;
+    Navigator*                            nav          = nullptr;
+    Toolbar*                              tools        = nullptr;
+    QLabel*                               summary      = nullptr;
+    QToolButton *                         detailToggle = nullptr, *iconToggle = nullptr, *location = nullptr;
+    QMenu *                  history = nullptr, *extractMenu = nullptr, *codeMenu = nullptr, *displayMenu = nullptr;
+    QHash<QString, QAction*> commands;
+    bool                     ready () const;
+    QString                  outerDirectory () const;
+    QString                  displayPath () const;
+    void                     buildUi ();
+    void                     shortcuts ();
+    void                     updateState ();
+    void                     updateHistory ();
+    void                     updateSummary ();
+    void                     applyOptions ();
+    void                     changeView ( int mode );
+    void                     start ( bool show );
+    void                     closeArchive ();
+    void                     closeEvent ( QCloseEvent* e ) override;
+    void                     moveEvent ( QMoveEvent* e ) override;
+    void                     dragEnterEvent ( QDragEnterEvent* e ) override;
+    void                     dropEvent ( QDropEvent* e ) override;
+    void                     openPicker ();
+    bool                     isArchiveList ( const QStringList& paths ) const;
+    void                     batch ( QStringList paths, const QString& operation = {} );
+    bool                     openFile (
+        const QString& path,
+        int            codepage = -1,
+        QString        secret   = {},
+        QString        dir      = {},
+        bool           nested   = false
+    );
+    void        runArchiveCommand ( QString mode );
+    void        fileMenu ( QPoint point );
+    void        activate ( const QString& path, bool edit = false, bool external = false );
+    void        editDocument ( const Entry& entry );
+    void        showSettings ( int page = 0 );
+    void        customize ();
+    void        editComment ();
+    void        pack ( QStringList paths = {}, bool convert = false );
+    void        createPackages ( const QList<Pack>& plans, bool convert, bool recycle );
+    void        quickPack ( const QStringList& inputs, const QString& format );
+    bool        modify ( const Edit& op );
+    void        add ( const QStringList& files );
+    void        rename ( bool folder );
+    void        removeFiles ( QStringList paths = {} );
+    void        previewSelection ();
+    void        extractDialog ( QStringList requested = {}, bool all = false );
+    void        extract ( Unpack options, bool recycle = false, bool quit = false );
+    void        testArchive ();
+    void        scanArchive ();
+    void        find ();
+    void        repair ();
+    void        copyFiles ( bool drag = false );
+    void        copyNames ();
+    void        openFolder ();
+    void        newWindow ();
+    void        trashArchive ();
+    void        toggleTop ( bool enabled );
+    QStringList materialize ( const QStringList& paths );
+    bool        recognized ( const QString& name ) const;
+
 public:
-    explicit Window(const QString &settingsFile={});
-    void launch(QStringList args);
-    const Archive &current() const { return archive; }
+    explicit Window ( const QString& settingsFile = {} );
+    void           launch ( QStringList args );
+    const Archive& current () const
+    {
+        return archive;
+    }
 };
 } // namespace az

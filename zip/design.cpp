@@ -201,7 +201,7 @@ void drawGlyph(QPainter &p, Glyph g, const QColor &ink) {
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         break;
     }
-    case Glyph::Folder: {
+    case Glyph::Folder: case Glyph::ArchiveLocation: {
         p.setPen(Qt::NoPen);
         p.setBrush(QColor("#eda834"));
         rounded(1.5,5,15,12,2.4);
@@ -211,8 +211,21 @@ void drawGlyph(QPainter &p, Glyph g, const QColor &ink) {
         QLinearGradient front(0,11,0,27);
         front.setColorAt(0,QColor("#ffd762")); front.setColorAt(1,QColor("#f5bc37"));
         p.setBrush(front); rounded(1.5,11.5,29,16,2.5);
+        if (g==Glyph::ArchiveLocation) {
+            p.setBrush(QColor("#397ec7"));rounded(15,14,16,17,3);
+            p.setBrush(Qt::white);
+            for (int i=0;i<4;++i) rounded(i%2?20:23,15+i*2,3,2,.3);
+            rounded(20.5,24,5,5,1.5);
+        }
         break;
     }
+    case Glyph::Gallery:
+        p.setPen(Qt::NoPen);p.setBrush(ink);
+        rounded(3,5,26,22,3);
+        p.setCompositionMode(QPainter::CompositionMode_Clear);
+        p.drawEllipse(QPointF(21,11),2.5,2.5);
+        p.drawPolygon(QPolygonF{{5,24},{12,14},{17,20},{20,17},{27,24}});
+        break;
     case Glyph::File:
     case Glyph::Picture:
     case Glyph::Video:

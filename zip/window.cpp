@@ -2,6 +2,7 @@
 #include "dialogs.h"
 #include "jobs.h"
 #include "navigator.h"
+#include "../updates.h"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -238,6 +239,11 @@ void Window::buildUi() {
             "编解码器位置\n"+native(Engine::executable()));
     });
     command(help,"guide","帮助页面(&G)","",[this]{showGuide(this);});
+    auto *updates=command(help,"checkForUpdates","检查更新…","",[this]{
+        AstraUpdates::check(this,prefs.enabled("previewUpdates"));
+    });
+    updates->setObjectName("checkForUpdates");
+    updates->setToolTip("检查 GitHub 上的 AstraZip 版本，不会自动下载。");
     command(help,"location","打开 AstraZip 安装目录","",[this]{showFolder(this,QCoreApplication::applicationDirPath());});
 
     stack=new QStackedWidget;
@@ -264,9 +270,9 @@ void Window::buildUi() {
         strip->addPermanentWidget(b);return b;
     };
     detailToggle=tool(Glyph::View,"详细信息",[this]{changeView(0);});
-    iconToggle=tool(Glyph::Picture,"大图标",[this]{changeView(3);});
+    iconToggle=tool(Glyph::Gallery,"大图标",[this]{changeView(3);});
     detailToggle->setCheckable(true);iconToggle->setCheckable(true);
-    location=tool(Glyph::Folder,"打开压缩文件位置",[this]{openFolder();});
+    location=tool(Glyph::ArchiveLocation,"打开压缩文件位置",[this]{openFolder();});
     summary=new QLabel;
     summary->setObjectName("archiveSummary");summary->setTextFormat(Qt::PlainText);
     auto *gap=new QWidget;
@@ -303,8 +309,8 @@ void Window::applyOptions() {
     }
     if(auto *action=commands.value("toolbar"+QString::number(prefs.number("toolbar"))))action->setChecked(true);
     detailToggle->setIcon(icon(Glyph::View,16,colors().subdued));
-    iconToggle->setIcon(icon(Glyph::Picture,16,colors().subdued));
-    location->setIcon(icon(Glyph::Folder,16,colors().subdued));
+    iconToggle->setIcon(icon(Glyph::Gallery,16,colors().subdued));
+    location->setIcon(icon(Glyph::ArchiveLocation,16,colors().subdued));
     tools->setSize(prefs.number("toolbar")==1);
     tools->setVisible(prefs.number("toolbar")!=2);
     tools->showButtons(prefs.get("hidden").toStringList());

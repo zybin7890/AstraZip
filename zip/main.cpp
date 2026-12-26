@@ -1,5 +1,6 @@
 #include "cli.h"
 #include "window.h"
+#include "../updates.h"
 #ifdef ASTRA_HAS_SHELL
 #include "astra_shell.h"
 #endif
@@ -83,6 +84,7 @@ int main(int argc,char **argv) {
     az::installStyle();
     az::Window window;
     window.show();
+    AstraUpdates::onLaunch(&window,az::Options::defaultPath());
     QTimer::singleShot(0,&window,[&]{ window.launch(args); });
     return app.exec();
 }

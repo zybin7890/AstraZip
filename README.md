@@ -73,7 +73,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.8.1_amd64.deb
+sudo apt install ./astrazip_1.9.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。
@@ -81,3 +81,9 @@ sudo apt install ./astrazip_1.8.1_amd64.deb
 ## 许可
 
 [自有代码许可](LICENSE) 允许非商业使用和修改。商业用途、部分或完整的 Rust 改写需另获书面许可。[第三方组件](THIRD_PARTY.md) 各自沿用原许可。
+
+## 版本通知
+
+在帮助菜单中选择“检查更新”，即可查询 [GitHub 发布页](https://github.com/zybin7890/AstraZip/releases)上的版本。默认只显示正式版。打开设置中的“包含测试版本”也能看到预发布版本。
+
+自动检查默认关闭。启用“发现最新版本时通知我”后，程序启动时会在后台查询公开的 GitHub 版本列表，最多每 24 小时一次。查询不发送文件名或文件内容。查看发布页、下载和安装均由你决定。

@@ -221,7 +221,7 @@ Navigator::Navigator(Options &settings) : prefs(settings) {
     sidebar->setHandleWidth(2);
     tree = new QTreeWidget;
     tree->setObjectName("folderTree");tree->setHeaderHidden(true);
-    tree->setRootIsDecorated(false);tree->setIndentation(18);
+    tree->setRootIsDecorated(false);tree->setIndentation(16);
     tree->setIconSize({16,16});tree->setUniformRowHeights(true);
     tree->setMinimumWidth(95);tree->setSelectionMode(QAbstractItemView::SingleSelection);
     tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -342,7 +342,7 @@ void Navigator::applyOptions() {
     comment->setVisible(prefs.enabled("comment"));
     table->setShowGrid(prefs.enabled("grid"));
     table->setStyleSheet("QTableView{border:none;border-radius:0;gridline-color:"+colors().line.name()+";}"
-                         "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:3px 4px 0px;border-color:" +colors().field.name()+";}QTableView::item{padding:0px 2px;}");
+                         "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:3px 4px 0px;border-color:" +colors().field.name()+";}QTableView::item{padding:0px 2px 0px 0px;}");
     table->setSelectionBehavior(prefs.enabled("fullRow",true) ? QAbstractItemView::SelectRows : QAbstractItemView::SelectItems);
     for (int i=1;i<listing->columnCount();++i) table->setColumnHidden(i,!prefs.enabled("column"+QString::number(i),i<=4));
     QFont listFont=font(),treeFont=font();
@@ -554,8 +554,8 @@ void toolArt(QPainter &p,Glyph g,QColor color) {
     p.setRenderHint(QPainter::Antialiasing);
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(color,1.65,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-    auto line=[&](int x,int y,int a,int b){p.drawLine(QPointF(x,y),QPointF(a,b));};
-    auto round=[&](int x,int y,int w,int h,int r){p.drawRoundedRect(QRectF(x,y,w,h),r,r);};
+    auto line=[&](qreal x,qreal y,qreal a,qreal b){p.drawLine(QPointF(x,y),QPointF(a,b));};
+    auto round=[&](qreal x,qreal y,qreal w,qreal h,qreal r){p.drawRoundedRect(QRectF(x,y,w,h),r,r);};
     auto points=[&](QPolygonF poly){p.drawPolyline(poly);};
     switch (g) {
     case Glyph::Open:
@@ -567,7 +567,7 @@ void toolArt(QPainter &p,Glyph g,QColor color) {
         round(10,11,4,7,1);line(11,14,13,14);break;
     case Glyph::New:
         round(2,2,20,20,3);round(10.5,5,3,6,1);
-        for (int i=0;i<4;++i)line(10+(i%2)*2,13+i*2,11+(i%2)*2,13+i*2);
+        for (int i=0;i<4;++i)line(10.5+(i%2)*2,13+i*2,11.5+(i%2)*2,13+i*2);
         break;
     case Glyph::Add:case Glyph::Delete:
         points({{5,2},{14,2},{21,9},{21,20},{19,22},{5,22},{3,20},{3,4},{5,2}});

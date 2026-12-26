@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QScrollBar>
+#include <QSettings>
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTemporaryDir>
@@ -223,6 +224,67 @@ private slots:
         window->findChild<QAction *>("act-settings")->trigger();
         QVERIFY(seen);
         QVERIFY(window->findChild<QTableView *>("fileTable")->showGrid());
+    }
+    void updatePreferences() {
+        auto *action=window->findChild<QAction *>("checkForUpdates");
+        QVERIFY(action && action->isEnabled());
+        QCOMPARE(action->text(),QString("检查更新…"));
+        const auto file=temp.filePath("updates.ini");
+        {
+            Options prefs(file);
+            SettingsDialog dialog(window.get(),prefs,0);
+            dialog.show();
+            dialog.activateWindow();
+            QTRY_VERIFY(dialog.isActiveWindow());
+            auto *automatic=dialog.findChild<QCheckBox *>("opt-checkUpdates");
+            auto *preview=dialog.findChild<QCheckBox *>("opt-previewUpdates");
+            auto *verify=dialog.findChild<QCheckBox *>("opt-testEdit");
+            auto *start=dialog.findChild<QCheckBox *>("opt-showStart");
+            auto *geometry=dialog.findChild<QCheckBox *>("opt-rememberWindow");
+            auto *title=dialog.findChild<QCheckBox *>("opt-titlePath");
+            auto *nav=dialog.findChild<QListWidget *>("settingsNav");
+            QVERIFY(automatic && preview && verify && start && geometry && title && nav);
+            QVERIFY(automatic->isVisible() && preview->isVisible() && !start->isVisible());
+            QVERIFY(!automatic->isChecked() && !preview->isChecked() && verify->isChecked());
+            QVERIFY(preview->isEnabled());
+            automatic->click();
+            preview->click();
+            nav->setCurrentRow(7);
+            QVERIFY(start->isVisible() && start->isChecked());
+            QVERIFY(geometry->isVisible() && geometry->isChecked());
+            QVERIFY(title->isVisible() && title->isChecked());
+            start->click();
+            QTest::keyClick(&dialog,Qt::Key_Escape);
+            QVERIFY(!dialog.isVisible());
+            QCOMPARE(dialog.result(),int(QDialog::Rejected));
+            QVERIFY(!prefs.get("checkUpdates").isValid() && !prefs.get("previewUpdates").isValid());
+            QVERIFY(prefs.enabled("showStart",true));
+        }
+        {
+            Options prefs(file);
+            SettingsDialog dialog(window.get(),prefs,0);
+            dialog.show();
+            dialog.findChild<QCheckBox *>("opt-checkUpdates")->click();
+            dialog.findChild<QCheckBox *>("opt-previewUpdates")->click();
+            dialog.findChild<QListWidget *>("settingsNav")->setCurrentRow(7);
+            dialog.findChild<QCheckBox *>("opt-showStart")->click();
+            dialog.findChild<QPushButton *>("settingsOk")->click();
+            QCOMPARE(dialog.result(),int(QDialog::Accepted));
+        }
+        QSettings saved(file,QSettings::IniFormat);
+        QVERIFY(saved.value("checkUpdates").toBool() && saved.value("previewUpdates").toBool());
+        QVERIFY(!saved.value("showStart",true).toBool() && saved.value("testEdit").toBool());
+        Options prefs(file);
+        SettingsDialog dialog(window.get(),prefs,0);
+        dialog.show();
+        auto *automatic=dialog.findChild<QCheckBox *>("opt-checkUpdates");
+        auto *preview=dialog.findChild<QCheckBox *>("opt-previewUpdates");
+        QVERIFY(automatic->isChecked() && preview->isChecked());
+        automatic->click();
+        QVERIFY(preview->isEnabled() && preview->isChecked());
+        dialog.findChild<QPushButton *>("settingsOk")->click();
+        saved.sync();
+        QVERIFY(!saved.value("checkUpdates",true).toBool() && saved.value("previewUpdates").toBool());
     }
     void createAndBrowse() {
         const auto target=temp.filePath("示例.zip");

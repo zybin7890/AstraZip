@@ -143,10 +143,12 @@ void SettingsDialog::initialize() {
     check("grid","显示网格线");
     check("fullRow","整行选择",true);
     check("oneClick","单击打开项目");
-    section("启动设置");
-    check("showStart","启动时显示“开始画面”",true);
-    check("rememberWindow","记住窗口大小和位置",true);
-    check("titlePath","在标题栏显示完整路径",true);
+    section("更新设置");
+    check("checkUpdates","发现最新版本时通知我")->setToolTip(
+        "启用后，启动时每天最多检查一次 AstraZip 的 GitHub 发布页。仅通知，不会自动下载。");
+    layout->addSpacing(8);
+    check("previewUpdates","包含测试版本")->setToolTip(
+        "检查更新时也查找预发布版本。关闭自动通知后，仍可在“帮助”菜单手动检查。");
     page("扩展名关联");
 #ifdef Q_OS_WIN
     description("在 Windows 的默认应用设置中选择需要关联的格式。在“上下文菜单”页可启用套件的文件管理器集成。");
@@ -328,6 +330,10 @@ void SettingsDialog::initialize() {
         to.sync();
         if(to.status()!=QSettings::NoError)report(this,"导出设置","未能写入文件。");
     });
+    section("启动设置");
+    check("showStart","启动时显示“开始画面”",true);
+    check("rememberWindow","记住窗口大小和位置",true);
+    check("titlePath","在标题栏显示完整路径",true);
 }
 void SettingsDialog::accept() {
     auto *path=findChild<QLineEdit *>("opt-packDirectory");

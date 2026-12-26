@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.8.1',
+    [string]$Version='1.9.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -26,7 +26,7 @@ function Copy-BundleFile([string]$source, [string]$folder='') {
 }
 Copy-BundleFile "$Build\$kind\$App.exe"
 $modules=@('Core','Gui','Widgets','Svg')
-if ($kind -ne 'zip') { $modules+='Network' }
+$modules+='Network'
 if ($kind -eq 'view') { $modules+='PrintSupport' }
 foreach($m in $modules) { Copy-BundleFile "$Qt\bin\Qt6$m.dll" }
 $compiler=Split-Path -Parent (Get-Command g++.exe -CommandType Application |Select-Object -First 1).Source
@@ -72,10 +72,8 @@ if ($kind -eq 'view') {
     }
 }
 foreach ($f in $formats) { Copy-BundleFile "$Qt\plugins\imageformats\$f.dll" 'imageformats' }
-if ($kind -ne 'zip') {
-    Copy-BundleFile "$Qt\plugins\networkinformation\qnetworklistmanager.dll" 'networkinformation'
-    Copy-BundleFile "$Qt\plugins\tls\qschannelbackend.dll" 'tls'
-}
+Copy-BundleFile "$Qt\plugins\networkinformation\qnetworklistmanager.dll" 'networkinformation'
+Copy-BundleFile "$Qt\plugins\tls\qschannelbackend.dll" 'tls'
 if ($kind -ne 'lyrics') {
     foreach ($f in '7z.exe','7z.dll') { Copy-BundleFile "$SevenZip\$f" }
     if ($App -eq 'AstraZip') {

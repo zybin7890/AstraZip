@@ -54,4 +54,8 @@ Filename: "{app}\{#App}.exe"; Description: "{cm:LaunchProgram,{#App}}"; Flags: n
 #if App != "AstraLyrics"
 [UninstallRun]
 Filename: "{app}\{#App}.exe"; Parameters: "--remove-shell"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveOwnedShell"
+#if App == "AstraZip"
+Filename: "{app}\AstraZipThumbnailSetup.exe"; Parameters: "--disable .zip"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveOwnedZipThumbnails"
+Filename: "{app}\AstraZipThumbnailSetup.exe"; Parameters: "--disable .cbz"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveOwnedCbzThumbnails"
+#endif
 #endif

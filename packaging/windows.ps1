@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.3.0',
+    [string]$Version='1.4.0',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -40,12 +40,16 @@ $formats=@('qgif','qjpeg','qico','qwebp','qsvg')
 if ($kind -eq 'view') {
     $formats+=@('qtiff','qtga','qicns','qwbmp')
     Copy-BundleFile "$Build\imageformats\AstraImageFormats.dll" 'imageformats'
-    foreach ($codec in @{pro='AstraPhotoFormats';exr='AstraExr'}.GetEnumerator()) {
+    foreach ($codec in @{pro='AstraPhotoFormats';exr='AstraExr';bpg='AstraBpg'}.GetEnumerator()) {
         $file=Join-Path "$Build\imageformats" ($codec.Value+'.dll')
         if(Test-Path -LiteralPath $file) {
             Copy-BundleFile $file 'imageformats'
             [IO.Directory]::CreateDirectory("$stage\licenses")|Out-Null
             Copy-Item -LiteralPath "$root\codecs\$($codec.Key)\licenses" -Destination "$stage\licenses\$($codec.Value)" -Recurse
+            if($codec.Key -eq 'bpg') {
+                Copy-BundleFile "$Build\libde265.dll"
+                Copy-BundleFile "$root\codecs\bpg\build-libde265.ps1" 'licenses\AstraBpg'
+            }
         }
     }
 }
@@ -56,7 +60,11 @@ if ($kind -ne 'zip') {
 }
 if ($kind -ne 'lyrics') {
     foreach ($f in '7z.exe','7z.dll') { Copy-BundleFile "$SevenZip\$f" }
-    if ($App -eq 'AstraZip') { Copy-BundleFile "$SevenZip\7z.sfx" }
+    if ($App -eq 'AstraZip') {
+        Copy-BundleFile "$SevenZip\7z.sfx"
+        Copy-BundleFile "$Build\zip\AstraZipThumbnail.dll"
+        Copy-BundleFile "$Build\zip\AstraZipThumbnailSetup.exe"
+    }
     Copy-BundleFile "$SevenZip\License.txt" 'licenses\7-Zip'
 }
 Copy-BundleFile "$Qt\translations\qtbase_zh_CN.qm" 'translations'
@@ -64,7 +72,7 @@ Copy-BundleFile "$Qt\translations\qtbase_zh_CN.qm" 'translations'
 Copy-BundleFile "$root\LICENSE"
 Copy-BundleFile "$root\THIRD_PARTY.md"
 Get-ChildItem -LiteralPath "$root\licenses" -File | Where-Object {
-    ($_.Name -ne 'zlib.txt' -or $kind -eq 'view') -and
+    ($_.Name -ne 'zlib.txt' -or $kind -in 'view','zip') -and
     ($_.Name -ne 'LGPL-2.1.txt' -or $kind -ne 'lyrics')
 } | ForEach-Object { Copy-BundleFile $_.FullName 'licenses' }
 if ($kind -eq 'lyrics') {Copy-BundleFile "$root\lyrics\art\Lucide.txt" 'licenses'}

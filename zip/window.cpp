@@ -61,10 +61,14 @@ QString nativeViewer() {
 bool pictureFile(const QString &file) {
     return QStringLiteral(" png jpg jpeg webp bmp tif tiff heic avif gif ico jxl ").contains(" "+QFileInfo(file).suffix().toLower()+" ");
 }
+bool isDocument(const QString &file) {
+    static const QStringList types{"pdf","txt","csv","docx","xlsx","pptx","md","rtf"};
+    return types.contains(QFileInfo(file).suffix(),Qt::CaseInsensitive);
+}
 bool canOpenExternally(const QString &file) {
     // Never dispatch arbitrary archive members as commands. External viewing
     // is opt-in and restricted to ordinary document, picture and media formats.
-    return pictureFile(file) || QStringLiteral(" pdf txt csv docx xlsx pptx md rtf wav mp3 flac ogg mp4 mkv avi mov ")
+    return isDocument(file) || pictureFile(file) || QStringLiteral(" wav mp3 flac ogg mp4 mkv avi mov ")
         .contains(" "+QFileInfo(file).suffix().toLower()+" ");
 }
 }
@@ -230,7 +234,7 @@ void Window::buildUi() {
     command(help,"about","关于 AstraZip(&A)","F1",[this]{
         showInfo(this,"关于 AstraZip","AstraZip  "+QCoreApplication::applicationVersion()+
             "\n\n压缩文件管理器\n"
-            "内置 ZIP、ALZ、EGG 读取器，使用 libdeflate 1.27 和 7-Zip 解码。\n"
+            "内置 ZIP、ALZ、EGG、ASAR、UUEncode 读取器，使用 libdeflate 1.27 和 7-Zip 解码。\n"
             "使用 Qt "+QString::fromLatin1(qVersion())+" 构建。\n\n"
             "编解码器位置\n"+native(Engine::executable()));
     });
@@ -357,7 +361,7 @@ void Window::updateSummary() {
     }
     summary->setText(message);
     summary->setToolTip("格式  "+archive.format.toUpper()+"\n原始大小  "+formatSize(archive.unpacked)+
-        (archive.encrypted?"\n已加密":"")+"\n"+(archive.alzip?"AstraZip":archive.nativeZip?"libdeflate":"7-Zip"));
+        (archive.encrypted?"\n已加密":"")+"\n"+((archive.alzip || archive.extra)?"AstraZip":archive.nativeZip?"libdeflate":"7-Zip"));
 }
 void Window::changeView(int mode) {prefs.set("view",mode);nav->setView(mode);}
 void Window::updateHistory() {
@@ -731,6 +735,7 @@ void Window::activate(const QString &path,bool edit,bool external) {
         return;
     }
     const int viewer=pictureFile(path)?prefs.number("viewer"):0;
+    if (external && isDocument(path)) {editDocument(entry);return;}
     if(external || (!edit && viewer)) {
         if(!canOpenExternally(path)) {report(this,"打开文件","请解压后在文件管理器中检查这个文件。");return;}
         if(prefs.enabled("confirmExternal",true) &&

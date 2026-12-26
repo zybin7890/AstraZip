@@ -84,7 +84,8 @@ int main() {
     auto unload = reinterpret_cast<decltype(&DllCanUnloadNow)>(GetProcAddress(lib, "DllCanUnloadNow"));
     REQUIRE(factory && unload && unload() == S_OK);
     const Paths archives{dir / L"中文 & 100%.ZIP", dir / L"月 🐱.7z"};
-    const Paths pictures{dir / L"预 览.png", dir / L"另一张.JPG"};
+    const Paths pictures{dir / L"预 览.png", dir / L"另一张.JPG",
+                         dir / L"1.jxr", dir / L"2.wdp", dir / L"3.HDP", dir / L"4.dds"};
     const Paths mixed{dir / L"目录.zip", pictures[0], archives[1]};
     fs::create_directory(mixed[0]);
     for (auto &p : archives) std::ofstream(p).close();

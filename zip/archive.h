@@ -31,6 +31,7 @@ struct Entry {
 };
 
 struct AlzipIndex;
+struct ExtraIndex;
 struct Archive {
     QString path, format, comment, method;
     qint64 size = 0, unpacked = 0;
@@ -41,6 +42,7 @@ struct Archive {
     QHash<QString, int> index;
     QHash<QString, QList<int>> children;
     std::shared_ptr<const AlzipIndex> alzip;
+    std::shared_ptr<const ExtraIndex> extra;
     // Compressed tar uses the inner archive for browsing and extraction.
     std::shared_ptr<QTemporaryDir> cache;
     QString inner;
@@ -63,6 +65,7 @@ struct Unpack {
 struct Unpacked {
     int written = 0, skipped = 0, renamed = 0;
     QStringList roots;
+    int streamedDeflate = 0;
 };
 struct Pack {
     QString path;
@@ -113,7 +116,8 @@ public:
     Unpacked extract(const Archive &archive, const Unpack &opts, const QString &password = {});
     QString create(const Pack &opts);
     QString convert(const Archive &archive, Pack opts, const QString &password = {});
-    void edit(const Archive &archive, const Edit &change);
+    void edit(const Archive &archive, const Edit &change,
+              const std::function<void(const Archive &)> &beforeCommit = {});
     Digest hash(const QString &file);
     RepairReport repair(const QString &source, const QString &destination);
     QString scan(const Archive &archive, const QString &password = {});
@@ -132,6 +136,7 @@ private:
 };
 
 namespace detail {
+QStringList splitZip(const QString &source,const QString &base,qint64 limit,const Engine &engine);
 QString externalSource(const Archive &archive, std::unique_ptr<QTemporaryDir> &scratch);
 void indexEntries(Archive &archive);
 void unchanged(const Archive &archive);
@@ -148,10 +153,13 @@ void verifyZipPayload(QByteArrayView payload, bool deflated, qint64 size, quint3
 bool readAlzip(Archive &archive, const Engine &engine);
 QByteArray processAlzip(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
                         const QString &stage = {}, bool preview = false);
+bool readExtra(Archive &archive, const Engine &engine);
+QByteArray processExtra(const Archive &archive, const Engine &engine, const QList<int> &selection = {},
+                        const QString &stage = {}, bool preview = false);
 bool readZip(Archive &archive, const Engine &engine);
 QByteArray readMember(const Archive &archive, const Entry &entry);
 void setComment(const QString &path, const QString &text);
-void unpackZip(const Archive &archive, const QList<int> &indices, const QString &destination,
+int unpackZip(const Archive &archive, const QList<int> &indices, const QString &destination,
                const Engine &engine);
 QStringList readFlags(int codepage);
 void markOrigin(const Archive &archive, const QList<int> &indices, const QString &stage);

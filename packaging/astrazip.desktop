@@ -13,7 +13,7 @@ Terminal=false
 Categories=Utility;Archiving;Compression;Qt;
 Keywords=archive;extract;zip;7z;rar;tar;
 Keywords[zh_CN]=压缩;解压;归档;zip;7z;rar;tar;
-MimeType=application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/vnd.ms-cab-compressed;
+MimeType=application/zip;application/x-asar;text/x-uuencode;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/zstd;application/x-zstd-compressed-tar;application/vnd.ms-cab-compressed;
 Actions=NewArchive;
 
 [Desktop Action NewArchive]

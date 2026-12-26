@@ -53,6 +53,7 @@ class Window final : public QMainWindow {
     void runArchiveCommand(QString mode);
     void fileMenu(QPoint point);
     void activate(const QString &path,bool edit=false,bool external=false);
+    void editDocument(const Entry &entry);
     void showSettings(int page=0);
     void customize();
     void editComment();

@@ -59,10 +59,10 @@ bool matches(Kind kind, PCWSTR path, bool directory) {
     if (kind == Root || kind >= Pack) return true;
     if (directory) return kind == View;
     constexpr std::wstring_view archives =
-        L" zip 7z rar alz egg zipx tar gz tgz bz2 tbz tbz2 xz txz zst tzst lzma lzh arj cab "
+        L" zip 7z rar alz egg asar uue uu z01 zipx tar gz tgz bz2 tbz tbz2 xz txz zst tzst lzma lzh arj cab "
         L"001 iso wim esd dmg vhd vhdx vdi jar apk epub cbz cbr deb rpm xar cpio ar ";
     constexpr std::wstring_view images =
-        L" bmp gif jpg jpeg jpe jfif png apng webp tif tiff ico svg svgz avif heic heif "
+        L" bmp gif jpg jpeg jpe jfif png apng webp tif tiff ico svg svgz avif heic heif jxr wdp hdp dds bpg "
         L"psd psb clip tga pbm pgm ppm xbm xpm avifs qoi jxl jp2 j2k jpc j2c pcx exr "
         L"dng cr2 cr3 arw nef zip cbz 7z cb7 rar cbr tar cbt ";
     auto ext = PathFindExtensionW(path);

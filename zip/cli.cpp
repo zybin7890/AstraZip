@@ -119,7 +119,7 @@ int commandLine(const QStringList &args) {
                    ((op == "--test" || op == "--list") && rest.size() == 1)) {
             if (op == "--extract-to") options.destination = rest.takeFirst();
             const auto a = engine.open(rest.takeFirst(), password);
-            out["engine"] = a.alzip ? "AstraZip" : a.nativeZip && op != "--test" ? "libdeflate" : "7z";
+            out["engine"] = (a.alzip || a.extra) ? "AstraZip" : a.nativeZip && op != "--test" ? "libdeflate" : "7z";
             out["format"] = a.format;
             out["files"] = a.files;
             out["bytes"] = a.unpacked;
@@ -127,6 +127,10 @@ int commandLine(const QStringList &args) {
             if (op == "--extract-to") {
                 options.selection = rest;
                 const auto info = engine.extract(a, options, password);
+                if(info.streamedDeflate) {
+                    out["engine"]=info.streamedDeflate==info.written+info.skipped?"zlib":"libdeflate+zlib";
+                    out["streamedDeflate"]=info.streamedDeflate;
+                }
                 out["files"] = info.written;
                 out["skipped"] = info.skipped;
                 out["renamed"] = info.renamed;

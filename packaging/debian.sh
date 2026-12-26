@@ -7,7 +7,7 @@ umask 022
 
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 output=${1:-"$src/dist"}
-version=1.3.0
+version=1.4.0
 name=astrazip
 arch=$(dpkg --print-architecture)
 [[ $arch == amd64 ]] || { echo "This package targets amd64." >&2; exit 1; }
@@ -61,7 +61,7 @@ mkdir -p "$doc" "$pkg/DEBIAN" debian
     printf '%s\n\n' 'https://github.com/ebiggers/libdeflate/tree/v1.27'
     cat "$src/zip/third_party/libdeflate/COPYING"
     printf '\n\nQt 6 and 7-Zip are provided by Debian packages.\n'
-    printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright and /usr/share/doc/7zip/copyright.'
+    printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright, /usr/share/doc/zlib1g/copyright and /usr/share/doc/7zip/copyright.'
 } > "$doc/copyright"
 cat > "$doc/README.Debian" <<'NOTES'
 AstraZip uses the system 7zip package. Debian's DFSG build excludes

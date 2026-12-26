@@ -1,5 +1,8 @@
 #include "dialogs.h"
 #include "jobs.h"
+#ifdef ASTRA_ZIP_THUMBNAILS
+#include "../shell/thumbnail/integration.h"
+#endif
 
 #include <QApplication>
 #include <QCheckBox>
@@ -151,6 +154,45 @@ void SettingsDialog::initialize() {
 #else
     description("可在文件管理器的“打开方式”中按文件类型设置 AstraZip 为默认应用。");
 #endif
+#ifdef ASTRA_ZIP_THUMBNAILS
+    section("资源管理器缩略图");
+    description("在资源管理器中显示压缩包内的图片封面。仅对当前用户生效，不更改默认打开方式。");
+    struct CoverOption {
+        AstraThumbnail::Format format;
+        QString name;
+        QCheckBox *box;
+        AstraThumbnail::State initial;
+    };
+    QList<CoverOption> covers;
+    for (auto format : {AstraThumbnail::Format::Zip,AstraThumbnail::Format::Cbz}) {
+        using AstraThumbnail::State;
+        const QString name=format==AstraThumbnail::Format::Zip ? "ZIP" : "CBZ";
+        const auto initial=AstraThumbnail::state(format);
+        auto *box=new QCheckBox("显示 "+name+" 封面");
+        box->setObjectName("opt-thumbnail-"+name.toLower());
+        box->setChecked(initial==State::Owned);
+        box->setEnabled(initial==State::Owned || initial==State::Off);
+        control("."+name.toLower(),box);
+        if(initial==State::Conflict)description(name+" 缩略图已由其他程序或安装目录管理，无法替换。");
+        if(initial==State::Unavailable)description(name+" 缩略图组件不可用，请检查安装文件。");
+        covers.append({format,name,box,initial});
+    }
+    changes.append([this,covers]{
+        using namespace AstraThumbnail;
+        QStringList messages;
+        for(const auto &item:covers) {
+            const bool enable=item.box->isChecked();
+            if(!item.box->isEnabled() || enable==(item.initial==State::Owned))continue;
+            const auto result=AstraThumbnail::setEnabled(item.format,enable);
+            if(result==Result::Conflict)
+                messages << item.name+" 缩略图注册已更改，未覆盖其他程序的设置。";
+            else if(result==Result::Failed)
+                messages << item.name+" 封面设置未能完成，请检查安装文件和注册表权限。";
+            else messages << item.name+(enable ? " 封面已启用。" : " 封面已关闭。");
+        }
+        if(!messages.isEmpty())showInfo(this,"资源管理器缩略图",messages.join('\n'));
+    });
+#endif
     page("上下文菜单");
 #ifdef ASTRA_HAS_SHELL
     description("启用后，可在当前用户的文件管理器中使用 Astra 套件的打开、压缩和解压命令。");
@@ -257,7 +299,7 @@ void SettingsDialog::initialize() {
 #else
     check("scanFirst","解压到目标文件夹前使用 ClamAV 扫描文件");
 #endif
-    check("confirmExternal","使用外部程序打开压缩包内文件前询问",true);
+    check("confirmExternal","使用外部程序查看图片或媒体前询问（打开文档始终询问）",true);
     description("不会自动执行归档内的程序。带有越界路径、符号链接、重复名称或目录冲突的归档会被拒绝。");
     page("高级设置");
     auto *history=check("history","显示最近文件历史记录",true);

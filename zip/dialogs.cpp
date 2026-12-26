@@ -306,6 +306,8 @@ void PackDialog::updateName(bool keepStem) {
     levels->setToolTip(canPassword || fmt=="tar" ? "" : "流式压缩最低使用快速压缩等级。");
     password->setEnabled(canPassword);
     volumes->setEnabled(canPassword && fmt!="exe");
+    volumes->setToolTip(fmt=="zip"?"按 .z01、.z02、.zip 分卷。请将所有分卷放在一起，打开最后的 .zip。":
+                         "按 .001、.002 分卷。请将所有分卷放在一起，打开第一卷。");
     if (fmt=="exe") volumes->setCurrentIndex(0);
     format->setToolTip(fmt=="exe"?"使用标准 7-Zip 自解压窗口。接收方可在 Windows 上选择目录，无需安装解压程序。":"");
     levels->setEnabled(fmt!="tar");
@@ -395,6 +397,7 @@ void PackDialog::accept() {
         qint64 n=match.captured(1).toLongLong();
         if (!match.hasMatch() || n<1 || n>1048576) {report(this,windowTitle(),"请输入有效分卷大小，如 100 MB。");return;}
         settings.volumeMiB=int(n)*(match.captured(2)=="G"?1024:1);
+        if (settings.format=="zip" && settings.volumeMiB>4096) {report(this,windowTitle(),"每卷 ZIP 最大为 4 GiB 减 1 字节。");return;}
         if (canonicalFormat(settings.format)=="zip" && !settings.comment.isEmpty()) {report(this,windowTitle(),"添加注释时请关闭分卷。");return;}
     }
     settings.inputs.clear();

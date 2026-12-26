@@ -21,8 +21,8 @@
 namespace az {
 namespace {
 const QStringList extensions{"zip", "7z", "rar", "alz", "egg", "zipx", "tar", "gz", "tgz", "bz2", "tbz", "tbz2",
-    "xz", "txz", "zst", "tzst", "lzma", "lzh", "arj", "cab", "001", "iso", "wim", "esd", "dmg",
-    "vhd", "vhdx", "vdi", "jar", "apk", "epub", "cbz", "cbr", "deb", "rpm", "xar", "cpio", "ar"};
+    "xz", "txz", "zst", "tzst", "lzma", "lzh", "arj", "cab", "001", "z01", "iso", "wim", "esd", "dmg",
+    "vhd", "vhdx", "vdi", "jar", "apk", "epub", "cbz", "cbr", "deb", "rpm", "xar", "cpio", "ar", "asar", "uue", "uu"};
 QString fullPath(const QString &s) { return QDir::cleanPath(QFileInfo(s).absoluteFilePath()); }
 bool equivalent(const QString &a, const QString &b) {
 #ifdef Q_OS_WIN
@@ -355,7 +355,8 @@ Archive Engine::list(const QString &file, const QString &password, int codepage)
     a.size = fi.size();
     a.modified = fi.lastModified();
     a.codepage = codepage;
-    if ((!forceExternal && !codepage && detail::readZip(a, *this)) || detail::readAlzip(a,*this)) {
+    if ((!forceExternal && !codepage && detail::readZip(a, *this)) ||
+        detail::readAlzip(a,*this) || detail::readExtra(a,*this)) {
         detail::indexEntries(a);
         return a;
     }
@@ -483,8 +484,9 @@ Archive Engine::open(const QString &file, const QString &password, int codepage)
 void Engine::test(const Archive &a, const QString &password) {
     detail::unchanged(a);
     notify("正在测试压缩包");
-    if (a.alzip) {
-        detail::processAlzip(a, *this);
+    if (a.alzip || a.extra) {
+        if (a.extra) detail::processExtra(a, *this);
+        else detail::processAlzip(a, *this);
         detail::unchanged(a);
         return;
     }
@@ -503,6 +505,7 @@ QByteArray Engine::preview(const Archive &a, const QString &member, const QStrin
     notify("正在读取 " + e.name());
     if (a.nativeZip) return detail::readMember(a, e);
     if (a.alzip) return detail::processAlzip(a, *this, {a.index.value(member)}, {}, true);
+    if (a.extra) return detail::processExtra(a, *this, {a.index.value(member)}, {}, true);
     auto args = QStringList{"x", "-so", "-bso2", "-bse2"} + detail::readFlags(a.codepage);
     std::unique_ptr<QTemporaryDir> scratch;
     args << "--" << detail::externalSource(a,scratch) << QDir::toNativeSeparators(member);
@@ -560,6 +563,10 @@ QString Engine::create(const Pack &s) {
     const auto output = fullPath(s.path);
     const QFileInfo dst(output);
     const bool split = s.volumeMiB > 0;
+    const bool zipParts = split && s.format=="zip";
+    if(zipParts && dst.suffix().compare("zip",Qt::CaseInsensitive)!=0)
+        throw Error{"ZIP 分卷的最后一卷需要使用 .zip 扩展名。"};
+    if(zipParts && s.volumeMiB>4096)throw Error{"每卷 ZIP 最大为 4 GiB 减 1 字节。"};
     const bool selfExtracting=s.format=="exe";
     if (selfExtracting && split) throw Error{"自解压文件不支持分卷，请改用 7Z。"};
     if (selfExtracting && dst.suffix().compare("exe",Qt::CaseInsensitive)!=0)
@@ -608,7 +615,7 @@ QString Engine::create(const Pack &s) {
         if (first == "zip") args << "-mem=AES256";
         else if (s.hideNames) args << "-mhe=on";
     }
-    if (split) args << "-v" + QString::number(s.volumeMiB) + "m";
+    if (split && !zipParts) args << "-v" + QString::number(s.volumeMiB) + "m";
     args << part << "@" + listFile;
     notify("正在压缩 " + dst.fileName());
     command(args, s.password);
@@ -619,6 +626,37 @@ QString Engine::create(const Pack &s) {
         notify("正在压缩 TAR 数据");
         command({"a", QString("-t") + t, "-mx=" + QString::number(std::max(1, s.level)), "-sse",
                  "-mmt=on", "--", complete, part});
+    }
+    if(zipParts) {
+        notify("正在整理 ZIP 分卷");
+        const qint64 limit=std::min<qint64>(qint64(s.volumeMiB)*1024*1024,UINT32_MAX);
+        const auto files=detail::splitZip(complete,temp.filePath("part"),limit,*this);
+        if(s.verify) {
+            notify("正在验证 ZIP 分卷");
+            command({"t","-mmt=on","--",files.last()},s.password);
+        }
+        QStringList destinations;
+        for(int i=0;i<files.size();++i) {
+            auto dest=i==files.size()-1?output:output.chopped(3)+QFileInfo(files[i]).suffix();
+            const QFileInfo target(dest);
+            if(target.exists()||detail::linked(target))throw Error{"分卷文件已存在，请更换文件名。",dest};
+            destinations<<dest;
+        }
+        notify("正在保存 ZIP 分卷",100);
+        int moved=0;
+        try {
+            for(;moved<files.size();++moved) {
+                check();
+                publish(files[moved],destinations[moved],false);
+            }
+        } catch(...) {
+            while(moved>0) {
+                --moved;
+                QFile::rename(destinations[moved],files[moved]);
+            }
+            throw;
+        }
+        return output;
     }
     if (s.verify) {
         notify("正在验证新压缩包");
@@ -668,7 +706,8 @@ void Engine::copyFile(const QString &src, const QString &dst) {
     if (!to.flush()) throw Error{"无法写入临时副本。", dst};
 }
 
-void Engine::edit(const Archive &a, const Edit &op) {
+void Engine::edit(const Archive &a, const Edit &op,
+                  const std::function<void(const Archive &)> &beforeCommit) {
     detail::unchanged(a);
     if (!a.editable()) throw Error{"当前压缩包为只读。请另存为未加密的 ZIP、7Z 或 TAR。"};
     notify("正在准备修改副本");
@@ -745,7 +784,8 @@ void Engine::edit(const Archive &a, const Edit &op) {
     else command(args, {}, cwd);
     notify("正在校验修改结果");
     if (verifyChanges) command({"t", "--", copy});
-    list(copy, {}, 0);
+    const auto candidate = list(copy, {}, 0);
+    if (beforeCommit) beforeCommit(candidate);
     detail::unchanged(a);
     if (copyZone) detail::copyOrigin(a.path,copy);
     notify("正在保存修改", 100);

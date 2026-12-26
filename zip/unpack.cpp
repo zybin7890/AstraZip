@@ -187,9 +187,15 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
         throw Error{"可用空间不足。", "需要 " + formatSize(bytes) + "，可用 " + formatSize(disk.bytesAvailable())};
     QTemporaryDir stage(QDir(parent).filePath(".astrazip-XXXXXX"));
     if (!stage.isValid()) throw Error{"无法在目标磁盘创建临时目录。", stage.errorString()};
+    int streamed=0;
     if (a.nativeZip) {
         notify("正在并行解压 ZIP");
-        detail::unpackZip(a, indices, stage.path(), *this);
+        streamed=detail::unpackZip(a, indices, stage.path(), *this);
+    } else if (a.extra) {
+        notify("正在解压 " + a.name());
+        detail::processExtra(a, *this, indices, stage.path());
+        notify("正在核对文件列表");
+        verifyTree(a, indices, stage.path(), *this);
     } else if (a.alzip) {
         notify("正在解压 " + a.name());
         detail::processAlzip(a, *this, indices, stage.path());
@@ -222,6 +228,8 @@ Unpacked Engine::extract(const Archive &a, const Unpack &opts, const QString &pa
     if (copyZone) detail::markOrigin(a, indices, stage.path());
     detail::unchanged(a);
     notify("正在保存到目标文件夹", 100);
-    return merge(a, opts, stage, target, roots.values(), files, *this);
+    auto result=merge(a, opts, stage, target, roots.values(), files, *this);
+    result.streamedDeflate=streamed;
+    return result;
 }
 } // namespace az

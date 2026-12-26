@@ -6,7 +6,9 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileSystemModel>
 #include <QMessageBox>
 #include <QRadioButton>
@@ -17,7 +19,9 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPointer>
+#include <QProcess>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTemporaryDir>
@@ -34,6 +38,8 @@ class InterfaceTest final : public QObject {
     QString pictures, sample, fixture;
     QByteArray original="Test data for AstraZip.\n";
     std::unique_ptr<Window> window;
+    QString externalFile;
+    Q_INVOKABLE void openFixture(QUrl url) {externalFile=url.toLocalFile();}
     void shot(QWidget *w,const QString &name) {
         if(pictures.isEmpty())return;
         QTest::qWait(180);
@@ -633,6 +639,228 @@ private slots:
         QVERIFY(!dialog.recycle&&!dialog.quit);
         QVERIFY(dialog.request.selection.isEmpty());
         QVERIFY(QFileInfo::exists(sample));
+    }
+    void externalEdit_data() {
+        QTest::addColumn<QString>("action");
+        for (auto mode:{"decline","unchanged","update","root-docx","repeat-7z","update-tar","save-as",
+                        "keep","close-at-save","sibling","conflict","read-only","existing"})
+            QTest::newRow(mode)<<QString::fromLatin1(mode);
+    }
+    void externalEdit() {
+        QFETCH(QString,action);
+        QTemporaryDir folder(temp.filePath("外部编辑-XXXXXX"));
+        QVERIFY(folder.isValid());
+        const bool office=action=="root-docx";
+        const bool replace=action=="update" || office || action=="repeat-7z" || action=="update-tar";
+        QString dir=folder.filePath("资料"), member=office?"编辑草稿.docx":"资料/编辑草稿.txt";
+        const auto target=folder.filePath("导出副本.txt");
+        QByteArray originalText="AstraZip fixture v1\n", updatedText="AstraZip fixture v2\n";
+        auto write=[](QString path,QByteArray bytes) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly|QIODevice::NewOnly) && f.write(bytes)==bytes.size();
+        };
+        auto read=[](QString path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};
+        };
+        QVERIFY(QDir().mkpath(dir));
+        if (office) {
+            // Create two tiny OOXML documents to exercise a ZIP inside a ZIP.
+            auto document=[&](QString version) {
+                const auto root=folder.filePath("office"+version);
+                if (!QDir().mkpath(root+"/_rels") || !QDir().mkpath(root+"/word") ||
+                    !write(root+"/[Content_Types].xml",
+                        "<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'>"
+                        "<Default Extension='rels'"
+                        " ContentType='application/vnd.openxmlformats-package.relationships+xml'/>"
+                        "<Override PartName='/word/document.xml' ContentType='application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'/></Types>") ||
+                    !write(root+"/_rels/.rels",
+                        "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'>"
+                        "<Relationship Id='rId1'"
+                        " Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument' Target='word/document.xml'/></Relationships>") ||
+                    !write(root+"/word/document.xml",
+                        "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body><w:p><w:r><w:t>"+
+                        version.toUtf8()+"</w:t></w:r></w:p></w:body></w:document>")) return QByteArray{};
+                Pack plan{root+".docx",{root}};
+                plan.skipRoot=true;
+                return read(Engine().create(plan));
+            };
+            try {originalText=document("初稿");updatedText=document("定稿");}
+            catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+            QVERIFY(!originalText.isEmpty() && !updatedText.isEmpty() && originalText!=updatedText);
+        }
+        QVERIFY(write(folder.filePath(member),originalText));
+        QVERIFY(write(dir+"/other.txt","intact"));
+        if (action=="existing") QVERIFY(write(target,"existing"));
+        const QString type=action=="repeat-7z"?"7z":action=="update-tar"?"tar":"zip";
+        Pack pack{folder.filePath("原件."+type),{dir},type};
+        if (office) pack.inputs<<folder.filePath(member);
+        if (type=="zip") pack.comment="source note";
+        QString path;
+        try {path=Engine().create(pack);}
+        catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+        if (action=="read-only") {
+            const auto alias=folder.filePath("只读.cbz");
+            QVERIFY(QFile::rename(path,alias));path=alias;
+        }
+        auto expected=read(path);
+        window->launch({"--browse",path});
+        auto *nav=window->findChild<Navigator *>();
+        nav->selectPath(member);
+        auto *open=window->findChild<QAction *>("act-external");
+        QVERIFY(open && open->isEnabled());
+
+        // Route file: URLs to this test only. Never invoke the desktop association.
+        externalFile.clear();
+        QDesktopServices::setUrlHandler("file",this,"openFixture");
+        const bool nativeDisabled=QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto cleanup=qScopeGuard([&]{
+            QDesktopServices::unsetUrlHandler("file");
+            QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs,nativeDisabled);
+            window->findChild<QAction *>("act-close")->trigger();
+            QDir dir=QFileInfo(externalFile).dir();
+            QDir root=dir;
+            if (externalFile.endsWith("/"+QFileInfo(member).fileName()) && dir.dirName().startsWith("AstraZip-edit-") &&
+                root.cdUp() && root.canonicalPath()==QDir(QDir::tempPath()).canonicalPath() &&
+                !QFileInfo(dir.absolutePath()).isSymLink() && (read(externalFile)==updatedText ||
+                    (action=="sibling" && read(externalFile)==originalText && read(dir.filePath("副稿.txt"))=="second copy")))
+                dir.removeRecursively();
+        });
+        bool prompt=false,session=false,kept=false,picked=false;
+        QString warning;
+        QTimer messages;
+        connect(&messages,&QTimer::timeout,this,[&]{
+            auto *w=QApplication::activeModalWidget();
+            if (!w || !w->isVisible())return;
+            if (auto *box=qobject_cast<QMessageBox*>(w)) {
+                if (box->windowTitle()=="打开外部文档") {
+                    prompt=true;
+                    QVERIFY(externalFile.isEmpty());
+                    if (action=="decline") {box->reject();return;}
+                    for (auto *b:box->buttons()) if (box->buttonRole(b)==QMessageBox::AcceptRole) {b->click();return;}
+                }
+                warning=box->text();box->reject();
+            } else if (auto *picker=qobject_cast<QFileDialog*>(w)) {
+                picker->selectFile(target);picked=true;
+                static_cast<QDialog*>(picker)->accept();
+            } else if (w->windowTitle()=="已保留文档副本") {
+                const auto expectedPath=action=="sibling"?QFileInfo(externalFile).absolutePath():externalFile;
+                kept=w->findChild<QLabel*>()->text().contains(QDir::toNativeSeparators(expectedPath));
+                w->close();
+            }
+        });
+        messages.start(10);
+        QTimer interact;
+        connect(&interact,&QTimer::timeout,this,[&]{
+            auto *d=QApplication::activeModalWidget();
+            if (!d || d->objectName()!="externalEdit" || !d->isVisible())return;
+            interact.stop();
+            const auto close=qScopeGuard([&]{if(d->isVisible())d->close();});
+            session=true;
+            QTRY_VERIFY_WITH_TIMEOUT(!externalFile.isEmpty(),2000);
+            QVERIFY(prompt);
+            QCOMPARE(read(externalFile),originalText);
+            auto *save=d->findChild<QPushButton*>("editSaveAs");
+            auto *update=d->findChild<QPushButton*>("editUpdate");
+            auto *cancel=d->findChild<QPushButton*>("editCancel");
+            auto *status=d->findChild<QLabel*>("editStatus");
+            QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(),3000);
+            QVERIFY(!update->isEnabled());
+            if (action=="unchanged") {cancel->click();return;}
+            if (action=="sibling") {
+                QVERIFY(write(QFileInfo(externalFile).dir().filePath("副稿.txt"),"second copy"));
+                cancel->click();
+                return;
+            }
+
+            QProcess editor;
+            auto env=QProcessEnvironment::systemEnvironment();
+            env.insert("ASTRAZIP_FIXTURE_PATH",externalFile);
+            if (office) {
+                env.insert("ASTRAZIP_OLD_DOCX",QString::fromLatin1(originalText.toBase64()));
+                env.insert("ASTRAZIP_NEW_DOCX",QString::fromLatin1(updatedText.toBase64()));
+            }
+            editor.setProcessEnvironment(env);
+            auto program=QCoreApplication::applicationDirPath()+"/zip_test_editor";
+#ifdef Q_OS_WIN
+            program+=".exe";
+#endif
+            const auto oldTime=QFileInfo(externalFile).lastModified();
+            editor.start(program);
+            QVERIFY(editor.waitForFinished(5000));
+            QCOMPARE(editor.exitCode(),0);
+            QCOMPARE(read(externalFile),updatedText);
+            QCOMPARE(QFileInfo(externalFile).lastModified(),oldTime);
+            if (action=="close-at-save") {cancel->click();return;}
+            QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已修改"),5000);
+            if (action=="repeat-7z") {
+                QFile restore(externalFile);
+                QVERIFY(restore.open(QIODevice::WriteOnly));
+                QCOMPARE(restore.write(originalText),originalText.size());
+                restore.close();
+                QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("等待"),5000);
+                QVERIFY(!update->isEnabled());
+                editor.start(program);
+                QVERIFY(editor.waitForFinished(5000));
+                QCOMPARE(editor.exitCode(),0);
+                QTRY_VERIFY_WITH_TIMEOUT(status->text().contains("已修改"),5000);
+            }
+            QCOMPARE(update->isEnabled(),action!="read-only");
+            QCOMPARE(read(path),expected);
+            if (action=="keep") {cancel->click();return;}
+            if (action=="conflict") {
+                // Another writer changed the archive, restoring its size and mtime.
+                const auto mtime=QFileInfo(path).lastModified();
+                QVERIFY(expected.endsWith("source note"));
+                expected.replace("source note","changed tag");
+                QFile changed(path);
+                QVERIFY(changed.open(QIODevice::ReadWrite));
+                QCOMPARE(changed.write(expected),expected.size());
+                QVERIFY(changed.flush());
+                QVERIFY(changed.setFileTime(mtime,QFileDevice::FileModificationTime));
+                changed.close();
+                QCOMPARE(QFileInfo(path).lastModified(),mtime);
+                update->click();
+                QVERIFY2(warning.contains("已被其他程序修改"),qPrintable(warning));
+                QTRY_VERIFY_WITH_TIMEOUT(save->isEnabled(),3000);
+                QVERIFY(!update->isEnabled());
+                shot(d,"external-conflict");
+            }
+            if (replace) {
+                if (action=="update" || office) shot(d,office?"external-docx":"external-edit");
+                update->click();
+                QVERIFY2(warning.isEmpty(),qPrintable(warning));
+            } else {
+                save->click();
+                QVERIFY(picked);
+                if (action=="existing") {
+                    QVERIFY2(warning.contains("尚不存在"),qPrintable(warning));
+                    cancel->click();
+                } else QVERIFY2(warning.isEmpty() || action=="conflict",qPrintable(warning));
+            }
+        });
+        interact.start(25);
+        open->trigger();
+        QVERIFY(prompt);
+        QCOMPARE(session,action!="decline");
+        QCOMPARE(kept,action=="keep" || action=="existing" || action=="close-at-save" || action=="sibling");
+        if (action=="sibling") {
+            QCOMPARE(read(externalFile),originalText);
+            QCOMPARE(read(QFileInfo(externalFile).dir().filePath("副稿.txt")),QByteArray("second copy"));
+        }
+        else if (kept) QCOMPARE(read(externalFile),updatedText);
+        else QVERIFY(!QFileInfo::exists(externalFile));
+        if (!replace) QCOMPARE(read(path),expected);
+        if (picked) QCOMPARE(read(target),action=="existing"?QByteArray("existing"):updatedText);
+        try {
+            Engine engine;
+            const auto a=engine.open(path);
+            engine.test(a);
+            QCOMPARE(engine.preview(a,member),replace?updatedText:originalText);
+            QCOMPARE(engine.preview(a,"资料/other.txt"),QByteArray("intact"));
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+        if (replace) QCOMPARE(nav->selection(),QStringList{member});
     }
     void cleanupTestCase(){window.reset();}
 };

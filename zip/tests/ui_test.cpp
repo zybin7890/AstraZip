@@ -611,6 +611,23 @@ private slots:
         QTest::keyClick(&session,Qt::Key_F3);
         QVERIFY(previewed);
     }
+    void keyboardAfterOpening() {
+        Window session(temp.filePath("keyboard.ini"));
+        session.show();
+        session.activateWindow();
+        QTRY_VERIFY(session.isActiveWindow());
+        session.launch({"--browse", sample});
+        auto *table=session.findChild<QTableView *>("fileTable");
+        QVERIFY(table && table->isVisible());
+        QCOMPARE(session.focusWidget(), static_cast<QWidget *>(table));
+        QTest::keyClick(session.focusWidget(),Qt::Key_Down);
+        QVERIFY(table->currentIndex().isValid());
+        QTest::keyClick(session.focusWidget(),Qt::Key_F6);
+        QTRY_VERIFY(!table->isVisible());
+        QTest::keyClick(session.focusWidget(),Qt::Key_F6);
+        QTRY_VERIFY(table->isVisible());
+        QCOMPARE(session.focusWidget(), static_cast<QWidget *>(table));
+    }
     void repairArchive() {
         const auto src=temp.filePath("尾部截断.zip"),out=temp.filePath("修复结果.zip");
         Pack plan;

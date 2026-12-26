@@ -470,6 +470,7 @@ void Navigator::setView(int type) {
         icons->setGridSize(type==1?QSize(200,23):largeIcons?QSize(136,120):QSize(100,81));
         pages->setCurrentWidget(icons);
     }
+    setFocusProxy(view());
     thumbRow=0;
     ++previewGeneration;
     QTimer::singleShot(0,this,&Navigator::nextThumb);

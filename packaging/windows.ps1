@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.8.0',
+    [string]$Version='1.8.1',
     [switch]$StageOnly
 )
 $ErrorActionPreference = 'Stop'

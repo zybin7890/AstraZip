@@ -23,10 +23,18 @@
 
 <img src="docs/repair.png" width="330" alt="修复结果提示已恢复和跳过的项目数">
 
+## 编辑 ZIPX 内的文件
+
+选中已有的文本，按 F3 编辑，按 Ctrl+S 写回。也可以在关联程序里修改文档，关闭后确认更新。遇到原包变化或校验失败时，请将修改另存。
+
+仅适用于使用默认编码、未加密、没有分卷的顶层 ZIPX，支持存储、Deflate、Deflate64、LZMA、BZip2 和 PPMd。暂不支持新增、删除或改名。
+
+<img src="docs/zipx-edit.png" width="520" alt="中文 ZIPX 文本编辑与保存">
+
 ## 分卷和文档编辑
 
 - **分卷 ZIP**　选好分卷大小后，将所有 .z01、.z02 等分卷和最后的 .zip 一起交给收件人。打开第一卷或最后的 .zip 即可解压。7Z、ZIPX 以及旧版 .zip.001 请选择 .001。
-- **编辑文档**　右键文件，选“使用关联的程序打开”。确认文件来源可信后，在外部程序中编辑临时副本。保存并关闭后，回到 AstraZip 选择更新压缩包或另存。只支持可编辑的顶层 ZIP、7Z、TAR。
+- **编辑文档**　右键文件，选“使用关联的程序打开”。确认文件来源可信后，在外部程序中编辑临时副本。保存并关闭后，回到 AstraZip 选择更新压缩包或另存。支持可编辑的顶层 ZIP、7Z、TAR 及下述 ZIPX。
 - **预览压缩包封面**　在 Windows 按 F5 打开“文件关联”，分别勾选 ZIP 或 CBZ 封面。缩略图来自包内的 PNG 或 JPEG。若已有其他程序提供封面，当前选项会变灰。详见[适用范围](shell/thumbnail/README.md)。
 - **其他格式**　可以查看和提取 ASAR 内嵌内容，以及 UUE、UU 文件。暂不支持 ASAR 外部目录和链接。
 
@@ -53,7 +61,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.5.0_amd64.deb
+sudo apt install ./astrazip_1.6.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

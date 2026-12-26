@@ -51,6 +51,7 @@ struct Archive {
     QString name() const;
     QString stem() const;
     bool editable() const;
+    bool canUpdateDocument(const Entry &item) const;
     QString extractTo(bool smart = true, bool folderForSingleFile = false) const;
     const Entry &entry(const QString &path) const;
 };
@@ -80,7 +81,7 @@ struct Pack {
     bool skipThumbs = false, utf8 = true, preserveNtfs = true, skipRoot = false;
 };
 struct Edit {
-    enum Mode { Add, Delete, Rename, Folder, Comment } mode;
+    enum Mode { Add, Delete, Rename, Folder, Comment, Document } mode;
     QStringList paths;
     QString target = {};
 };

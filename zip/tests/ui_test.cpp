@@ -15,6 +15,7 @@
 #include <QRadioButton>
 #include <QLineEdit>
 #include <QHeaderView>
+#include <QHelpEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenuBar>
@@ -24,11 +25,13 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolTip>
 #include <QTreeWidget>
 #include <QWindow>
 
@@ -630,6 +633,85 @@ private slots:
         QCOMPARE(dialog.plans.first().path,base+"/项目.7z");
         QVERIFY(!dialog.recycle);
     }
+    void extractTreePosition() {
+        const QString top=temp.filePath("解压树"), normal=top+"/01 目标";
+        const auto wide=top+"/02 "+QString(58,'W')+" 末段";
+        const auto deep=normal+QString("/x").repeated(26)+"/深层目标";
+        QVERIFY(QDir().mkpath(deep));
+        QVERIFY(QDir().mkpath(wide));
+        Options prefs(temp.filePath("tree.ini"));
+        prefs.set("rememberExtract",true);
+        prefs.set("destinations",QStringList{QDir::toNativeSeparators(normal),
+                  QDir::toNativeSeparators(deep),QDir::toNativeSeparators(wide)});
+        Archive a; a.path=sample;
+        ExtractDialog dialog(window.get(),prefs,a,{});
+        dialog.show();
+        dialog.activateWindow();
+        QTRY_VERIFY(dialog.isActiveWindow());
+        auto *tree=dialog.findChild<QTreeView *>("extractTree");
+        auto *dest=dialog.findChild<QComboBox *>("extractPath");
+        QVERIFY(tree && dest);
+        auto *bar=tree->horizontalScrollBar();
+        auto path=[&] {return tree->currentIndex().data(QFileSystemModel::FilePathRole).toString();};
+        auto visible=[&] {
+            const auto index=tree->currentIndex();
+            const auto rect=tree->visualRect(index);
+            return tree->viewport()->rect().contains(rect.left(),rect.center().y()) &&
+                   rect.left()+tree->sizeHintForIndex(index).width()<=tree->viewport()->width();
+        };
+        QTRY_COMPARE(path(),normal);
+        QTRY_VERIFY(bar->maximum()>0);
+        QTRY_VERIFY(visible());
+        shot(&dialog,"extract-tree");
+        QCOMPARE(bar->value(),0);
+        QVERIFY(visible());
+
+        dest->setFocus();
+        QTest::keyClick(dest,Qt::Key_Down);
+        QTRY_COMPARE(path(),deep);
+        QTRY_VERIFY(visible());
+        shot(&dialog,"extract-deep");
+        QVERIFY(bar->value()>0);
+        dialog.resize(dialog.minimumWidth(),dialog.height());
+        QTRY_VERIFY(visible());
+        shot(&dialog,"extract-narrow");
+        QCOMPARE(tree->currentIndex().data(Qt::ToolTipRole).toString(),QDir::toNativeSeparators(deep));
+        bar->triggerAction(QAbstractSlider::SliderToMinimum);
+        QCOMPARE(bar->value(),0);
+        tree->setFocus();
+        QTest::keyClick(tree,Qt::Key_Up);
+        QTRY_COMPARE(path(),QFileInfo(deep).absolutePath());
+        QTRY_VERIFY(visible());
+        QCOMPARE(dest->currentText(),QDir::toNativeSeparators(path()));
+        QTest::keyClick(tree,Qt::Key_Down);
+        QTRY_COMPARE(path(),deep);
+        QTRY_VERIFY(visible());
+        const auto parent=tree->currentIndex().parent();
+        const auto box=tree->visualRect(parent);
+        const QPoint point(box.left()+6,box.center().y());
+        QVERIFY(tree->viewport()->rect().contains(point));
+        QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,point);
+        QTRY_COMPARE(tree->currentIndex(),parent);
+        QCOMPARE(dest->currentText(),QDir::toNativeSeparators(path()));
+
+        dest->setFocus();
+        QTest::keyClick(dest,Qt::Key_Down);
+        QTRY_COMPARE(path(),wide);
+        shot(&dialog,"extract-wide");
+        const auto label=tree->visualRect(tree->currentIndex());
+        const QPoint tip(label.left()+24,label.center().y());
+        QVERIFY(label.left()>=0 && tree->viewport()->rect().contains(tip));
+        QHelpEvent help(QEvent::ToolTip,tip,tree->viewport()->mapToGlobal(tip));
+        QApplication::sendEvent(tree->viewport(),&help);
+        QCOMPARE(QToolTip::text(),QDir::toNativeSeparators(wide));
+        QToolTip::hideText();
+        QVERIFY(bar->value()<bar->maximum());
+        bar->triggerAction(QAbstractSlider::SliderToMaximum);
+        QCOMPARE(bar->value(),bar->maximum());
+        dialog.resize(dialog.width()+30,dialog.height());
+        QTRY_COMPARE(bar->value(),bar->maximum());
+        QVERIFY(bar->value()>0);
+    }
     void extractActions() {
         Options prefs(temp.filePath("extraction.ini"));
         Archive a;
@@ -678,9 +760,43 @@ private slots:
         QVERIFY(dialog.request.selection.isEmpty());
         QVERIFY(QFileInfo::exists(sample));
     }
+    void zipxPreviewEdit() {
+        const QString member="项目/资料/示例.txt";
+        const auto path=temp.filePath("中文 归档.ZiPx");
+        Engine engine;
+        try {
+            engine.create({path,{fixture},"zipx"});
+            window->launch({"--browse",path});
+            auto *nav=window->findChild<Navigator *>();
+            nav->selectPath(member);
+            for (auto key:{"add","rename","remove","commentEdit"})
+                QVERIFY(!window->findChild<QAction *>("act-"+QString(key))->isEnabled());
+            const QString content=QString("更新文档内容。").repeated(2000);
+            bool edited=false;
+            auto prompt=onModal([&]{
+                auto *dialog=modal("previewDialog");
+                if (!dialog)return;
+                auto *text=dialog->findChild<QPlainTextEdit *>("previewText");
+                QVERIFY(text && !text->isReadOnly());
+                text->selectAll();
+                text->insertPlainText(content);
+                edited=true;
+                QTest::keyClick(text,Qt::Key_S,Qt::ControlModifier);
+            });
+            window->activateWindow();
+            QTRY_VERIFY(window->isActiveWindow());
+            QTest::keyClick(window.get(),Qt::Key_F3);
+            QVERIFY(edited);
+            const auto saved=engine.open(path);
+            QCOMPARE(saved.format,QString("zip"));
+            QCOMPARE(engine.preview(saved,member),content.toUtf8());
+            QCOMPARE(nav->selection(),QStringList{member});
+            window->findChild<QAction *>("act-close")->trigger();
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
     void externalEdit_data() {
         QTest::addColumn<QString>("action");
-        for (auto mode:{"decline","unchanged","update","root-docx","repeat-7z","update-tar","save-as",
+        for (auto mode:{"decline","unchanged","update","root-docx","zipx-docx","update-zipx","zipx-conflict","repeat-7z","update-tar","save-as",
                         "keep","close-at-save","sibling","conflict","read-only","existing"})
             QTest::newRow(mode)<<QString::fromLatin1(mode);
     }
@@ -688,8 +804,10 @@ private slots:
         QFETCH(QString,action);
         QTemporaryDir folder(temp.filePath("外部编辑-XXXXXX"));
         QVERIFY(folder.isValid());
-        const bool office=action=="root-docx";
-        const bool replace=action=="update" || office || action=="repeat-7z" || action=="update-tar";
+        const bool office=action=="root-docx" || action=="zipx-docx";
+        const bool zipx=action=="zipx-docx" || action=="update-zipx" || action=="zipx-conflict";
+        const bool conflict=action=="conflict" || action=="zipx-conflict";
+        const bool replace=action=="update" || action=="update-zipx" || office || action=="repeat-7z" || action=="update-tar";
         QString dir=folder.filePath("资料"), member=office?"编辑草稿.docx":"资料/编辑草稿.txt";
         const auto target=folder.filePath("导出副本.txt");
         QByteArray originalText="AstraZip fixture v1\n", updatedText="AstraZip fixture v2\n";
@@ -730,10 +848,10 @@ private slots:
         QVERIFY(write(folder.filePath(member),originalText));
         QVERIFY(write(dir+"/other.txt","intact"));
         if (action=="existing") QVERIFY(write(target,"existing"));
-        const QString type=action=="repeat-7z"?"7z":action=="update-tar"?"tar":"zip";
+        const QString type=zipx?"zipx":action=="repeat-7z"?"7z":action=="update-tar"?"tar":"zip";
         Pack pack{folder.filePath("原件."+type),{dir},type};
         if (office) pack.inputs<<folder.filePath(member);
-        if (type=="zip") pack.comment="source note";
+        if (type=="zip" || zipx) pack.comment="source note";
         QString path;
         try {path=Engine().create(pack);}
         catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
@@ -847,7 +965,7 @@ private slots:
             QCOMPARE(update->isEnabled(),action!="read-only");
             QCOMPARE(read(path),expected);
             if (action=="keep") {cancel->click();return;}
-            if (action=="conflict") {
+            if (conflict) {
                 // Another writer changed the archive, restoring its size and mtime.
                 const auto mtime=QFileInfo(path).lastModified();
                 QVERIFY(expected.endsWith("source note"));
@@ -875,7 +993,7 @@ private slots:
                 if (action=="existing") {
                     QVERIFY2(warning.contains("尚不存在"),qPrintable(warning));
                     cancel->click();
-                } else QVERIFY2(warning.isEmpty() || action=="conflict",qPrintable(warning));
+                } else QVERIFY2(warning.isEmpty() || conflict,qPrintable(warning));
             }
         });
         interact.start(25);
@@ -895,6 +1013,11 @@ private slots:
             Engine engine;
             const auto a=engine.open(path);
             engine.test(a);
+            if (zipx) {
+                QVERIFY(path.endsWith(".zipx"));
+                QCOMPARE(a.format,QString("zip"));
+                QVERIFY(read(path).endsWith(conflict?"changed tag":"source note"));
+            }
             QCOMPARE(engine.preview(a,member),replace?updatedText:originalText);
             QCOMPARE(engine.preview(a,"资料/other.txt"),QByteArray("intact"));
         } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}

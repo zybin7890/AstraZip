@@ -131,8 +131,33 @@ QString Archive::stem() const {
     if (result.endsWith(".tar", Qt::CaseInsensitive)) result.chop(4);
     return validPath(result) ? result : QStringLiteral("解压文件");
 }
+namespace {
+bool standalone(const Archive &a) {
+    return !a.encrypted && !a.codepage && !a.cache && a.inner.isEmpty() && a.volumes==1 &&
+           !a.path.endsWith(".001");
+}
+
+// 7-Zip reports ZIP LZMA as LZMA:eos. Only pass known encoder names.
+QString zipxEncoder(const Entry &item) {
+    const auto method=item.method.section(':',0,0);
+    if (method=="Store") return "Copy";
+    for (const auto *name:{"LZMA","Deflate","Deflate64","BZip2","PPMd"})
+        if (method.compare(QLatin1String(name),Qt::CaseInsensitive)==0) return QLatin1String(name);
+    return {};
+}
+}
+
+bool Archive::canUpdateDocument(const Entry &item) const {
+    if (item.folder || item.link || item.encrypted) return false;
+    if (editable()) return true;
+    if (!standalone(*this) || format!="zip" || !path.endsWith(".zipx",Qt::CaseInsensitive) ||
+        zipxEncoder(item).isEmpty()) return false;
+    const QFileInfo file(path);
+    return file.isFile() && file.isWritable() && !detail::linked(file);
+}
+
 bool Archive::editable() const {
-    return !encrypted && !codepage && !cache && volumes == 1 && !path.endsWith(".001") &&
+    return standalone(*this) &&
            ((format == "zip" && path.endsWith(".zip", Qt::CaseInsensitive)) ||
             (format == "7z" && path.endsWith(".7z", Qt::CaseInsensitive)) ||
             (format == "tar" && path.endsWith(".tar", Qt::CaseInsensitive)));
@@ -709,7 +734,15 @@ void Engine::copyFile(const QString &src, const QString &dst) {
 void Engine::edit(const Archive &a, const Edit &op,
                   const std::function<void(const Archive &)> &beforeCommit) {
     detail::unchanged(a);
-    if (!a.editable()) throw Error{"当前压缩包为只读。请另存为未加密的 ZIP、7Z 或 TAR。"};
+    QString encoder, member;
+    if (op.mode==Edit::Document) {
+        if (op.paths.size()!=1 || !QFileInfo(op.paths.front()).isFile())
+            throw Error{"一次只能回写一个已有文档。"};
+        member=(op.target.isEmpty()?QString():op.target+'/')+QFileInfo(op.paths.first()).fileName();
+        const auto &existing=a.entry(member);
+        if (!a.canUpdateDocument(existing)) throw Error{"此文档不能回写，请另存为新文件。",member};
+        if (a.path.endsWith(".zipx",Qt::CaseInsensitive)) encoder=zipxEncoder(existing);
+    } else if (!a.editable()) throw Error{"当前压缩包为只读。请另存为未加密的 ZIP、7Z 或 TAR。"};
     notify("正在准备修改副本");
     QTemporaryDir temp(QFileInfo(a.path).absolutePath() + "/.astrazip-XXXXXX");
     if (!temp.isValid()) throw Error{"无法创建修改副本。", temp.errorString()};
@@ -776,6 +809,7 @@ void Engine::edit(const Archive &a, const Edit &op,
         detail::writeNames(names, items);
         args = QStringList{"a", "-sse", "-mmt=on"};
         if (a.format == "zip") args << "-mcu=on";
+        if (!encoder.isEmpty()) args << "-mm="+encoder;
         args << copy << "@" + names;
     }
     copyFile(a.path, copy);
@@ -783,8 +817,22 @@ void Engine::edit(const Archive &a, const Edit &op,
     if (op.mode == Edit::Comment) detail::setComment(copy, op.target);
     else command(args, {}, cwd);
     notify("正在校验修改结果");
-    if (verifyChanges) command({"t", "--", copy});
+    if (verifyChanges || !encoder.isEmpty()) command({"t", "--", copy});
     const auto candidate = list(copy, {}, 0);
+    if (!encoder.isEmpty()) {
+        const auto &updated=candidate.entry(member);
+        if (candidate.format!="zip" || candidate.files!=a.files || updated.folder ||
+            updated.size!=QFileInfo(op.paths.first()).size() ||
+            (zipxEncoder(updated)!=encoder && updated.method!="Store"))
+            throw Error{"ZIPX 回写校验失败，已保留原文件。",member};
+        for (const auto &old:a.entries) {
+            if (old.synthetic || old.path==member) continue;
+            const auto &same=candidate.entry(old.path);
+            if (same.folder!=old.folder || same.synthetic || (!old.folder &&
+                (same.size!=old.size || same.packed!=old.packed || same.crc!=old.crc)))
+                throw Error{"ZIPX 中的其他条目发生变化，已保留原文件。",old.path};
+        }
+    }
     if (beforeCommit) beforeCommit(candidate);
     detail::unchanged(a);
     if (copyZone) detail::copyOrigin(a.path,copy);

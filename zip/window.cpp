@@ -483,7 +483,8 @@ void Window::openPicker() {
 }
 bool Window::openFile(const QString &path,int codepage,QString secret,QString folder,bool nested) {
     const auto file=QFileInfo(path).absoluteFilePath();
-    if(codepage<0)codepage=file.endsWith(".zip",Qt::CaseInsensitive)?codePages().value(prefs.number("codeIndex")):0;
+    if(codepage<0)codepage=(file.endsWith(".zip",Qt::CaseInsensitive) || file.endsWith(".zipx",Qt::CaseInsensitive))
+        ?codePages().value(prefs.number("codeIndex")):0;
     Archive candidate;
     if(!runJob(this,prefs,"打开文件",[&](Engine &engine){candidate=engine.open(file,secret,codepage);},&secret))return false;
     if(nested)back.append(Frame{archive,nav->directory(),password});
@@ -585,7 +586,7 @@ void Window::createPackages(const QList<Pack> &plans,bool convert,bool recycle) 
     if(openFile(output,0,plans.last().password))statusBar()->showMessage("压缩操作已成功完成。",3500);
 }
 bool Window::modify(const Edit &op) {
-    if(!ready() || !archive.editable() || !back.isEmpty())return false;
+    if(!ready() || !back.isEmpty() || (op.mode!=Edit::Document && !archive.editable()))return false;
     const auto folder=nav->directory();
     if(!runJob(this,prefs,"修改压缩文件",[&](Engine &engine){engine.edit(archive,op);}))return false;
     if(!openFile(archive.path,archive.codepage,{},folder))return false;
@@ -751,7 +752,7 @@ void Window::activate(const QString &path,bool edit,bool external) {
     }
     QByteArray bytes;
     if(!runJob(this,prefs,"查看文件",[&](Engine &engine){bytes=engine.preview(archive,path,password);},&password))return;
-    PreviewDialog preview(this,entry,bytes,edit && archive.editable() && back.isEmpty());
+    PreviewDialog preview(this,entry,bytes,edit && archive.canUpdateDocument(entry) && back.isEmpty());
     if(preview.exec()!=QDialog::Accepted || preview.edited==bytes)return;
     QTemporaryDir temp;
     if(!temp.isValid()){report(this,"编辑文件","没有可用的临时目录。");return;}
@@ -760,7 +761,7 @@ void Window::activate(const QString &path,bool edit,bool external) {
         report(this,"编辑文件","无法写入临时文件。",output.errorString());return;
     }
     output.close();
-    if(modify({Edit::Add,{output.fileName()},entry.parent()}))nav->selectPath(path);
+    if(modify({Edit::Document,{output.fileName()},entry.parent()}))nav->selectPath(path);
 }
 void Window::previewSelection() {
     const auto names=nav->selection();

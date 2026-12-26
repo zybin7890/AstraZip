@@ -7,7 +7,6 @@ umask 022
 
 src=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 output=${1:-"$src/dist"}
-version=1.5.0
 name=astrazip
 arch=$(dpkg --print-architecture)
 [[ $arch == amd64 ]] || { echo "This package targets amd64." >&2; exit 1; }
@@ -48,6 +47,10 @@ doc="$pkg/usr/share/doc/$name"
 exe="$pkg/usr/bin/$name"
 install -Dm755 "$build/zip/AstraZip" "$exe"
 strip --strip-unneeded "$exe"
+version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
+dpkg --validate-version "$version"
+[[ $("$exe" --version) == "{\"name\":\"AstraZip\",\"ok\":true,\"version\":\"$version\"}" ]] ||
+    { echo "AstraZip package and executable versions differ." >&2; exit 1; }
 install -Dm644 "$src/packaging/astrazip.desktop" "$pkg/usr/share/applications/$name.desktop"
 desktop-file-validate "$pkg/usr/share/applications/$name.desktop"
 install -Dm644 "$src/art/zip.png" "$pkg/usr/share/icons/hicolor/256x256/apps/$name.png"

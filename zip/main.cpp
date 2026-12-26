@@ -23,7 +23,7 @@ static bool isCommand(const QString &option) {
 int main(int argc,char **argv) {
     QCoreApplication::setOrganizationName("AstraSuite");
     QCoreApplication::setApplicationName("AstraZip");
-    QCoreApplication::setApplicationVersion("1.5.0");
+    QCoreApplication::setApplicationVersion(ASTRA_ZIP_VERSION);
     QStringList original;
 #ifdef Q_OS_WIN
     // The CRT's narrow argv can contain extra wildcard matches. Rebuild the

@@ -173,7 +173,7 @@ class DocumentDialog final : public QDialog {
             // The source stays untouched until the staged archive passes its
             // normal test and this exact member has been read back and compared.
             engine.verifyChanges=true;
-            engine.edit(source,{Edit::Add,{snapshot},item.parent()},[&](const Archive &candidate){
+            engine.edit(source,{Edit::Document,{snapshot},item.parent()},[&](const Archive &candidate){
                 const auto dir=temp.filePath("verify");
                 if (candidate.files!=source.files || candidate.format!=source.format ||
                     engine.extract(candidate,{dir,{item.path},Conflict::Skip}).written!=1 ||
@@ -264,7 +264,7 @@ public:
 
 void Window::editDocument(const Entry &entry) {
     const auto source=archive;
-    const bool writable=back.isEmpty() && source.editable() && !detail::linked(QFileInfo(source.path));
+    const bool writable=back.isEmpty() && source.canUpdateDocument(entry) && !detail::linked(QFileInfo(source.path));
     const QString prompt=writable?
         "将提取临时副本并使用关联程序打开。保存后，你可以确认是否更新压缩包。":
         "将提取临时副本并使用关联程序打开。此压缩包为只读，修改后可以另存文档。";

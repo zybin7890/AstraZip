@@ -357,6 +357,68 @@ private slots:
             QCOMPARE(bytes(dst+"/"+source),data);
         } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
     }
+    void zipxDocument_data() {
+        QTest::addColumn<QString>("method");
+        for (auto name:{"LZMA","Deflate","Store","Deflate64","BZip2","PPMd"})
+            QTest::newRow(name)<<QString(name);
+    }
+    void zipxDocument() {
+        QFETCH(QString,method);
+        auto plan=pack("writeback-"+method+".zipx");
+        if (method=="Store") plan.level=0;
+        else plan.method=method;
+        plan.comment="keep this note";
+        const auto replacement=f("编辑/报告.txt");
+        const auto fresh=QByteArray("修改后的文档内容。").repeated(1000);
+        write(replacement,fresh);
+        try {
+            const auto path=engine.create(plan);
+            auto a=engine.open(path);
+            const auto before=bytes(path);
+            const auto &entry=a.entry(source);
+            QVERIFY2(entry.method.startsWith(method),qPrintable(entry.method));
+            QVERIFY(a.canUpdateDocument(entry));
+            QVERIFY(!a.editable());
+            const Edit edit{Edit::Document,{replacement},entry.parent()};
+            QVERIFY(fails([&]{engine.edit(a,{Edit::Add,{replacement},entry.parent()});}));
+            QVERIFY(fails([&]{engine.edit(a,{Edit::Document,{replacement},"项目"});}));
+            QVERIFY(fails([&]{engine.edit(a,edit,[](const Archive &){throw Error{"取消提交"};});}));
+            QCOMPARE(bytes(path),before);
+            engine.edit(a,edit);
+            const auto saved=engine.open(path);
+            QCOMPARE(saved.format,QString("zip"));
+            QVERIFY2(saved.entry(source).method.startsWith(method),qPrintable(saved.entry(source).method));
+            QCOMPARE(engine.preview(saved,source),fresh);
+            QCOMPARE(engine.preview(saved,other),QByteArray("abc"));
+            QVERIFY(bytes(path).endsWith(plan.comment.toUtf8()));
+            engine.test(saved);
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
+    void zipxRestricted() {
+        try {
+            auto plan=pack("protected.zipx");
+            plan.password="sample-test";
+            auto path=engine.create(plan);
+            auto locked=engine.open(path,plan.password);
+            QVERIFY(locked.encrypted);
+            QVERIFY(!locked.canUpdateDocument(locked.entry(source)));
+            auto plain=engine.create(pack("restricted.zipx"));
+            auto a=engine.open(plain);
+            const auto entry=a.entry(source);
+            QVERIFY(a.canUpdateDocument(entry));
+            a.volumes=2;
+            QVERIFY(!a.canUpdateDocument(entry));
+            a.volumes=1;
+            a.codepage=936;
+            QVERIFY(!a.canUpdateDocument(entry));
+            a.codepage=0;
+            a.format="7z";
+            QVERIFY(!a.canUpdateDocument(entry));
+            a.format="zip";
+            a.inner=plain;
+            QVERIFY(!a.canUpdateDocument(entry));
+        } catch (const Error &e) {QFAIL(qPrintable(e.message+" "+e.detail));}
+    }
     void editing_data() {
         QTest::addColumn<QString>("format");
         for (const auto *name : {"zip","7z","tar"}) QTest::newRow(name) << QString(name);

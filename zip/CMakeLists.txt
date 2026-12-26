@@ -27,6 +27,7 @@ if(WIN32)
 endif()
 
 add_executable(AstraZip WIN32 main.cpp cli.cpp)
+target_compile_definitions(AstraZip PRIVATE ASTRA_ZIP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(AstraZip PRIVATE astra_zip_ui)
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   add_subdirectory(../shell/thumbnail thumbnail)

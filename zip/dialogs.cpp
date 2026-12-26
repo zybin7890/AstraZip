@@ -26,11 +26,14 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSaveFile>
 #include <QShortcut>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QStandardItemModel>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -448,7 +451,68 @@ public:
     QVariant data(const QModelIndex &index,int role) const override {
         if (role==Qt::DecorationRole && index.column()==0 && index.isValid())
             return index.parent().isValid()?icon(Glyph::Folder,16):icon(Glyph::Computer,16,colors().accent);
+        if (role==Qt::ToolTipRole && index.isValid())return native(filePath(index));
         return QFileSystemModel::data(index,role);
+    }
+};
+class FolderLabel final : public QStyledItemDelegate {
+    QTreeView *tree;
+public:
+    explicit FolderLabel(QTreeView *view):QStyledItemDelegate(view),tree(view) {}
+    void paint(QPainter *p,const QStyleOptionViewItem &option,const QModelIndex &index) const override {
+        // Elide at the viewport edge, keeping the full column available for manual scrolling.
+        auto visible=option;
+        const auto bounds=tree->viewport()->rect();
+        auto rect=QStyle::visualRect(option.direction,bounds,option.rect);
+        if(rect.left()>bounds.right())return;
+        if(rect.left()>=0 && rect.right()>bounds.right()) {
+            rect.setRight(bounds.right());
+            visible.rect=QStyle::visualRect(option.direction,bounds,rect);
+            visible.textElideMode=Qt::ElideMiddle;
+        }
+        QStyledItemDelegate::paint(p,visible,index);
+    }
+};
+class FolderTree final : public QTreeView {
+    bool follow=true;
+    void alignRow(const QModelIndex &index) {
+        if(!index.isValid())return;
+        const auto rect=visualRect(index);
+        if(!rect.isValid())return;
+        // ResizeToContents includes the longest sibling. Reveal just this row,
+        // reserving up to a third of the viewport for its icon and name.
+        auto *bar=horizontalScrollBar();
+        const int width=viewport()->width();
+        const int start=QStyle::visualRect(layoutDirection(),viewport()->rect(),rect).left();
+        const int extent=std::min(sizeHintForIndex(index).width()+4,width/3);
+        bar->setValue(bar->value()+start+extent-width);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QTreeView::resizeEvent(event);
+        if(follow)alignRow(currentIndex());
+    }
+public:
+    explicit FolderTree(QFileSystemModel *folders) {
+        setModel(folders);
+        setItemDelegate(new FolderLabel(this));
+        // The asynchronous scan may add or sort siblings above the selection.
+        // Recheck after layout, but never undo a user's scroll.
+        auto keepVisible=[this] {
+            if(!follow || !isVisible() || !currentIndex().isValid())return;
+            const auto row=visualRect(currentIndex());
+            if(row.isValid() && (row.top()<0 || row.bottom()>=viewport()->height()))
+                scrollTo(currentIndex(),PositionAtCenter);
+        };
+        connect(folders,&QAbstractItemModel::layoutChanged,this,keepVisible,Qt::QueuedConnection);
+        connect(verticalScrollBar(),&QScrollBar::rangeChanged,this,keepVisible,Qt::QueuedConnection);
+        connect(selectionModel(),&QItemSelectionModel::currentChanged,this,[this]{follow=true;});
+        for(auto *bar:{horizontalScrollBar(),verticalScrollBar()})
+            connect(bar,&QScrollBar::actionTriggered,this,[this]{follow=false;});
+    }
+    void scrollTo(const QModelIndex &index,ScrollHint hint=EnsureVisible) override {
+        if(hint==PositionAtCenter)follow=true;
+        QTreeView::scrollTo(index,hint);
+        alignRow(index);
     }
 };
 }
@@ -504,15 +568,14 @@ ExtractDialog::ExtractDialog(QWidget *parent,Options &prefs,const Archive &a,QSt
     place(Glyph::Computer,"我的电脑",QStandardPaths::HomeLocation,true);
     bar->addStretch();
     browse->addWidget(side);
-    paths=new QTreeView;
-    paths->setObjectName("extractTree");
     fs=new FolderModel(this);
     fs->setReadOnly(true);
     fs->setOption(QFileSystemModel::DontUseCustomDirectoryIcons);
     fs->setOption(QFileSystemModel::DontWatchForChanges);
     fs->setFilter(QDir::AllDirs|QDir::NoDotAndDotDot|QDir::Drives);
     fs->setRootPath("");
-    paths->setModel(fs);
+    paths=new FolderTree(fs);
+    paths->setObjectName("extractTree");
     paths->setHeaderHidden(true);
     for(int i=1;i<fs->columnCount();++i)paths->hideColumn(i);
     paths->setIconSize(QSize(16,16));paths->setIndentation(18);
@@ -619,7 +682,7 @@ void ExtractDialog::choosePath(const QString &path) {
         if (idx.isValid() && qtPath(folder->currentText())==QDir::fromNativeSeparators(path))
             paths->scrollTo(idx,QAbstractItemView::PositionAtCenter);
     };
-    QTimer::singleShot(0,this,reveal);QTimer::singleShot(140,this,reveal);
+    QTimer::singleShot(0,this,reveal);
 }
 void ExtractDialog::accept() {
     auto path=qtPath(folder->currentText());
@@ -876,7 +939,7 @@ void showGuide(QWidget *parent) {
              "Ctrl+F 查找，Ctrl+T 测试，F2 重命名，F3 查看或编辑。\n"
              "F4 关闭当前文件，F5 设置，F6 启动画面，F7 目录树，F8 注释。\n\n"
              "双击文件夹进入，双击文件预览。将文件拖入窗口可新建或添加到当前压缩包。"
-             " ZIP、7Z 和 TAR 支持编辑，分卷、加密文件和其他格式请另存为。");
+             " ZIP、7Z 和 TAR 支持编辑，ZIPX 可回写已有文档。分卷、加密文件和其他格式请另存为。");
 }
 
 void showSummary(QWidget *parent,Options &prefs,bool extract,const QString &archive,

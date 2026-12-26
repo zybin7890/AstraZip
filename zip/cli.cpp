@@ -1,5 +1,6 @@
 #include "cli.h"
 #include "archive.h"
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
@@ -51,10 +52,13 @@ int commandLine(const QStringList &args) {
         "AstraZip [--engine auto|7z] [--conflict rename|skip|replace] [--password-stdin] "
         "[--level 0..9] [--volume-mib N] --extract-to DIR ARCHIVE [MEMBER...] | "
         "--list ARCHIVE | --test ARCHIVE | --create OUTPUT INPUT... | --hash FILE | "
-        "--repair-to NEWFILE DAMAGEDZIP");
+        "--repair-to NEWFILE DAMAGEDZIP | --version");
     try {
+        if (args == QStringList{"--version"}) return result({
+            {"ok", true}, {"name", "AstraZip"}, {"version", QCoreApplication::applicationVersion()}
+        });
         if (args == QStringList{"--help"}) return result({
-            {"ok", true}, {"usage", help},
+            {"ok", true}, {"usage", help}, {"version", QCoreApplication::applicationVersion()},
             {"formats", QJsonArray::fromStringList(packFormats())},
             {"desktop", "--browse|--choose|--smart|--here|--named|--check ARCHIVE | "
                         "--checksum FILE | --pack|--quick-zip|--quick-7z INPUT..."}

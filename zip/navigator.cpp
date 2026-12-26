@@ -88,6 +88,7 @@ void Listing::showFolder(const Archive *a, const QString &path, const Options &p
     beginResetModel();
     archive = a;
     rows.clear();
+    fullPaths=false;
     thumbnails.clear();
     folderSize = prefs.enabled("folderSize");
     if (a) {
@@ -96,6 +97,14 @@ void Listing::showFolder(const Archive *a, const QString &path, const Options &p
     }
     endResetModel();
     sort(column,order);
+}
+void Listing::showMatches(const Archive *a,QList<int> matches) {
+    beginResetModel();
+    archive=a;
+    rows=std::move(matches);
+    folderSize=fullPaths=true;
+    thumbnails.clear();
+    endResetModel();
 }
 void Listing::applyOptions(const QString &path,const Options &prefs) {
     const bool wantParent=archive && !path.isEmpty() && prefs.enabled("dots",true);
@@ -116,9 +125,10 @@ void Listing::applyOptions(const QString &path,const Options &prefs) {
     }
 }
 int Listing::rowCount(const QModelIndex &idx) const {return idx.isValid()?0:int(rows.size());}
-int Listing::columnCount(const QModelIndex &idx) const {return idx.isValid()?0:11;}
+int Listing::columnCount(const QModelIndex &idx) const {return idx.isValid()?0:fullPaths?5:11;}
 QVariant Listing::headerData(int col, Qt::Orientation orient, int role) const {
-    if (orient==Qt::Horizontal && role==Qt::DisplayRole) return columns().value(col);
+    if (orient==Qt::Horizontal && role==Qt::DisplayRole)
+        return fullPaths && col==0 ? QStringLiteral("路径") : columns().value(col);
     if (orient==Qt::Horizontal && role==Qt::TextAlignmentRole)
         return int((col==1 || col==2 ? Qt::AlignRight:Qt::AlignLeft)|Qt::AlignVCenter);
     return {};
@@ -137,11 +147,21 @@ QVariant Listing::data(const QModelIndex &idx,int role) const {
         return {};
     }
     if (role==Qt::DisplayRole) {
+        if (fullPaths && col==0)return QDir::toNativeSeparators(e->path);
+        if (fullPaths && col==3 && e->folder)return QStringLiteral("文件夹");
+#ifdef Q_OS_WIN
+        if (col==4 && !e->modified.isEmpty()) {
+            const auto dt=QDateTime::fromString(e->modified,QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            if (dt.isValid()) return QLocale::system().toString(dt.date(),QLocale::ShortFormat)
+                +" "+dt.time().toString(QStringLiteral("H:mm:ss"));
+        }
+#endif
         if (col==1 || col==2) return e->folder && !folderSize ? QString{} : grouped(col==1?e->packed:e->size);
         return sortField(*e,col);
     }
     if (role==Qt::UserRole) return e->path;
-    if (role==Qt::ToolTipRole) return e->path+"\n"+formatSize(e->size)+(e->encrypted?"    已加密":"");
+    if (role==Qt::ToolTipRole) return (fullPaths?QDir::toNativeSeparators(e->path):e->path)+"\n"+
+        formatSize(e->size)+(e->encrypted?"    已加密":"");
     if (col==0 && role==Qt::DecorationRole) {
         auto found = thumbnails.find(e->path);
         if (found!=thumbnails.end()) return *found;
@@ -172,7 +192,7 @@ void Listing::sort(int col,Qt::SortOrder sortOrder) {
             auto av=col==1?a.packed:a.size, bv=col==1?b.packed:b.size;
             cmp=av<bv?-1:av>bv?1:0;
         } else if (col>0) cmp=collator.compare(sortField(a,col).toString(),sortField(b,col).toString());
-        if (!cmp) cmp=collator.compare(a.name(),b.name());
+        if (!cmp) cmp=fullPaths?collator.compare(a.path,b.path):collator.compare(a.name(),b.name());
         return sortOrder==Qt::AscendingOrder ? cmp<0 : cmp>0;
     });
     if (!old.isEmpty()) {

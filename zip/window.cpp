@@ -35,7 +35,6 @@
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolButton>
-#include <QTreeWidget>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -794,76 +793,20 @@ void Window::copyNames() {
 }
 
 void Window::find() {
-    QDialog dialog(this);
-    dialog.setWindowTitle("查找文件");
-    dialog.setObjectName("findDialog");
-    dialog.resize(655,405);
-    auto *layout=new QVBoxLayout(&dialog);
-    auto *input=new QHBoxLayout;
-    auto *search=new QLineEdit;
-    search->setObjectName("findInput");search->setPlaceholderText("输入文件名或通配符，例如 *.jpg");
-    auto *label=new QLabel("查找内容(&F)：");label->setBuddy(search);
-    input->addWidget(label);input->addWidget(search,1);
-    auto *sensitive=new QCheckBox("区分大小写");input->addWidget(sensitive);
-    layout->addLayout(input);
-    auto *list=new QTreeWidget;
-    list->setObjectName("findResults");
-    list->setHeaderLabels({"名称","大小","文件路径"});list->setRootIsDecorated(false);
-    list->setColumnWidth(0,210);list->setColumnWidth(1,95);
-    list->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    list->setUniformRowHeights(true);
-    layout->addWidget(list,1);
-    auto *bottom=new QHBoxLayout;
-    auto *count=new QLabel;bottom->addWidget(count);bottom->addStretch();
-    auto *go=button("定位"),*unpack=button("解压"),*remove=button("删除"),*close=button("关闭");
-    go->setObjectName("findGo");
-    for(auto *key:{go,unpack,remove,close})bottom->addWidget(key);
-    layout->addLayout(bottom);
-    auto refresh=[&]{
-        list->clear();
-        auto key=search->text().trimmed();
-        if(key.isEmpty()){count->clear();return;}
-        const bool wildcard=key.contains('*')||key.contains('?');
-        const auto cs=sensitive->isChecked()?Qt::CaseSensitive:Qt::CaseInsensitive;
-        auto regex=QRegularExpression::fromWildcard(key,cs);
-        int total=0;
-        list->setUpdatesEnabled(false);
-        for(const auto &e:std::as_const(archive.entries)) {
-            if(wildcard?!regex.match(e.name()).hasMatch():!e.path.contains(key,cs))continue;
-            if(++total>5000)continue;
-            auto *row=new QTreeWidgetItem(list,{e.name(),formatSize(e.size),e.parent()});
-            row->setData(0,Qt::UserRole,e.path);
-            row->setIcon(0,entryIcon(e.name(),e.folder,16));
-        }
-        list->setUpdatesEnabled(true);
-        count->setText(QString("%1 个结果").arg(total)+(total>5000?"，显示前 5000 个":""));
-        if(list->topLevelItemCount())list->setCurrentItem(list->topLevelItem(0));
-    };
-    auto buttons=[&]{
-        const bool selected=!list->selectedItems().isEmpty();
-        go->setEnabled(selected);unpack->setEnabled(selected);remove->setEnabled(selected&&archive.editable()&&back.isEmpty());
-    };
-    buttons();
-    connect(list,&QTreeWidget::itemSelectionChanged,&dialog,buttons);
-    QTimer idle;idle.setSingleShot(true);
-    connect(&idle,&QTimer::timeout,&dialog,refresh);
-    connect(search,&QLineEdit::textChanged,&dialog,[&]{idle.start(130);});
-    connect(sensitive,&QCheckBox::toggled,&dialog,refresh);
-    connect(search,&QLineEdit::returnPressed,&dialog,[&]{idle.stop();refresh();});
-    int operation=0;
-    connect(go,&QPushButton::clicked,&dialog,&QDialog::accept);
-    connect(list,&QTreeWidget::itemDoubleClicked,&dialog,&QDialog::accept);
-    connect(unpack,&QPushButton::clicked,&dialog,[&]{operation=1;dialog.accept();});
-    connect(remove,&QPushButton::clicked,&dialog,[&]{operation=2;dialog.accept();});
-    connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted)return;
-    QStringList paths;
-    for(auto *row:list->selectedItems())paths.append(row->data(0,Qt::UserRole).toString());
-    if(paths.isEmpty())return;
-    if(operation==1)extractDialog(paths);
-    else if(operation==2)removeFiles(paths);
-    else nav->selectPath(paths.first());
+    if(!ready())return;
+    const auto result=findEntries(this,archive,nav->directory(),archive.editable() && back.isEmpty(),
+        [this](QWidget *parent,const Entry &entry) {
+            QByteArray data;
+            if(runJob(parent,prefs,"预览文件",[&](Engine &engine) {
+                data=engine.preview(archive,entry.path,password);
+            },&password)) PreviewDialog(parent,entry,data,false).exec();
+        });
+    if(result.paths.isEmpty())return;
+    if(result.operation==FindResult::Extract)extractDialog(result.paths);
+    else if(result.operation==FindResult::Remove)removeFiles(result.paths);
+    else nav->selectPath(result.paths.first());
 }
+
 void Window::repair() {
     QDialog dialog(this);
     dialog.setObjectName("repairDialog");

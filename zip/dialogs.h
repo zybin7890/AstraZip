@@ -92,6 +92,12 @@ class SettingsDialog final : public QDialog {
 public:
     SettingsDialog(QWidget *parent,Options &options,int initialPage=0);
 };
+struct FindResult {
+    enum Operation {Locate, Extract, Remove} operation=Locate;
+    QStringList paths;
+};
+FindResult findEntries(QWidget *parent,const Archive &archive,const QString &folder,bool allowDelete,
+                       const std::function<void(QWidget *,const Entry &)> &preview);
 void showDigest(QWidget *parent, Options &prefs, QString file);
 void showInfo(QWidget *parent,const QString &title,const QString &content);
 void showGuide(QWidget *parent);

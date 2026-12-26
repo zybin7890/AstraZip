@@ -23,6 +23,12 @@
 
 <img src="docs/repair.png" width="330" alt="修复结果提示已恢复和跳过的项目数">
 
+## 在压缩包里查找文件
+
+按 **Ctrl+F** 即可搜索整个归档，输入时会陆续显示结果。试试 `*.txt;*.csv` 一次找两种文件。点击右侧筛选图标可限定文件名、所在文件夹、大小和修改时间。选中结果按 F3 预览，双击回到包内原目录。
+
+![按关键词筛选归档内容](docs/find-hit.png)
+
 ## 编辑 ZIPX 内的文件
 
 选中已有的文本，按 F3 编辑，按 Ctrl+S 写回。也可以在关联程序里修改文档，关闭后确认更新。遇到原包变化或校验失败时，请将修改另存。
@@ -61,7 +67,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.6.0_amd64.deb
+sudo apt install ./astrazip_1.7.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

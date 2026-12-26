@@ -27,10 +27,11 @@ class Listing final : public QAbstractTableModel {
     QHash<QString,QIcon> thumbnails;
     int column = 0;
     Qt::SortOrder order = Qt::AscendingOrder;
-    bool folderSize = false;
+    bool folderSize = false, fullPaths = false;
 public:
     explicit Listing(QObject *parent);
     void showFolder(const Archive *a, const QString &path, const Options &opts);
+    void showMatches(const Archive *a, QList<int> matches);
     void applyOptions(const QString &path, const Options &opts);
     int rowCount(const QModelIndex &i={}) const override;
     int columnCount(const QModelIndex &i={}) const override;

@@ -52,6 +52,13 @@ if ($kind -eq 'view') {
             }
         }
     }
+    if (Test-Path -LiteralPath "$Build\view\libraw.dll") {
+        Copy-BundleFile "$Build\view\libraw.dll"
+        [IO.Directory]::CreateDirectory("$stage\licenses")|Out-Null
+        Copy-Item -LiteralPath "$root\codecs\raw\licenses" -Destination "$stage\licenses\AstraRaw" -Recurse
+        Copy-Item -LiteralPath "$root\codecs\raw\dependency" -Destination "$stage\licenses\AstraRaw" -Recurse
+        Copy-BundleFile "$root\codecs\raw\build-libraw.ps1" 'licenses\AstraRaw'
+    }
     if (Test-Path -LiteralPath "$Build\view\libheif.dll") {
         Copy-BundleFile "$Build\view\libheif.dll"
         [IO.Directory]::CreateDirectory("$stage\licenses")|Out-Null

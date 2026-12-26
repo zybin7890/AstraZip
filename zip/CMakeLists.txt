@@ -15,7 +15,7 @@ target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE az_deflate ZLIB::ZL
 
 add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp batch.cpp)
 target_link_libraries(astra_zip_ui PUBLIC astra_archive Qt6::Widgets Qt6::Concurrent)
-target_sources(astra_zip_ui PRIVATE external.cpp)
+target_sources(astra_zip_ui PRIVATE external.cpp find.cpp)
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(astra_archive PRIVATE seven_win.cpp)
   target_sources(az_deflate PRIVATE ${DF}/lib/gzip_decompress.c)

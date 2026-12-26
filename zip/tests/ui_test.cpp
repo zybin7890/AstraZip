@@ -4,8 +4,10 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QCalendarWidget>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateEdit>
 #include <QDesktopServices>
 #include <QFile>
 #include <QFontDatabase>
@@ -31,6 +33,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolButton>
 #include <QToolTip>
 #include <QTreeWidget>
 #include <QWindow>
@@ -73,6 +76,24 @@ class InterfaceTest final : public QObject {
             return nullptr;
         }
         return w;
+    }
+    static Archive findSample() {
+        Archive a;
+        auto add=[&](QString path,qint64 bytes,QString date) {
+            Entry e;
+            e.path=path;e.size=bytes;e.packed=bytes/2;e.modified=date+" 09:12:05";
+            e.folder=bytes<0;
+            a.entries.append(e);
+        };
+        add("2026/表单/登记.txt",2048,"2026-01-01");
+        add("2026/图册/样张.txt",4096,"2026-12-26");
+        add("2025/归档.csv",6144,"2025-07-20");
+        add("说明.txt",128,"2026-12-25");
+        add("2026",-1,"2026-01-01");
+        add("2026/图册",-1,"2026-12-26");
+        add("2026/表单",-1,"2026-01-01");
+        add("2025",-1,"2025-07-20");
+        return a;
     }
 private slots:
     void initTestCase() {
@@ -263,8 +284,9 @@ private slots:
             auto *field=d->findChild<QLineEdit *>("findInput");
             field->setText("*.txt");
             QTest::keyClick(field,Qt::Key_Return);
-            auto *results=d->findChild<QTreeWidget *>("findResults");
-            if (results->topLevelItemCount()==1 && results->topLevelItem(0)->text(0)=="示例.txt") {
+            auto *results=d->findChild<QTableView *>("findResults");
+            if (results && results->model()->rowCount()==1 &&
+                results->model()->index(0,0).data(Qt::UserRole).toString()=="项目/资料/示例.txt") {
                 found=true;
                 shot(d,"find");
                 QTest::mouseClick(d->findChild<QPushButton *>("findGo"),Qt::LeftButton);
@@ -632,6 +654,219 @@ private slots:
         QCOMPARE(dialog.plans.size(),1);
         QCOMPARE(dialog.plans.first().path,base+"/项目.7z");
         QVERIFY(!dialog.recycle);
+    }
+    void findSearch() {
+        bool seen=false;
+        auto prompt=onModal([&] {
+            auto *d=modal("findDialog");if(!d)return;
+            auto *input=d->findChild<QLineEdit *>("findInput");
+            auto *table=d->findChild<QTableView *>("findResults");
+            auto *model=table->model();
+            auto *remove=d->findChild<QPushButton *>("findRemove");
+            QCOMPARE(model->columnCount(),5);
+            QCOMPARE(model->rowCount(),4);
+            QVERIFY(!remove->isEnabled() && !d->findChild<QWidget *>("findFilters")->isVisible());
+            shot(d,"find-home");
+            input->setText("登记");
+            QTRY_COMPARE(model->rowCount(),1);
+            QCOMPARE(model->index(0,0).data().toString(),QDir::toNativeSeparators("2026/表单/登记.txt"));
+            shot(d,"find-hit");
+            const QList<QPair<QString,int>> cases={
+                {"txt",3},{"TXT",3},{"*.txt",3},{"2026",2},{"2026\\图册",1},
+#ifdef Q_OS_WIN
+                {"2026/图册",0},
+#else
+                {"2026/图册",1},
+#endif
+                {"图册 txt",0},{"TXT|csv",0},{"*.txt;*.csv",4},{"登记",1},{"202?",0},
+                {"txt;csv",0},{"txt;登",0},{"登记.txt",1},{"202?*",3},{"*图册*",1},
+                {"样张.*",0},{" 说明 ",0},{"2026*txt",2}};
+            for(const auto &[query,expected]:cases) {
+                input->setFocus();input->setText(query);
+                QVERIFY(!remove->isEnabled());
+                QTest::keyClick(input,Qt::Key_Return);
+                QVERIFY2(model->rowCount()==expected,qPrintable(query));
+            }
+            QVERIFY(remove->isEnabled());
+            seen=true;
+            QTest::mouseClick(remove,Qt::LeftButton);
+        });
+        const auto result=findEntries(window.get(),findSample(),{},true,{});
+        QVERIFY(seen);
+        QCOMPARE(result.operation,FindResult::Remove);
+        QCOMPARE(result.paths,QStringList{"2026/表单/登记.txt"});
+    }
+    void findAdvanced() {
+        bool seen=false;
+        auto prompt=onModal([&] {
+            auto *d=modal("findDialog");if(!d)return;
+            auto *input=d->findChild<QLineEdit *>("findInput");
+            auto *table=d->findChild<QTableView *>("findResults");
+            auto *status=d->findChild<QLabel *>("findCount");
+            auto *extract=d->findChild<QPushButton *>("findExtract");
+            auto *scope=d->findChild<QComboBox *>("findScope");
+            auto *kind=d->findChild<QComboBox *>("findKind");
+            auto *min=d->findChild<QLineEdit *>("findMin"),*max=d->findChild<QLineEdit *>("findMax");
+            auto *from=d->findChild<QDateEdit *>("findStart"),*to=d->findChild<QDateEdit *>("findEnd");
+            auto count=[&] {
+                input->setFocus();
+                QTest::keyClick(input,Qt::Key_Return);
+                return table->model()->rowCount();
+            };
+            QTest::mouseClick(d->findChild<QToolButton *>("findAdvanced"),Qt::LeftButton);
+            scope->setCurrentIndex(1);
+            input->setText("*.txt;*.csv");
+            d->findChild<QComboBox *>("findUnit")->setCurrentIndex(1);
+            min->setText("2");max->setText("4");
+            d->findChild<QComboBox *>("findPeriod")->setCurrentIndex(4);
+            from->setDate(QDate(2026,1,1));to->setDate(QDate(2026,12,26));
+            QTRY_COMPARE(table->model()->rowCount(),2);
+            shot(d,"find-filter");
+            d->resize(632,368);
+            QTest::mouseClick(from,Qt::LeftButton,Qt::NoModifier,QPoint(from->width()-12,from->height()/2));
+            QTRY_VERIFY(from->calendarWidget()->isVisible());
+            QTest::keyClick(from->calendarWidget(),Qt::Key_Escape);
+            QTRY_VERIFY(!from->calendarWidget()->isVisible());
+            QCOMPARE(count(),2);
+            QVERIFY(extract->isEnabled() && !d->findChild<QPushButton *>("findRemove")->isEnabled());
+            shot(d,"find-narrow");
+            to->setDate(QDate(2026,12,25));QCOMPARE(count(),1);
+            to->setDate(QDate(2025,12,25));QCOMPARE(count(),0);
+            QVERIFY(status->text().contains("日期"));
+            max->setText("1");QCOMPARE(count(),0);
+            QVERIFY(status->text().contains("最小值"));
+            max->setText("9223372036854775807");QCOMPARE(count(),0);
+            QVERIFY(status->text().contains("超出"));
+            QTest::mouseClick(d->findChild<QPushButton *>("findReset"),Qt::LeftButton);
+            QCOMPARE(input->text(),QString("*.txt;*.csv"));
+            QCOMPARE(count(),4);
+            scope->setCurrentIndex(2);input->clear();
+            QCOMPARE(count(),0);
+            kind->setCurrentIndex(1);QCOMPARE(count(),2);
+            kind->setCurrentIndex(2);scope->setCurrentIndex(1);QCOMPARE(count(),4);
+            input->setText("样张.*");QCOMPARE(count(),0);
+            d->findChild<QCheckBox *>("findNameOnly")->setChecked(true);QCOMPARE(count(),1);
+            input->setText("TXT");QCOMPARE(count(),2);
+            d->findChild<QCheckBox *>("findCase")->setChecked(true);QCOMPARE(count(),0);
+            QVERIFY(!extract->isEnabled());
+            seen=true;d->close();
+        });
+        const auto result=findEntries(window.get(),findSample(),"2026",false,{});
+        QVERIFY(seen && result.paths.isEmpty());
+    }
+    void findMany() {
+        Archive a;
+        constexpr int count=6007;
+        for(int i=0;i<count;++i) {
+            Entry e;
+            e.path=QString("目录/条目%1.txt").arg(i);e.size=i;
+            a.entries.append(e);
+        }
+        auto prompt=onModal([&] {
+            auto *d=modal("findDialog");if(!d)return;
+            auto *table=d->findChild<QTableView *>("findResults");
+            auto *model=table->model();
+            d->findChild<QLineEdit *>("findInput")->setText("*.txt");
+            QTRY_COMPARE(model->rowCount(),count);
+            table->selectRow(count-1);
+            table->sortByColumn(2,Qt::DescendingOrder);
+            QVERIFY(table->selectionModel()->isRowSelected(0));
+            QCOMPARE(model->index(0,0).data(Qt::UserRole).toString(),a.entries.last().path);
+            table->selectionModel()->select(model->index(1,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
+            QVERIFY(!d->findChild<QPushButton *>("findGo")->isVisible());
+            QTest::mouseClick(d->findChild<QPushButton *>("findExtract"),Qt::LeftButton);
+        });
+        const auto result=findEntries(window.get(),a,{},false,{});
+        QCOMPARE(result.operation,FindResult::Extract);
+        QCOMPARE(result.paths.size(),2);
+        QVERIFY(result.paths.contains(a.entries.last().path));
+        QVERIFY(result.paths.contains(a.entries.at(count-2).path));
+    }
+    void findPreview() {
+        Pack plan;
+        plan.path=temp.filePath("查找预览.zip");plan.inputs={fixture};
+        window->launch({"--browse",Engine().create(plan)});
+        bool readOnly=false;
+        auto prompt=onModal([&] {
+            auto *d=modal("findDialog");if(!d)return;
+            auto *input=d->findChild<QLineEdit *>("findInput");
+            auto *table=d->findChild<QTableView *>("findResults");
+            input->setText("*.txt");
+            QTest::keyClick(input,Qt::Key_Return);
+            QVERIFY(d->findChild<QPushButton *>("findPreview")->isEnabled());
+            auto preview=onModal([&] {
+                auto *view=modal("previewDialog");if(!view)return;
+                auto *text=view->findChild<QPlainTextEdit *>("previewText");
+                readOnly=text && text->isReadOnly() && text->toPlainText().toUtf8()==original;
+                shot(view,"find-preview");
+                view->close();
+            });
+            QTest::keyClick(table,Qt::Key_F3);
+            QVERIFY(readOnly && d->isVisible());
+            QCOMPARE(input->text(),QString("*.txt"));
+            const auto pos=table->visualRect(table->model()->index(0,0)).center();
+            QTest::mouseClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
+            QTest::mouseDClick(table->viewport(),Qt::LeftButton,Qt::NoModifier,pos);
+        });
+        window->findChild<QAction *>("act-find")->trigger();
+        QVERIFY(readOnly);
+        QCOMPARE(window->findChild<Navigator *>()->selection(),QStringList{"项目/资料/示例.txt"});
+        window->findChild<QAction *>("act-close")->trigger();
+    }
+    void findActions() {
+        const auto keep=temp.filePath("保留.csv"),out=temp.filePath("查找解压");
+        QVERIFY(QFile::copy(fixture+"/资料/示例.txt",keep));
+        Pack plan;
+        plan.path=temp.filePath("查找测试.zip");plan.inputs={fixture,keep};
+        const QString member="项目/资料/示例.txt";
+        window->launch({"--browse",Engine().create(plan)});
+        QCOMPARE(window->current().files,2);
+        for(int step=0;step<3;++step) {
+            bool prompted=false;
+            std::unique_ptr<QTimer> next;
+            auto choose=onModal([&] {
+                auto *d=modal("findDialog");if(!d)return;
+                auto *input=d->findChild<QLineEdit *>("findInput");
+                input->setText("*.txt");
+                QTest::keyClick(input,Qt::Key_Down);
+                auto *action=d->findChild<QPushButton *>(step?"findRemove":"findExtract");
+                QVERIFY(action->isEnabled());
+                next=onModal([&] {
+                    if(!step) {
+                        auto *dest=modal("extractDialog");if(!dest)return;
+                        QVERIFY(dest->findChild<QRadioButton *>("extractSelected")->isChecked());
+                        dest->findChild<QComboBox *>("extractPath")->setEditText(out);
+                        dest->findChild<QCheckBox *>("extractNamed")->setChecked(false);
+                        prompted=true;
+                        QTest::mouseClick(dest->findChild<QPushButton *>("extractStart"),Qt::LeftButton);
+                    } else {
+                        auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                        QVERIFY(box && box->windowTitle()=="删除文件");
+                        const auto expected=step==1?QMessageBox::RejectRole:QMessageBox::AcceptRole;
+                        for(auto *b:box->buttons())if(box->buttonRole(b)==expected) {
+                            prompted=true;
+                            QTest::mouseClick(b,Qt::LeftButton);
+                            break;
+                        }
+                    }
+                });
+                QTest::mouseClick(action,Qt::LeftButton);
+            });
+            window->activateWindow();
+            QTRY_VERIFY(window->isActiveWindow());
+            QTest::keyClick(window.get(),Qt::Key_F,Qt::ControlModifier);
+            QVERIFY(prompted);
+            QVERIFY(window->current().index.contains("保留.csv"));
+            QCOMPARE(window->current().index.contains(member),step!=2);
+            if(step==2)QCOMPARE(Engine().preview(window->current(),"保留.csv"),original);
+            if(!step) {
+                QFile extracted(out+"/"+member);
+                QVERIFY(extracted.open(QIODevice::ReadOnly));
+                QCOMPARE(extracted.readAll(),original);
+                QVERIFY(!QFileInfo::exists(out+"/保留.csv"));
+            }
+        }
+        window->findChild<QAction *>("act-close")->trigger();
     }
     void extractTreePosition() {
         const QString top=temp.filePath("解压树"), normal=top+"/01 目标";

@@ -23,10 +23,54 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #endif
 
 namespace az {
 namespace {
+#ifdef Q_OS_WIN
+// The shell receives only a dummy name and an extension. Never inspect,
+// extract or launch an archive member to look up its registered type.
+struct WindowsFileType {
+    QString label;
+    QIcon icon;
+    bool iconRequested=false;
+};
+WindowsFileType *windowsType(const QString &name, bool needIcon) {
+    const QString ext=QFileInfo(name).suffix().toLower();
+    if (ext.isEmpty() || ext.size()>16) return nullptr;
+    for (const QChar c:ext)
+        if (!c.isLetterOrNumber() && c!='_' && c!='-' && c!='+') return nullptr;
+    static QHash<QString,WindowsFileType> types;
+    auto it=types.find(ext);
+    const QString path="file."+ext;
+    auto lookup=[&](SHFILEINFOW &info,UINT flags) {
+        return SHGetFileInfoW(reinterpret_cast<LPCWSTR>(path.utf16()),FILE_ATTRIBUTE_NORMAL,
+                              &info,sizeof(info),SHGFI_USEFILEATTRIBUTES|flags);
+    };
+    if (it==types.end()) {
+        // Keep sorting predictable even for archives with thousands of unique suffixes.
+        if (types.size()>=256) return nullptr;
+        if (types.isEmpty()) qAddPostRoutine([]{types.clear();});
+        SHFILEINFOW info{};
+        WindowsFileType type;
+        if (lookup(info,SHGFI_TYPENAME)) type.label=QString::fromWCharArray(info.szTypeName);
+        it=types.insert(ext,std::move(type));
+    }
+    if (needIcon && !it->iconRequested) {
+        it->iconRequested=true;
+        for (UINT size:{UINT(SHGFI_SMALLICON),UINT(SHGFI_LARGEICON)}) {
+            SHFILEINFOW info{};
+            if (lookup(info,SHGFI_ICON|size) && info.hIcon) {
+                const auto image=QImage::fromHICON(info.hIcon);
+                DestroyIcon(info.hIcon);
+                if (!image.isNull()) it->icon.addPixmap(QPixmap::fromImage(image));
+            }
+        }
+    }
+    return &it.value();
+}
+#endif
 Colors scheme;
 class FluentStyle final : public QProxyStyle {
 public:
@@ -518,6 +562,11 @@ static Glyph typeGlyph(const QString &name, bool folder) {
     return looksLikeArchive(name) ? Glyph::Zip : Glyph::File;
 }
 QIcon entryIcon(const QString &name, bool folder, int size) {
+#ifdef Q_OS_WIN
+    if (!folder) {
+        if (const auto *type=windowsType(name,true);type && !type->icon.isNull())return type->icon;
+    }
+#endif
     auto g = typeGlyph(name,folder);
     QColor color("#a9b6c9");
     if (g == Glyph::Zip) color = "#258aff";
@@ -529,6 +578,9 @@ QIcon entryIcon(const QString &name, bool folder, int size) {
 }
 QString fileType(const QString &name, bool folder) {
     if (folder) return "文件夹";
+#ifdef Q_OS_WIN
+    if (const auto *type=windowsType(name,false);type && !type->label.isEmpty())return type->label;
+#endif
     auto ext = QFileInfo(name).suffix().toUpper();
     if (ext.isEmpty()) return "文件";
     switch (typeGlyph(name,folder)) {

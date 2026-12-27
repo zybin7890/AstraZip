@@ -177,7 +177,8 @@ public:
     int                                         threads = 0, memoryMiB = 384;
     static QString                              executable ();
     Archive    open ( const QString& path, const QString& password = {}, int codepage = 0 );
-    void       test ( const Archive& archive, const QString& password = {} );
+    // Returns the number of ZIP members verified with streaming Deflate.
+    int        test ( const Archive& archive, const QString& password = {} );
     QByteArray preview ( const Archive& archive, const QString& member, const QString& password = {} );
     Unpacked   extract ( const Archive& archive, const Unpack& opts, const QString& password = {} );
     QString    create ( const Pack& opts );
@@ -259,6 +260,7 @@ QByteArray processExtra (
     bool              preview   = false
 );
 bool       readZip ( Archive& archive, const Engine& engine );
+int        testZip ( const Archive& archive, const Engine& engine );
 QByteArray readMember ( const Archive& archive, const Entry& entry );
 void       setComment ( const QString& path, const QString& text );
 int unpackZip ( const Archive& archive, const QList<int>& indices, const QString& destination, const Engine& engine );

@@ -31,7 +31,7 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.14.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_1.14.1_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```

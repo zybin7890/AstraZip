@@ -126,7 +126,7 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
 #endif
 
 // Entries larger than the decode budget stay local and use bounded buffers.
-// The output belongs to the staging directory until every CRC has passed.
+// An empty output path requests verification only, with no temporary files.
 template <typename Report>
 void streamFile ( const QString& path, const QString& archive, const uchar* data, const Entry& item, Report report )
 {
@@ -137,8 +137,9 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
 #else
     constexpr qint64 blockBytes = chunk;
 #endif
-    QFile out ( path );
-    if ( !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
+    const bool verify = path.isEmpty ();
+    QFile      out ( path );
+    if ( !verify && !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
     qint64  left  = item.size;
     quint32 crc   = 0;
@@ -146,7 +147,7 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
     {
         if ( n > left )
             throw Error{ "解压长度与目录不一致。", item.path };
-        if ( n && out.write ( reinterpret_cast<const char*> ( src ), n ) != n )
+        if ( !verify && n && out.write ( reinterpret_cast<const char*> ( src ), n ) != n )
             throw Error{ "写入文件失败。", path + "\n" + out.errorString () };
         crc = libdeflate_crc32 ( crc, src, size_t ( n ) );
         left -= n;
@@ -188,6 +189,15 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
         if ( input || z.avail_in )
             throw Error{ "压缩长度与目录不一致。", item.path };
     }
+    else if ( verify )
+    {
+        while ( left )
+        {
+            const auto n = std::min ( blockBytes, left );
+            write ( data, n );
+            data += n;
+        }
+    }
     else
     {
         // Reuse a sequential read buffer instead of faulting the input mapping
@@ -207,6 +217,8 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
     }
     if ( left || crc != item.dataCrc )
         throw Error{ "压缩内容或 CRC 校验失败。", item.path };
+    if ( verify )
+        return;
     if ( !out.flush () )
         throw Error{ "写入文件失败。", path };
     if ( item.modifiedMs )
@@ -445,22 +457,68 @@ void setComment ( const QString& path, const QString& text )
         throw Error{ "无法修改 ZIP 注释。", path };
 }
 
-int unpackZip ( const Archive& a, const QList<int>& indices, const QString& destination, const Engine& engine )
+// Recheck the on-disk records against the index used for dispatch. The UI
+// aggregates sizes into directories and appends synthetic parents, so only the
+// raw records can tell us the true length of a compressed empty directory.
+static void verifyIndex ( const Archive& a, const uchar* data, const Engine& engine )
+{
+    az_directory directory{};
+    if ( az_directory_read ( data, size_t ( a.size ), &directory ) != AZ_OK
+         || directory.count > quint64 ( a.entries.size () ) )
+        throw Error{ "ZIP 中央目录已更改或损坏。", a.path };
+    Engine verifier;
+    verifier.cancelled = engine.cancelled;
+    auto pos           = directory.begin;
+    for ( qsizetype i = 0; i < a.entries.size (); ++i )
+    {
+        if ( i % 256 == 0 && engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        const auto& item = a.entries.at ( i );
+        if ( item.synthetic != ( quint64 ( i ) >= directory.count ) )
+            throw Error{ "ZIP 中央目录已更改。", a.path };
+        if ( item.synthetic )
+            continue;
+        az_record r{};
+        if ( az_record_read ( data, &directory, pos, &r ) != AZ_OK
+             || item.dataOffset != r.offset || item.dataCrc != r.crc || item.deflated != ( r.method == 8 )
+             || ( item.folder ? r.size != 0
+                              : quint64 ( item.size ) != r.size || quint64 ( item.packed ) != r.packed ) )
+            throw Error{ "ZIP 文件头或目录已更改。", item.path };
+        pos = r.next;
+        if ( item.folder && ( r.method || r.crc ) )
+            verifyZipPayload (
+                QByteArrayView ( reinterpret_cast<const char*> ( data + r.offset ), qsizetype ( r.packed ) ),
+                item.deflated,
+                0,
+                r.crc,
+                item.path,
+                verifier
+            );
+    }
+    if ( pos != directory.end )
+        throw Error{ "ZIP 中央目录不完整。", a.path };
+}
+
+static int processZip ( const Archive& a, const QList<int>& indices, const QString* destination, const Engine& engine )
 {
     ZipMap map ( a );
     if ( !map.data )
         throw Error{ "无法映射压缩文件，请重新打开。", a.path };
-    const QString base = destination + '/';
+    const bool verify = !destination;
+    if ( verify )
+        verifyIndex ( a, map.data, engine );
+    const QString base = verify ? QString () : *destination + '/';
+    const int     jobs = int ( verify ? a.entries.size () : indices.size () );
     QList<int>    files;
-    files.reserve ( indices.size () );
+    files.reserve ( jobs );
     QSet<QString> folders;
     const auto    memory = std::min ( workerMemory, qint64 ( std::max ( 1, engine.memoryMiB ) ) * chunk );
 #ifdef Q_OS_LINUX
     // Keep the full worker pool budget, but avoid faulting a large anonymous
     // buffer for one member when the staged file can be written in chunks.
-    const auto memberLimit = std::min ( memory, 192 * chunk );
+    const auto memberLimit = std::min ( memory, ( verify ? 64 : 192 ) * chunk );
 #else
-    const auto memberLimit = memory;
+    const auto memberLimit = verify ? std::min ( memory, 64 * chunk ) : memory;
 #endif
     auto needed = [ & ] ( int i )
     {
@@ -471,8 +529,9 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
     };
     qint64 bytes = 0, largest = 1;
     int    streamed = 0;
-    for ( int i : indices )
+    for ( int j = 0; j < jobs; ++j )
     {
+        const int   i = verify ? j : indices.at ( j );
         const auto& e = a.entries.at ( i );
         if ( !e.folder )
         {
@@ -482,6 +541,8 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
             if ( e.deflated && e.size > memberLimit )
                 ++streamed;
         }
+        if ( verify )
+            continue;
         const QString parent = e.folder ? e.path : e.parent ();
         if ( !parent.isEmpty () )
             folders.insert ( parent );
@@ -494,7 +555,11 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
             throw Error{ "无法创建文件夹。", base + folder };
     }
     if ( files.isEmpty () )
+    {
+        if ( verify && engine.progress )
+            engine.progress ( 100, a.name () );
         return 0;
+    }
 
     // A single read-only mapping plus one reusable output buffer per worker.
     // Bound the sum of buffer capacities even for very uneven member sizes.
@@ -667,7 +732,7 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
                     buffer.reset ();
                     capacity = 0;
                     streamFile (
-                        base + e.path,
+                        verify ? QString () : base + e.path,
                         a.path,
                         src,
                         e,
@@ -684,7 +749,7 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
                 }
                 const void* data = src;
 #ifdef Q_OS_WIN
-                if ( e.deflated && e.size >= 64 * 1024 * 1024 )
+                if ( !verify && e.deflated && e.size >= 64 * 1024 * 1024 )
                 {
                     inflateMapped ( base + e.path, data, e, codec.get () );
                 }
@@ -732,8 +797,9 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
                         data = buffer.get ();
                     }
                     if ( libdeflate_crc32 ( 0, data, size_t ( e.size ) ) != e.dataCrc )
-                        throw Error{ "CRC 校验失败，未写入目标文件夹。", e.path };
-                    writeData ( base + e.path, data, e );
+                        throw Error{ verify ? "CRC 校验失败。" : "CRC 校验失败，未写入目标文件夹。", e.path };
+                    if ( !verify )
+                        writeData ( base + e.path, data, e );
                 }
                 advance ( quint64 ( e.size ) + 1, e.path );
             }
@@ -758,6 +824,16 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
     if ( failure )
         std::rethrow_exception ( failure );
     return streamed;
+}
+
+int testZip ( const Archive& a, const Engine& engine )
+{
+    return processZip ( a, {}, nullptr, engine );
+}
+
+int unpackZip ( const Archive& a, const QList<int>& indices, const QString& destination, const Engine& engine )
+{
+    return processZip ( a, indices, &destination, engine );
 }
 
 } // namespace az::detail

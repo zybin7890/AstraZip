@@ -900,10 +900,17 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
     return a;
 }
 
-void Engine::test ( const Archive& a, const QString& password )
+int Engine::test ( const Archive& a, const QString& password )
 {
     detail::unchanged ( a );
     notify ( "正在测试压缩包" );
+    if ( a.nativeZip && !forceExternal )
+    {
+        const int streamed = detail::testZip ( a, *this );
+        check ();
+        detail::unchanged ( a );
+        return streamed;
+    }
     if ( a.alzip || a.extra || a.zpaq )
     {
         if ( a.zpaq )
@@ -913,7 +920,7 @@ void Engine::test ( const Archive& a, const QString& password )
         else
             detail::processAlzip ( a, *this );
         detail::unchanged ( a );
-        return;
+        return 0;
     }
     command ( { "t", "-mmt=on", "--", a.zipxView ? a.source () : a.path }, password );
     if ( a.cache || !a.tarData.isNull () )
@@ -921,6 +928,7 @@ void Engine::test ( const Archive& a, const QString& password )
         std::unique_ptr<QTemporaryDir> scratch;
         command ( { "t", "--", detail::externalSource ( a, scratch ) }, password );
     }
+    return 0;
 }
 QByteArray Engine::preview ( const Archive& a, const QString& member, const QString& password )
 {

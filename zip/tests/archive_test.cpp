@@ -1868,6 +1868,7 @@ private slots:
             Engine low;
             low.memoryMiB    = 1;
             low.threads      = 4;
+            QCOMPARE ( low.test ( a ), 0 );
             const auto out   = f ( "mixed-complete" );
             auto       stats = low.extract ( a, { out, {} } );
             QCOMPARE ( stats.written, p.inputs.size () );
@@ -1916,6 +1917,7 @@ private slots:
                 auto a   = low.open ( engine.create ( p ) );
                 QVERIFY ( a.nativeZip );
                 QCOMPARE ( a.entry ( "stream.bin" ).deflated, level != 0 );
+                QCOMPARE ( low.test ( a ), level ? 1 : 0 );
                 const auto out   = f ( QString ( "stream-%1" ).arg ( level ) );
                 auto       stats = low.extract ( a, { out, {} } );
                 QCOMPARE ( stats.streamedDeflate, level ? 1 : 0 );
@@ -1948,9 +1950,71 @@ private slots:
                     Error::Cancelled
                 ) );
                 QVERIFY ( !QFileInfo::exists ( out + "-cancel" ) );
+                stop = false;
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        low.test ( a );
+                    },
+                    Error::Cancelled
+                ) );
                 low.progress  = {};
                 low.cancelled = {};
             }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void nativeZipTest ()
+    {
+        // Independent raw Deflate fixtures. Both headers deliberately agree,
+        // so the decoder itself must check byte consumption, output size and CRC.
+        const auto path = f ( "native-test.zip" );
+        auto fixture = [ & ] ( QByteArray name, QByteArray packed, quint32 size, quint32 crc )
+        {
+            QByteArray  raw;
+            QDataStream out ( &raw, QIODevice::WriteOnly );
+            out.setByteOrder ( QDataStream::LittleEndian );
+            const quint16 v = 20, flags = 0x800, method = 8, length = quint16 ( name.size () );
+            const quint32 bytes = quint32 ( packed.size () );
+            out << 0x04034b50u << v << flags << method << 0u << crc << bytes << size << length << quint16 ( 0 );
+            out.writeRawData ( name.constData (), name.size () );
+            out.writeRawData ( packed.constData (), packed.size () );
+            const auto central = quint32 ( raw.size () );
+            out << 0x02014b50u << v << v << flags << method << 0u << crc << bytes << size << length << 0u << 0u << 0u
+                << 0u;
+            out.writeRawData ( name.constData (), name.size () );
+            const auto span = quint32 ( raw.size () ) - central;
+            out << 0x06054b50u << 0u << quint16 ( 1 ) << quint16 ( 1 ) << span << central << quint16 ( 0 );
+            write ( path, raw );
+            return engine.open ( path );
+        };
+        try
+        {
+            const auto    abc = QByteArray::fromHex ( "4b4c4a0600" ), empty = QByteArray::fromHex ( "0300" );
+            const quint32 crc = 0x352441c2;
+            auto          a   = fixture ( "nested/item", abc, 3, crc );
+            QVERIFY ( a.nativeZip && a.entry ( "nested" ).synthetic );
+            QCOMPARE ( engine.test ( a ), 0 );
+            QVERIFY ( !QFileInfo::exists ( f ( "nested" ) ) );
+            const auto folder = fixture ( "folder/", empty, 0, 0 );
+            QVERIFY ( folder.nativeZip && folder.entry ( "folder" ).folder );
+            QCOMPARE ( engine.test ( folder ), 0 );
+            QVERIFY ( fails ( [ & ] { engine.test ( a ); } ) ); // Previous file was replaced.
+            auto reject = [ & ] ( const Archive& bad )
+            {
+                QVERIFY ( bad.nativeZip );
+                QVERIFY ( fails ( [ & ] { engine.test ( bad ); } ) );
+            };
+            reject ( fixture ( "item", abc, 3, crc + 1 ) );
+            reject ( fixture ( "item", abc, 2, crc ) );
+            reject ( fixture ( "item", abc, 4, crc ) );
+            reject ( fixture ( "item", abc + "!", 3, crc ) );
+            reject ( fixture ( "item", abc.chopped ( 1 ), 3, crc ) );
+            reject ( fixture ( "folder/", empty + "!", 0, 0 ) );
+            reject ( fixture ( "folder/", abc, 0, 0 ) );
         }
         catch ( const Error& e )
         {
@@ -2113,6 +2177,7 @@ private slots:
             const auto    a   = engine.open ( path );
             QVERIFY ( a.nativeZip );
             QCOMPARE ( a.comment, "notes" );
+            QCOMPARE ( engine.test ( a ), 0 );
             QCOMPARE ( engine.preview ( a, key ), "abc" );
             QCOMPARE ( engine.extract ( a, { f ( "wide-out" ), { "资料" } } ).written, 1 );
             QCOMPARE ( bytes ( f ( "wide-out/" ) + key ), "abc" );
@@ -2124,6 +2189,7 @@ private slots:
             corrupt[ payload ] = 'z';
             write ( path, corrupt );
             const auto bad = engine.open ( path );
+            QVERIFY ( fails ( [ & ] { engine.test ( bad ); } ) );
             QVERIFY ( fails (
                 [ & ]
                 {

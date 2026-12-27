@@ -190,23 +190,27 @@ int commandLine ( const QStringList& args )
                 out[ "codepage" ] = codepage;
             }
             const auto a    = engine.open ( rest.takeFirst (), password, codepage );
-            out[ "engine" ] = a.zpaq                        ? "libzpaq"
-                            : ( a.alzip || a.extra )        ? "AstraZip"
-                            : a.nativeZip && op != "--test" ? "libdeflate"
-                                                            : "7z";
+            out[ "engine" ] = a.zpaq                 ? "libzpaq"
+                            : ( a.alzip || a.extra ) ? "AstraZip"
+                            : a.nativeZip            ? "libdeflate"
+                                                     : "7z";
             out[ "format" ] = a.format;
             out[ "files" ]  = a.files;
             out[ "bytes" ]  = a.unpacked;
             out[ "listMs" ] = timer.elapsed ();
+            auto reportStreams = [ & ] ( int streamed, int total )
+            {
+                if ( streamed )
+                {
+                    out[ "engine" ]          = streamed == total ? "zlib" : "libdeflate+zlib";
+                    out[ "streamedDeflate" ] = streamed;
+                }
+            };
             if ( op == "--extract-to" )
             {
                 options.selection = rest;
                 const auto info   = engine.extract ( a, options, password );
-                if ( info.streamedDeflate )
-                {
-                    out[ "engine" ] = info.streamedDeflate == info.written + info.skipped ? "zlib" : "libdeflate+zlib";
-                    out[ "streamedDeflate" ] = info.streamedDeflate;
-                }
+                reportStreams ( info.streamedDeflate, info.written + info.skipped );
                 out[ "files" ]   = info.written;
                 out[ "skipped" ] = info.skipped;
                 out[ "renamed" ] = info.renamed;
@@ -219,7 +223,7 @@ int commandLine ( const QStringList& args )
                 }
             }
             else if ( op == "--test" )
-                engine.test ( a, password );
+                reportStreams ( engine.test ( a, password ), a.files );
             else
             {
                 QJsonArray entries;

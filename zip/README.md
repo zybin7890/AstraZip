@@ -129,6 +129,7 @@ Debian 软件包保留统一入口 `astrazip`。命令行模式只加载归档�
 ~~~
 
 - 在操作参数和第一个路径之间可以使用 -- 分隔，如 `--list -- "资料 2026.egg"`。Windows 使用 Unicode 命令行读取路径和选区名称。
+- `--test` 与界面的压缩包测试共用校验逻辑。内置引擎可直接校验普通 ZIP 的数据长度、CRC32 和 Deflate 输入消耗，不写出解压文件。超过 64 MiB 或解码预算的 Deflate 项由 zlib 流式校验。JSON 的 `engine` 标明实际使用的引擎，`streamedDeflate` 表示采用流式解码的项目数。
 - --engine auto 默认自动选择。--engine 7z 可让 ZIP 和 7Z 使用外部 7-Zip 进行对比。ZPAQ、ALZ、EGG、ASAR 和 UUEncode 使用内置目录解析器。未带校验信息的 ASAR 和传统 UUEncode 可检查格式及数据长度，无法检出所有内容改动。
 - --conflict rename、skip、replace 分别表示改名、跳过、覆盖。默认 rename。--create 依据输出扩展名选择格式，目标已存在时拒绝创建。
 - `--codepage N` 可为 `--list`、`--test`、`--extract-to` 指定 ZIP 或 ZIPX 的旧文件名编码。可选 936（GBK）、950（Big5）、932（日语）、949（韩语）、874、1250 至 1258、65001（UTF-8）。省略时自动检测。指定编码时 JSON 返回 `codepage`，加密包可以同时传 `--password-stdin`。

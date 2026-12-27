@@ -673,6 +673,109 @@ private slots:
         }
     }
 
+    void eggAzo ()
+    {
+        // Self-generated unencrypted EGG. The first two 3-byte payloads
+        // encode Q + a distance-1 match and v + history slot 23. The last
+        // sub-block stores filtered bytes. Each sub-block resets its state.
+        const auto sample = QByteArray::fromHex (
+            "45474741000107000000000000002282e208e390850a000000009200000000000000ac91850a000500712e62696e"
+            "0b95862c0009000040ba19e05bdb01002282e208130cb5020301920000004b00000020f77e242282e208"
+            "310100000065000000030000006651a7290000001a000000030000001976c5d0"
+            "00000013000000130000000001e800000000e9ffffffffe80123456700e90a0000000000000000000000002282e208"
+        );
+        const auto plain = QByteArray ( 101, 'Q' ) + QByteArray ( 26, 'v' )
+                         + QByteArray::fromHex ( "01e8ffffffffe9f9ffffffe80123456700e90a" );
+        const auto path = f ( "azo.egg" ), dest = f ( "azo-out" );
+        try
+        {
+            write ( path, sample );
+            const auto a = engine.open ( path );
+            QCOMPARE ( a.entry ( "q.bin" ).method, "AZO" );
+            engine.test ( a );
+            QCOMPARE ( engine.preview ( a, "q.bin" ), plain );
+            QCOMPARE ( engine.extract ( a, { dest, { "q.bin" } } ).written, 1 );
+            QCOMPARE ( bytes ( dest + "/q.bin" ), plain );
+            Pack p;
+            p.path         = f ( "azo.zip" );
+            const auto zip = engine.open ( engine.convert ( a, p ) );
+            QCOMPARE ( engine.preview ( zip, "q.bin" ), plain );
+
+            write ( dest + "/q.bin", "keep" );
+            bool   stop = false;
+            Engine cancel;
+            cancel.progress = [ & ] ( int percent, const QString& )
+            {
+                stop = percent > 0;
+            };
+            cancel.cancelled = [ & ]
+            {
+                return stop;
+            };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    cancel.extract ( a, { dest, {}, Conflict::Replace } );
+                },
+                Error::Cancelled
+            ) );
+            QCOMPARE ( bytes ( dest + "/q.bin" ), "keep" );
+
+            // A full MiB leaves no room for the probability model under this
+            // budget. Reject the declaration before reading the short stream.
+            const auto large = f ( "azo-limit.egg" );
+            write (
+                large,
+                QByteArray::fromHex (
+                    "45474741000107000000000000002282e208e390850a000000000000100000000000ac91850a000500712e62696e"
+                    "0b95862c0009000040ba19e05bdb01002282e208130cb5020301000010001b000000000000002282e208"
+                    "31000010000000000001001000017a0000000000000000000000002282e208"
+                )
+            );
+            Engine limited;
+            limited.memoryMiB   = 1;
+            const auto oversize = limited.open ( large );
+            try
+            {
+                limited.extract ( oversize, { dest, {}, Conflict::Replace } );
+                QFAIL ( "AZO exceeded the decoder budget" );
+            }
+            catch ( const Error& e )
+            {
+                QVERIFY ( e.message.contains ( "解码缓存上限" ) );
+            }
+            QCOMPARE ( bytes ( dest + "/q.bin" ), "keep" );
+
+            // Outer CRC, version, size XOR, match length, end marker.
+            const auto start = sample.indexOf ( QByteArray::fromHex ( "310100000065" ) );
+            QVERIFY ( start >= 8 );
+            for ( const qsizetype offset : { start - 8, start, start + 13, start + 15, sample.size () - 5 } )
+            {
+                auto bad = sample;
+                bad[ offset ] ^= 1;
+                write ( path, bad );
+                const auto damaged = engine.open ( path );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.test ( damaged );
+                    }
+                ) );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.extract ( damaged, { dest, {}, Conflict::Replace } );
+                    }
+                ) );
+                QCOMPARE ( bytes ( dest + "/q.bin" ), "keep" );
+            }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+
     void eggBlocks ()
     {
         // One EGG member, four independently encoded blocks. No third-party archive.

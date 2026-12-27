@@ -31,11 +31,11 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.10.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_1.11.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```
 
-## ALZ 方法 1
+## ALZ 方法 1 和 EGG 方法 3
 
-解码器随源码构建，无需另装 libbz2。保留 `zip/alzbzip.h`。构建测试目标后，运行 `build/zip/archive_test alzBzip2 eggBlocks`（Windows 使用 `archive_test.exe`）可检查 ALZ 的变种 BZip2 和 EGG 多块解码。测试包含 ALZ 数据块之间的非字节对齐、预览、提取、转存、损坏数据拒绝和取消。
+两个解码器随源码构建，保留 `zip/alzbzip.h` 和 `zip/eggazo.h`，无需另装 libbz2 或 AZO 库。构建测试目标后，运行 `build/zip/archive_test alzBzip2 eggBlocks eggAzo`（Windows 使用 `archive_test.exe`）可检查 ALZ 的变种 BZip2、EGG 多块解码和 AZO v1 的历史引用、重叠复制与 x86 逆过滤。测试覆盖预览、提取、转存、解码内存上限、损坏数据拒绝和取消。

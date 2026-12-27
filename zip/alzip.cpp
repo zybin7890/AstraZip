@@ -3,6 +3,7 @@
 // https://github.com/alkegi/docs/blob/master/egg.md
 #include "alzbzip.h"
 #include "archive.h"
+#include "eggazo.h"
 
 #include <algorithm>
 #include <libdeflate.h>
@@ -600,7 +601,7 @@ struct Decoder
         }
         else if ( b.method == Index::Azo )
         {
-            throw Error{ "暂不支持 EGG 的 AZO 压缩方法。", path };
+            eggazo::decode ( input, b.size, engine, consume );
         }
         else if ( b.method == Index::Deflate && b.size <= std::min ( 128, engine.memoryMiB ) * MiB )
         {

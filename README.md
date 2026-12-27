@@ -66,7 +66,7 @@
 
 Debian 版的命令行操作可以直接运行，无需加载桌面界面。处理 TAR.GZ、TAR.XZ 等归档时，符合条件的内层 TAR 可重复利用已校验的解码结果。系统需提供 7zip，解压部分 RAR 和 CBR 时还需 7zip-rar。程序不写入 RAR 或 LZH。
 
-旧版 ALZ 使用的 BZip2 变种（方法 1）现在可以直接测试、预览、提取和转存。适用于未加密的单卷、非固实归档。ALZ 和 EGG 均为只读格式，具体支持的压缩方法见[格式表](zip/README.md)。
+可直接测试、预览、提取和转存使用 AZO v1（方法 3）的 EGG，以及使用 BZip2 变种（方法 1）的 ALZ。两种格式均只读，限未加密的单卷、非固实归档。EGG 中的 AZO 支持 x86 过滤，暂不支持单独打开 .azo 文件。其他方法和解码上限见[格式表](zip/README.md)。
 
 Windows 创建归档时可选「EXE 自解压 (7Z)」。它使用标准的 7-Zip 自解压模块，收件人可以直接选择保存位置。此选项不支持分卷。
 
@@ -79,7 +79,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.10.0_amd64.deb
+sudo apt install ./astrazip_1.11.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

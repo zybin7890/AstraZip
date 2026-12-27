@@ -16,6 +16,8 @@ The Debian package ships two AstraZip executables. Both include the same archive
 
 The ALZ method 1 decoder in `zip/alzbzip.h` is part of AstraZip. It implements the bitstream described in the [ALZ format notes, section 5.1](https://github.com/alkegi/docs/blob/master/alz.md#51-alz-modified-bzip2). It adds no third-party runtime or library.
 
+The EGG method 3 decoder in `zip/eggazo.h` implements AZO v1 independently, following [Appendix A of the EGG format notes](https://github.com/alkegi/docs/blob/c9f27e2b8213f2489e4aa2246fc3655b33bd4747/egg.md#a-azo-compression-algorithm) (CC0 1.0). It adds no third-party runtime or library.
+
 AstraZip uses the unmodified [7-Zip 26.06](https://www.7-zip.org/download.html) executable and library on Windows. Copyright © 1999–2026 Igor Pavlov and other contributors. The distribution includes LGPL 2.1 or later code, the unRAR restriction and BSD notices. See licenses/7-Zip/License.txt and licenses/LGPL-2.1.txt. Matching [7-Zip source](https://www.7-zip.org/a/7z2606-src.7z) is available from the author. The DLL and CLI may be replaced by the user. Debian uses the distribution's 7zip package.
 
 AstraZip contains the standard, unmodified 7-Zip 26.06 `7z.sfx` GUI extraction module on Windows, covered by the LGPL terms above. Selecting EXE embeds that module in the output archive. When distributing these files, include 7-Zip's copyright, license notices, and corresponding source information. AstraZip uses selected C sources of [libdeflate 1.27](https://github.com/ebiggers/libdeflate/tree/v1.27). See zip/third_party/libdeflate/COPYING for the MIT license and author credits.

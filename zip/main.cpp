@@ -109,7 +109,10 @@ int main ( int argc, char** argv )
     QList<char*> qtArgs ( argv, argv + count );
     qtArgs.append ( nullptr );
     QApplication app ( count, qtArgs.data () );
-    QStringList  args;
+#ifdef Q_OS_LINUX
+    app.setDesktopFileName ( "astrazip" );
+#endif
+    QStringList args;
     for ( int i = 1, j = 1; i < count; ++i )
     {
         while ( j < argc && argv[ j ] != qtArgs.at ( i ) )

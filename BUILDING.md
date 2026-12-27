@@ -31,11 +31,13 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.11.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_1.12.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```
 
-## ALZ 方法 1 和 EGG 方法 3
+## ALZ 和 EGG 测试
 
-两个解码器随源码构建，保留 `zip/alzbzip.h` 和 `zip/eggazo.h`，无需另装 libbz2 或 AZO 库。构建测试目标后，运行 `build/zip/archive_test alzBzip2 eggBlocks eggAzo`（Windows 使用 `archive_test.exe`）可检查 ALZ 的变种 BZip2、EGG 多块解码和 AZO v1 的历史引用、重叠复制与 x86 逆过滤。测试覆盖预览、提取、转存、解码内存上限、损坏数据拒绝和取消。
+两个解码器随源码构建，保留 `zip/alzbzip.h` 和 `zip/eggazo.h`，无需另装 libbz2 或 AZO 库。构建测试目标后，运行 `build/zip/archive_test alzBzip2 eggBlocks eggAzo eggSolid`（Windows 使用 `archive_test.exe`）可检查 ALZ 的变种 BZip2、EGG 多块解码和 AZO v1 的历史引用、重叠复制与 x86 逆过滤。测试覆盖预览、提取、转存、解码内存上限、损坏数据拒绝和取消。固实 EGG 用例还会验证连续 Deflate 字典、独立流复位、跨文件块、目录和末块 CRC。
+
+如需在命令行或界面中复测，使用 Python 3.9 以上版本执行 `python zip/tests/solid_egg.py egg-samples`。目标目录须为新目录。`truth.json` 给出每份样本的预期结果和 SHA-256。打开 `preview.egg` 后选中 `body.txt`，按 F3 检查跨块的中文文本。生成器只依赖 Python 标准库，构建和使用程序均无需 Python。

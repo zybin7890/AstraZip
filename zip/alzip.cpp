@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <libdeflate.h>
 #include <limits>
+#include <QBitArray>
 #include <QBuffer>
 #include <QDir>
 #include <QFile>
 #include <QProcess>
 #include <QtEndian>
 #include <QTimeZone>
+#include <zlib.h>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #else
@@ -49,7 +51,7 @@ namespace detail
 namespace
 {
 using Index           = AlzipIndex;
-constexpr quint32 alz = 0x015a4c41, egg = 0x41474745;
+constexpr quint32 alz = 0x015a4c41, egg = 0x41474745, solidHeader = 0x24e5a060;
 constexpr quint32 fileHeader = 0x0a8590e3, blockHeader = 0x02b50c13, end = 0x08e28222;
 constexpr quint32 filename = 0x0a8591ac, comment = 0x04c63672, windows = 0x2c86950b, posix = 0x1ee922e5,
                   dummy    = 0x07463307;
@@ -337,8 +339,8 @@ struct Directory
     {
         if ( tag == 0x24f5a262 )
             split ();
-        if ( tag == 0x24e5a060 )
-            throw Error{ "暂不支持固实 EGG 压缩包。" };
+        if ( tag == solidHeader )
+            invalid ();
         if ( tag == 0x08d144a8 || tag == 0x08d1470f )
             encrypted ();
         if ( tag == blockHeader || tag == fileHeader || tag == egg )
@@ -412,16 +414,45 @@ struct Directory
         }
         // Other length-prefixed fields are optional metadata and can be skipped.
     }
+    void eggBlock ( Entry& e, qint64& remaining )
+    {
+        check ( engine );
+        const auto method = r.byte ();
+        r.take ( 1 ); // Compression hint.
+        const auto size = r.dword (), length = r.dword (), crc = r.dword ();
+        if ( method > 4 || size > remaining || r.dword () != end )
+            invalid ();
+        if ( a.solid && method != Index::Deflate )
+            throw Error{ "固实 EGG 目前只支持全部数据块使用 Deflate 的压缩包。" };
+        if ( a.solid && !length )
+            invalid ();
+        block ( e, Index::Method ( method ), crc, size, length );
+        remaining -= size;
+    }
+
     void readEgg ()
     {
         r.take ( 10 );
         quint32 tag = r.dword ();
         while ( tag != end )
         {
-            extra ( tag );
+            if ( tag == solidHeader )
+            {
+                // EGG 6.2: one empty Solid Info field in the prefix.
+                if ( a.solid || r.byte () || r.word () )
+                    invalid ();
+                a.solid = true;
+            }
+            else
+                extra ( tag );
             tag = r.dword ();
         }
-        tag = r.dword ();
+        // In solid EGG the file table precedes all data. A block can span
+        // multiple members, so it has no single owner in the directory.
+        Entry shared;
+        shared.packed    = 0;
+        qint64 remaining = 0;
+        tag              = r.dword ();
         while ( tag != end )
         {
             if ( tag == comment || tag == dummy )
@@ -430,7 +461,15 @@ struct Directory
                 tag = r.dword ();
                 continue;
             }
-            if ( tag != fileHeader )
+            if ( a.solid && tag == blockHeader )
+            {
+                if ( a.entries.isEmpty () )
+                    invalid ();
+                eggBlock ( shared, remaining );
+                tag = r.dword ();
+                continue;
+            }
+            if ( tag != fileHeader || ( a.solid && !index.blocks.isEmpty () ) )
                 invalid ();
             const auto id = r.dword ();
             if ( ids.contains ( id ) )
@@ -442,24 +481,33 @@ struct Directory
             quint8 attr = 0;
             while ( ( tag = r.dword () ) != end )
                 extra ( tag, &e, &attr );
-            qint64 left = e.size;
-            while ( ( tag = r.dword () ) == blockHeader )
+            tag = r.dword ();
+            if ( a.solid )
             {
-                check ( engine );
-                auto method = r.byte ();
-                r.take ( 1 ); // Compression hint.
-                const auto size = r.dword (), length = r.dword (), crc = r.dword ();
-                if ( method > 4 || size > left || r.dword () != end )
+                if ( e.size > std::numeric_limits<qint64>::max () - remaining )
                     invalid ();
-                block ( e, Index::Method ( method ), crc, size, length );
-                left -= size;
+                remaining += e.size;
+                if ( e.size )
+                {
+                    e.method = "Deflate";
+                    e.packed = -1; // A shared block has no per-file compressed length or CRC.
+                }
             }
-            if ( left )
-                invalid ();
+            else
+            {
+                qint64 left = e.size;
+                while ( tag == blockHeader )
+                {
+                    eggBlock ( e, left );
+                    tag = r.dword ();
+                }
+                if ( left )
+                    invalid ();
+            }
             ids.insert ( id, int ( a.entries.size () ) );
             append ( std::move ( e ), attr );
         }
-        if ( !r.data.isEmpty () )
+        if ( remaining || !r.data.isEmpty () )
             invalid ();
     }
 };
@@ -566,6 +614,14 @@ struct Decoder
         libdeflate_free_decompressor
     };
 
+    void report ( qint64 n, const QString& path )
+    {
+        done += n;
+        const int percent = total ? int ( 100. * double ( done ) / double ( total ) ) : 100;
+        if ( engine.progress && percent != last )
+            engine.progress ( last = percent, path );
+    }
+
     void unpack ( const Index::Block& b, const QString& path, QIODevice* output )
     {
         check ( engine );
@@ -581,10 +637,7 @@ struct Decoder
                 throw Error{ "无法写入解压数据。", path };
             crc = libdeflate_crc32 ( crc, bytes.data (), size_t ( bytes.size () ) );
             left -= bytes.size ();
-            done += bytes.size ();
-            const int percent = total ? int ( 100. * double ( done ) / double ( total ) ) : 100;
-            if ( engine.progress && percent != last )
-                engine.progress ( last = percent, path );
+            report ( bytes.size (), path );
         };
         if ( b.method == Index::Store )
         {
@@ -630,6 +683,118 @@ struct Decoder
         }
         if ( left || crc != b.crc )
             throw Error{ "块长度或 CRC 校验失败。", path };
+    }
+};
+
+// Decode each record once in archive order. A member may begin in the
+// preceding block and a block may end in the following member. Only a
+// complete Deflate stream (Z_STREAM_END) resets the history for the next
+// record. A block CRC is checked before the staged output can be committed.
+class SolidReader
+{
+    Q_DISABLE_COPY_MOVE ( SolidReader )
+    Decoder&                   decoder;
+    const QList<Index::Block>& blocks;
+    const Index::Block*        active = nullptr;
+    qsizetype                  next   = 0;
+    qint64                     left   = 0;
+    quint32                    crc    = 0;
+    bool                       ended  = true;
+    z_stream                   stream{};
+    QByteArray                 output{ 128 * 1024, Qt::Uninitialized };
+    QByteArrayView             input, pending;
+
+    bool fill ()
+    {
+        for ( ;; )
+        {
+            check ( decoder.engine );
+            if ( !active )
+            {
+                if ( next == blocks.size () )
+                {
+                    if ( !ended )
+                        throw Error{ "固实 EGG 的 Deflate 数据流未正常结束。" };
+                    return false;
+                }
+                if ( next && ended && inflateReset ( &stream ) != Z_OK )
+                    invalid ();
+                active = &blocks.at ( next++ );
+                input  = decoder.data.sliced ( active->offset, active->packed );
+                left   = active->size;
+                crc    = 0;
+            }
+            if ( !stream.avail_in && !input.isEmpty () )
+            {
+                const auto chunk = std::min ( input.size (), output.size () );
+                stream.next_in   = const_cast<Bytef*> ( reinterpret_cast<const Bytef*> ( input.data () ) );
+                stream.avail_in  = uInt ( chunk );
+                input            = input.sliced ( chunk );
+            }
+            stream.next_out    = reinterpret_cast<Bytef*> ( output.data () );
+            stream.avail_out   = uInt ( output.size () );
+            const auto before  = stream.avail_in;
+            const auto rc      = inflate ( &stream, Z_NO_FLUSH );
+            const auto n       = output.size () - stream.avail_out;
+            const bool drained = !stream.avail_in && input.isEmpty ();
+            ended              = rc == Z_STREAM_END;
+            // When a record exactly filled the buffer, the last drain can
+            // legitimately return Z_BUF_ERROR without producing more bytes.
+            if ( n > left || ( ended && !drained ) || ( !drained && !n && stream.avail_in == before )
+                 || ( rc != Z_OK && !ended && !( rc == Z_BUF_ERROR && drained && !n ) ) )
+                invalid ();
+            if ( n )
+            {
+                pending = QByteArrayView ( output.constData (), n );
+                crc     = libdeflate_crc32 ( crc, pending.data (), size_t ( n ) );
+                left -= n;
+            }
+            if ( ended || ( drained && stream.avail_out ) )
+            {
+                if ( left || crc != active->crc )
+                    throw Error{ "固实 EGG 块长度或 CRC 校验失败。" };
+                active = nullptr;
+            }
+            if ( n )
+                return true;
+        }
+    }
+
+public:
+    SolidReader ( Decoder& decoder, const QList<Index::Block>& blocks )
+        : decoder ( decoder )
+        , blocks ( blocks )
+    {
+        if ( inflateInit2 ( &stream, -MAX_WBITS ) != Z_OK )
+            throw Error{ "无法初始化 Deflate 解码器。" };
+    }
+
+    ~SolidReader ()
+    {
+        inflateEnd ( &stream );
+    }
+
+    void readMember ( const Entry& entry, QIODevice* sink )
+    {
+        qint64 remaining = entry.size;
+        while ( remaining )
+        {
+            check ( decoder.engine );
+            if ( pending.isEmpty () && !fill () )
+                invalid ();
+            const auto n = std::min<qint64> ( remaining, pending.size () );
+            if ( sink && sink->write ( pending.data (), n ) != n )
+                throw Error{ "无法写入解压数据。", entry.path };
+            pending = pending.sliced ( qsizetype ( n ) );
+            remaining -= n;
+            decoder.report ( n, entry.path );
+        }
+    }
+
+    void finish ()
+    {
+        if ( !pending.isEmpty () || fill () )
+            invalid ();
     }
 };
 } // namespace
@@ -692,20 +857,36 @@ QByteArray processAlzip (
         for ( auto i : selection )
             if ( !a.entries.at ( i ).folder )
                 total += a.entries.at ( i ).size;
-    Decoder decoder{ mapped ( source, a.size ), engine, total };
+    Decoder decoder{ mapped ( source, a.size ), engine, a.solid ? a.unpacked : total };
     QBuffer buffer;
     if ( preview
          && ( selection.size () != 1 || total > Engine::previewLimit || !buffer.open ( QIODevice::WriteOnly ) ) )
         throw Error{ "无法预览指定文件。" };
-    const auto count = selection.isEmpty () ? a.entries.size () : selection.size ();
+    // Solid records are shared. Verify the full stream, but open files
+    // and write bytes only for members in the requested selection.
+    std::unique_ptr<SolidReader> solid;
+    QBitArray                    chosen;
+    if ( a.solid )
+    {
+        solid = std::make_unique<SolidReader> ( decoder, index.blocks );
+        if ( !selection.isEmpty () )
+        {
+            chosen.resize ( a.entries.size () );
+            for ( int i : selection )
+                chosen.setBit ( i );
+        }
+    }
+    const bool walkAll = a.solid || selection.isEmpty ();
+    const auto count   = walkAll ? a.entries.size () : selection.size ();
     for ( int n = 0; n < count; ++n )
     {
         check ( engine );
-        const int   i = selection.isEmpty () ? n : selection.at ( n );
-        const auto& e = a.entries.at ( i );
+        const int   i      = walkAll ? n : selection.at ( n );
+        const auto& e      = a.entries.at ( i );
+        const bool  wanted = chosen.isEmpty () || chosen.testBit ( i );
         QFile       file;
-        QIODevice*  sink = preview ? &buffer : nullptr;
-        if ( !stage.isEmpty () )
+        QIODevice*  sink = preview && wanted ? &buffer : nullptr;
+        if ( wanted && !stage.isEmpty () )
         {
             const QString dst = QDir ( stage ).filePath ( e.path );
             if ( !QDir ().mkpath ( e.folder ? dst : QFileInfo ( dst ).absolutePath () ) )
@@ -720,8 +901,11 @@ QByteArray processAlzip (
         }
         if ( e.folder )
             continue;
-        for ( int k = index.first.at ( i ); k < index.first.at ( i + 1 ); ++k )
-            decoder.unpack ( index.blocks.at ( k ), e.path, sink );
+        if ( solid )
+            solid->readMember ( e, sink );
+        else
+            for ( int k = index.first.at ( i ); k < index.first.at ( i + 1 ); ++k )
+                decoder.unpack ( index.blocks.at ( k ), e.path, sink );
         if ( file.isOpen () )
         {
             if ( !file.flush () || file.size () != e.size )
@@ -736,6 +920,8 @@ QByteArray processAlzip (
                 throw Error{ "保存文件失败。", e.path };
         }
     }
+    if ( solid )
+        solid->finish ();
     check ( engine );
     return buffer.data ();
 }

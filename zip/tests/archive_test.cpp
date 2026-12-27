@@ -776,6 +776,121 @@ private slots:
         }
     }
 
+    void eggSolid ()
+    {
+        // File boundaries are at 3, 32 and 47 bytes. The four raw Deflate
+        // records end at 5, 25, 45 and 47. Record three needs record two's
+        // history. The other two boundaries have explicit end-of-streams.
+        const QByteArray plain = "ABCDEqrstuvwxyz0123456789qrstuvwxyz0123456789xy";
+        QByteArray       buf;
+        QDataStream      out ( &buf, QIODevice::WriteOnly );
+        out.setByteOrder ( QDataStream::LittleEndian );
+        constexpr quint32 end = 0x08e28222;
+        out << quint32 ( 0x41474745 ) << quint16 ( 0x0100 ) << quint32 ( 7 ) << quint32 ( 0 ) << quint32 ( 0x24e5a060 )
+            << quint8 ( 0 ) << quint16 ( 0 ) << end;
+        quint32 id     = 0;
+        auto    member = [ & ] ( QByteArray name, quint64 n, quint8 attr = 0 )
+        {
+            out << quint32 ( 0x0a8590e3 ) << id++ << n << quint32 ( 0x0a8591ac ) << quint8 ( 0 )
+                << quint16 ( name.size () );
+            out.writeRawData ( name.constData (), int ( name.size () ) );
+            out << quint32 ( 0x2c86950b ) << quint8 ( 0 ) << quint16 ( 9 ) << quint64 ( 0 ) << attr << end;
+        };
+        member ( "first.txt", 3 );
+        member ( "docs", 0, 128 );
+        member ( "docs/body.txt", 29 );
+        member ( "docs/empty.txt", 0 );
+        member ( "last.txt", 15 );
+        member ( "empty", 0, 128 );
+        auto record = [ & ] ( quint32 n, quint32 crc, QByteArray data )
+        {
+            const auto off = buf.size ();
+            out << quint32 ( 0x02b50c13 ) << quint8 ( 1 ) << quint8 ( 6 ) << n << quint32 ( data.size () ) << crc
+                << end;
+            out.writeRawData ( data.constData (), int ( data.size () ) );
+            return off;
+        };
+        const auto first = record ( 5, 0x72d31ad5, QByteArray::fromHex ( "73747276710500" ) );
+        record ( 20, 0x93f4343d, QByteArray::fromHex ( "2a2c2a2e292d2bafa8ac3230343236313533b7b004000000ffff" ) );
+        const auto linked = record ( 20, 0x93f4343d, QByteArray::fromHex ( "2bc4220600" ) );
+        const auto last   = record ( 2, 0x8fe62899, QByteArray::fromHex ( "aba80400" ) );
+        out << end;
+        const auto    path = f ( "solid.egg" ), dest = f ( "egg-solid" );
+        const QString body = "docs/body.txt";
+        try
+        {
+            write ( path, buf );
+            const auto a = engine.open ( path );
+            QVERIFY ( a.solid && !a.editable () );
+            QCOMPARE ( a.method, "Deflate" );
+            QCOMPARE ( a.unpacked, plain.size () );
+            QCOMPARE ( a.files, 4 );
+            QCOMPARE ( a.folders, 2 );
+            QCOMPARE ( a.entry ( body ).packed, -1 );
+            QVERIFY ( a.entry ( body ).crc.isEmpty () );
+            engine.test ( a );
+            QCOMPARE ( engine.preview ( a, body ), plain.mid ( 3, 29 ) );
+            QCOMPARE ( engine.preview ( a, "last.txt" ), plain.mid ( 32 ) );
+            QCOMPARE ( engine.preview ( a, "docs/empty.txt" ), QByteArray{} );
+            QCOMPARE ( engine.extract ( a, { dest, { "docs" } } ).written, 2 );
+            QCOMPARE ( bytes ( dest + '/' + body ), plain.mid ( 3, 29 ) );
+            QVERIFY ( QFileInfo ( dest + "/docs/empty.txt" ).isFile () );
+            QVERIFY ( !QFileInfo::exists ( dest + "/first.txt" ) && !QFileInfo::exists ( dest + "/last.txt" ) );
+            const auto all = f ( "egg-all" );
+            QCOMPARE ( engine.extract ( a, { all } ).written, 4 );
+            QCOMPARE ( bytes ( all + "/first.txt" ) + bytes ( all + '/' + body ) + bytes ( all + "/last.txt" ), plain );
+            QVERIFY ( QFileInfo ( all + "/empty" ).isDir () );
+            Pack p;
+            p.path         = f ( "solid-convert.zip" );
+            const auto zip = engine.open ( engine.convert ( a, p ) );
+            QCOMPARE ( engine.preview ( zip, body ), plain.mid ( 3, 29 ) );
+
+            write ( dest + '/' + body, "keep" );
+            const Unpack replace{ dest, { body }, Conflict::Replace };
+            bool         stop = false;
+            Engine       cancel;
+            cancel.progress = [ & ] ( int percent, const QString& )
+            {
+                stop = percent > 0;
+            };
+            cancel.cancelled = [ & ]
+            {
+                return stop;
+            };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    cancel.extract ( a, replace );
+                },
+                Error::Cancelled
+            ) );
+            QCOMPARE ( bytes ( dest + '/' + body ), "keep" );
+            for ( auto offset : { first + 6, linked + 4, last + 10, last + 14 } )
+            {
+                auto damaged = buf;
+                damaged[ offset ] ^= ( offset == linked + 4 ? 3 : 1 );
+                write ( path, damaged );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.test ( engine.open ( path ) );
+                    }
+                ) );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.extract ( engine.open ( path ), replace );
+                    }
+                ) );
+                QCOMPARE ( bytes ( dest + '/' + body ), "keep" );
+            }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+
     void eggBlocks ()
     {
         // One EGG member, four independently encoded blocks. No third-party archive.

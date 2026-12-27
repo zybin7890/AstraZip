@@ -16,6 +16,7 @@
 #include <QFontDatabase>
 #include <QHeaderView>
 #include <QHelpEvent>
+#include <QHoverEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -166,6 +167,13 @@ private slots:
         QVERIFY ( page && page->isVisible () );
         QVERIFY ( page->findChild<QAbstractButton*> ( "startOpen" )->isEnabled () );
         shot ( window.get (), "home" );
+        if ( !pictures.isEmpty () )
+        {
+            const QPoint spot ( page->width () / 2 - 17, page->height () / 4 );
+            QHoverEvent  hover ( QEvent::HoverMove, spot, page->mapToGlobal ( spot ), QPoint ( -1, -1 ) );
+            QApplication::sendEvent ( page, &hover );
+            shot ( window.get (), "home-hover" );
+        }
         bool seen          = false;
         auto welcomeDialog = onModal (
             [ & ]
@@ -192,6 +200,42 @@ private slots:
         );
         QTest::mouseClick ( page->findChild<QAbstractButton*> ( "startNew" ), Qt::LeftButton );
         QVERIFY ( seen );
+    }
+    void keyboardStartPage ()
+    {
+        Window session ( temp.filePath ( "start-page.ini" ) );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        auto* open   = session.findChild<QAbstractButton*> ( "startOpen" );
+        auto* create = session.findChild<QAbstractButton*> ( "startNew" );
+        QVERIFY ( open && create && create->isVisible () );
+        open->setFocus ( Qt::TabFocusReason );
+        QTest::keyClick ( open, Qt::Key_Tab );
+        QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( create ) );
+        shot ( &session, "home-focus" );
+        for ( auto key : { Qt::Key_Return, Qt::Key_Enter, Qt::Key_Space } )
+        {
+            bool seen   = false;
+            auto prompt = onModal (
+                [ & ]
+                {
+                    auto* dialog = modal ( "packDialog" );
+                    if ( dialog )
+                    {
+                        seen = true;
+                        QTest::keyClick ( dialog, Qt::Key_Escape );
+                    }
+                }
+            );
+            QTest::keyClick ( session.focusWidget (), key );
+            QVERIFY ( seen );
+            // The offscreen plugin has no window manager to reactivate the parent.
+            if ( qApp->platformName () == "offscreen" )
+                session.activateWindow ();
+            QTRY_VERIFY ( session.isActiveWindow () );
+            QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( create ) );
+        }
     }
     void referenceArchive ()
     {
@@ -267,6 +311,51 @@ private slots:
         QTest::mouseClick ( header->viewport (), Qt::LeftButton, Qt::NoModifier, center );
         QCOMPARE ( header->sortIndicatorOrder (), order );
         window->findChild<QAction*> ( "act-close" )->trigger ();
+    }
+    void columnLayout ()
+    {
+        const auto file = temp.filePath ( "columns.ini" );
+        {
+            Options   prefs ( file );
+            Navigator nav ( prefs );
+            nav.show ();
+            auto* table  = nav.findChild<QTableView*> ( "fileTable" );
+            auto* header = table->horizontalHeader ();
+            QVERIFY ( header->sectionsMovable () );
+            header->moveSection ( 2, 1 );
+            header->resizeSection ( 2, 149 );
+            QMenu menu;
+            nav.fillColumnMenu ( &menu );
+            menu.actions ().at ( 2 )->trigger ();
+            QVERIFY ( table->isColumnHidden ( 3 ) );
+        }
+        {
+            Options   prefs ( file );
+            Navigator nav ( prefs );
+            nav.show ();
+            auto* table  = nav.findChild<QTableView*> ( "fileTable" );
+            auto* header = table->horizontalHeader ();
+            QCOMPARE ( header->logicalIndex ( 1 ), 2 );
+            QCOMPARE ( header->sectionSize ( 2 ), 149 );
+            QVERIFY ( table->isColumnHidden ( 3 ) );
+            QMenu menu;
+            nav.fillColumnMenu ( &menu );
+            auto* reset = menu.findChild<QAction*> ( "resetColumns" );
+            QVERIFY ( reset );
+            reset->trigger ();
+            QCOMPARE ( header->logicalIndex ( 1 ), 1 );
+            QCOMPARE ( header->sectionSize ( 2 ), 100 );
+            QVERIFY ( !table->isColumnHidden ( 3 ) );
+        }
+        Options   prefs ( file );
+        Navigator nav ( prefs );
+        auto*     table = nav.findChild<QTableView*> ( "fileTable" );
+        for ( int i = 0; i < table->model ()->columnCount (); ++i )
+        {
+            QCOMPARE ( table->horizontalHeader ()->logicalIndex ( i ), i );
+            QCOMPARE ( table->isColumnHidden ( i ), i > 4 );
+        }
+        QCOMPARE ( table->columnWidth ( 2 ), 100 );
     }
     void preferences ()
     {
@@ -847,9 +936,11 @@ private slots:
         );
         session.activateWindow ();
         QTRY_VERIFY ( session.isActiveWindow () );
-        session.findChild<Navigator*> ()->selectPath ( "示例.txt" );
+        QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Home );
+        QCOMPARE ( session.findChild<Navigator*> ()->selection (), QStringList{ "示例.txt" } );
         QVERIFY ( session.findChild<QAction*> ( "act-preview" )->isEnabled () );
-        QTest::keyClick ( &session, Qt::Key_F3 );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_F3 );
         QVERIFY ( previewed );
     }
     void keyboardAfterOpening ()
@@ -862,6 +953,35 @@ private slots:
         auto* table = session.findChild<QTableView*> ( "fileTable" );
         QVERIFY ( table && table->isVisible () );
         QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+        auto* navigator = session.findChild<Navigator*> ();
+        QVERIFY ( navigator->selection ().isEmpty () );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Home );
+        QCOMPARE ( table->currentIndex (), table->model ()->index ( 0, 0 ) );
+        QCOMPARE ( navigator->selection ().size (), 1 );
+        if ( session.current ().zpaq && session.current ().files == 1 && session.current ().folders == 0
+             && table->currentIndex ().data ().toString ().endsWith ( ".txt", Qt::CaseInsensitive ) )
+        {
+            bool seen   = false;
+            auto prompt = onModal (
+                [ & ]
+                {
+                    auto* dialog = modal ( "previewDialog" );
+                    if ( !dialog )
+                        return;
+                    auto* doc = dialog->findChild<QPlainTextEdit*> ( "previewText" );
+                    seen      = doc && doc->isReadOnly () && !doc->toPlainText ().isEmpty ();
+                    shot ( dialog, "keyboard-preview" );
+                }
+            );
+            QVERIFY ( session.findChild<QAction*> ( "act-preview" )->isEnabled () );
+            shot ( &session, "keyboard-home" );
+            QTest::keyClick ( session.focusWidget (), Qt::Key_F3 );
+            QVERIFY ( seen );
+            if ( qApp->platformName () == "offscreen" )
+                session.activateWindow ();
+            QTRY_VERIFY ( session.isActiveWindow () );
+            QTRY_COMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+        }
         QTest::keyClick ( session.focusWidget (), Qt::Key_Down );
         QVERIFY ( table->currentIndex ().isValid () );
         QTest::keyClick ( session.focusWidget (), Qt::Key_F6 );
@@ -869,6 +989,62 @@ private slots:
         QTest::keyClick ( session.focusWidget (), Qt::Key_F6 );
         QTRY_VERIFY ( table->isVisible () );
         QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+    }
+    void keyboardBoundaries ()
+    {
+        Archive archive;
+        archive.path = "导航.zip";
+        for ( const auto& name : QStringList{ "A.txt", "B.txt", "C.txt", "D.txt" } )
+        {
+            archive.children[ {} ].append ( int ( archive.entries.size () ) );
+            archive.index.insert ( name, int ( archive.entries.size () ) );
+            archive.entries.append ( Entry{ .path = name } );
+        }
+        Options   prefs ( temp.filePath ( "boundaries.ini" ) );
+        Navigator nav ( prefs );
+        nav.resize ( 700, 360 );
+        nav.show ();
+        nav.activateWindow ();
+        QTRY_VERIFY ( nav.isActiveWindow () );
+        nav.display ( &archive );
+        for ( int mode : { 0, 1, 2, 3 } )
+        {
+            nav.setView ( mode );
+            nav.setFocus ();
+            auto* view = qobject_cast<QAbstractItemView*> ( nav.focusWidget () );
+            QVERIFY ( view && view->isVisible () );
+            view->selectionModel ()->setCurrentIndex ( view->model ()->index ( 0, 0 ), QItemSelectionModel::Clear );
+            QVERIFY ( nav.selection ().isEmpty () );
+            QTest::keyClick ( view, Qt::Key_Home );
+            QCOMPARE ( nav.selection (), QStringList{ "A.txt" } );
+            QTest::keyClick ( view, Qt::Key_End );
+            QCOMPARE ( nav.selection (), QStringList{ "D.txt" } );
+            QCOMPARE ( view->currentIndex ().column (), 0 );
+            QTest::keyClick ( view, Qt::Key_Home, Qt::ShiftModifier );
+            QCOMPARE ( nav.selection ().size (), 4 );
+            QTest::keyClick ( view, Qt::Key_Home );
+            QCOMPARE ( nav.selection (), QStringList{ "A.txt" } );
+            QTest::keyClick ( view, Qt::Key_End, Qt::ShiftModifier );
+            QCOMPARE ( nav.selection ().size (), 4 );
+            QTest::keyClick ( view, Qt::Key_End );
+            QCOMPARE ( nav.selection (), QStringList{ "D.txt" } );
+            view->clearSelection ();
+            QTest::keyClick ( view, Qt::Key_End );
+            QCOMPARE ( nav.selection (), QStringList{ "D.txt" } );
+            view->clearSelection ();
+            QTest::keyClick ( view, Qt::Key_Down );
+            QCOMPARE ( nav.selection (), QStringList{ "D.txt" } );
+            QTest::keyClick ( view, Qt::Key_Home, Qt::ControlModifier );
+            QCOMPARE ( nav.selection (), QStringList{ "D.txt" } );
+            QTest::keyClick ( view, Qt::Key_Home );
+            QCOMPARE ( nav.selection (), QStringList{ "A.txt" } );
+        }
+        nav.setView ( 0 );
+        auto* table = nav.findChild<QTableView*> ( "fileTable" );
+        table->setFocus ();
+        QTest::keyClick ( table, Qt::Key_Tab );
+        QVERIFY ( !table->hasFocus () );
+        QCOMPARE ( nav.selection (), QStringList{ "A.txt" } );
     }
     void repairArchive ()
     {

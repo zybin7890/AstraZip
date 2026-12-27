@@ -130,7 +130,9 @@ class SpinBox final : public QSpinBox
 
 class StartPage : public QWidget
 {
-    QAbstractButton *open, *create, *recent, *help;
+    QAbstractButton *    open, *create, *recent, *help;
+    QPoint               glowCenter{ -1, -1 };
+    static constexpr int glowRadius = 59;
 
 public:
     StartPage ( QAction* openAction, QAction* newAction, QMenu* history, QMenu* helpMenu );
@@ -138,7 +140,6 @@ public:
 protected:
     void resizeEvent ( QResizeEvent* ) override;
     void paintEvent ( QPaintEvent* ) override;
-    void mouseMoveEvent ( QMouseEvent* ) override;
-    void leaveEvent ( QEvent* ) override;
+    bool event ( QEvent* ) override;
 };
 } // namespace az

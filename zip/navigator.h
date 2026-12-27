@@ -68,7 +68,9 @@ class Navigator final : public QWidget
     int                              thumbRow          = 0;
     int                              previewGeneration = 0;
     bool                             largeIcons = false, treeExpanded = false;
+    bool                             applyingColumns = false;
 
+    void               applyColumns ( bool reset = false );
     void               expandTree ();
     void               updatePreview ();
     void               nextThumb ();

@@ -8,12 +8,15 @@
 #include <QHeaderView>
 #include <QImageReader>
 #include <QItemSelectionModel>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QListView>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPaintEvent>
 #include <QPlainTextEdit>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -22,6 +25,7 @@
 #include <QtConcurrentRun>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <type_traits>
 
 namespace az
 {
@@ -81,6 +85,58 @@ public:
     void startDrag ( Qt::DropActions ) override
     {
         send ();
+    }
+
+protected:
+    void paintEvent ( QPaintEvent* event ) override
+    {
+        Base::paintEvent ( event );
+        if constexpr ( std::is_same_v<Base, QTableView> )
+        {
+            if ( this->showGrid () )
+                return;
+            // The faint dividers follow reordered and scrolled columns into empty space.
+            const auto* header = this->horizontalHeader ();
+            QPainter    p ( this->viewport () );
+            p.setPen ( colors ().dark ? QColor ( 255, 255, 255, 5 ) : QColor ( 0, 0, 0, 11 ) );
+            for ( int i = 0; i < header->count (); ++i )
+            {
+                if ( header->isSectionHidden ( i ) )
+                    continue;
+                const int x = header->sectionViewportPosition ( i ) + header->sectionSize ( i ) - 1;
+                p.drawLine ( x, 0, x, this->viewport ()->height () );
+            }
+        }
+    }
+    QModelIndex moveCursor ( typename Base::CursorAction action, Qt::KeyboardModifiers modifiers ) override
+    {
+        // Files are addressed by row. A table's native Home/End changes only the column.
+        if ( this->model () && ( action == Base::MoveHome || action == Base::MoveEnd ) )
+            return this->model ()->index ( action == Base::MoveHome ? 0 : this->model ()->rowCount () - 1, 0 );
+        return Base::moveCursor ( action, modifiers );
+    }
+    void keyPressEvent ( QKeyEvent* event ) override
+    {
+        const auto before = this->currentIndex ();
+        Base::keyPressEvent ( event );
+        // On focus Qt gives the first item a cursor without selecting it. A move
+        // that stays on that item must still make it the active file for F3.
+        if ( !before.isValid () || before != this->currentIndex () || ( event->modifiers () & ~Qt::KeypadModifier ) )
+            return;
+        switch ( event->key () )
+        {
+        case Qt::Key_Home:
+        case Qt::Key_End:
+        case Qt::Key_Up:
+        case Qt::Key_Down:
+        case Qt::Key_PageUp:
+        case Qt::Key_PageDown:
+            // Reset the range anchor too, so a following Shift+End starts here.
+            this->selectionModel ()->clearCurrentIndex ();
+            this->setCurrentIndex ( before );
+            event->accept ();
+            break;
+        }
     }
 };
 QVariant sortField ( const Entry& e, int col )
@@ -341,8 +397,8 @@ Navigator::Navigator ( Options& settings )
     tree->setSelectionMode ( QAbstractItemView::SingleSelection );
     tree->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
     tree->setStyleSheet (
-        "QTreeWidget{border:none;border-radius:0;}QTreeWidget::item{min-height:18px;padding:0 1px;}"
-        "QTreeWidget::item:selected:!active{background:rgba(140,140,140,45);}"
+        "QTreeWidget{border:none;border-radius:0;}QTreeWidget::item{min-height:18px;padding:0 2px;}"
+        "QTreeWidget::item:selected:!active{background:rgba(145,145,145,51);}"
     );
     image = new QLabel;
     image->setObjectName ( "sidebarPreview" );
@@ -391,6 +447,7 @@ Navigator::Navigator ( Options& settings )
     icons->setWordWrap ( true );
     table->setIconSize ( { 16, 16 } );
     table->setWordWrap ( false );
+    table->setTabKeyNavigation ( false );
     table->setSelectionBehavior ( QAbstractItemView::SelectRows );
     table->verticalHeader ()->hide ();
     table->verticalHeader ()->setMinimumSectionSize ( 18 );
@@ -455,11 +512,6 @@ Navigator::Navigator ( Options& settings )
             menu.exec ( header->mapToGlobal ( p ) );
         }
     );
-    const int widths[] = { 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270 };
-    for ( int i = 0; i < listing->columnCount (); ++i )
-    {
-        table->setColumnWidth ( i, prefs.number ( "width" + QString::number ( i ), widths[ i ] ) );
-    }
     table->setSortingEnabled ( true );
     table->sortByColumn ( 0, Qt::AscendingOrder );
     connect (
@@ -468,8 +520,22 @@ Navigator::Navigator ( Options& settings )
         this,
         [ this ] ( int i, int, int width )
         {
-            if ( width > 0 && table->isVisible () )
+            if ( !applyingColumns && width > 0 && table->isVisible () )
                 prefs.set ( "width" + QString::number ( i ), width );
+        }
+    );
+    connect (
+        header,
+        &QHeaderView::sectionMoved,
+        this,
+        [ this, header ]
+        {
+            if ( applyingColumns )
+                return;
+            QVariantList order;
+            for ( int i = 0; i < header->count (); ++i )
+                order.append ( header->logicalIndex ( i ) );
+            prefs.set ( "columnOrder", order );
         }
     );
     connect (
@@ -541,6 +607,37 @@ Navigator::Navigator ( Options& settings )
     applyOptions ();
 }
 
+void Navigator::applyColumns ( bool reset )
+{
+    QScopedValueRollback guard ( applyingColumns, true );
+    auto*                header = table->horizontalHeader ();
+    // Store logical IDs rather than a Qt header snapshot that could also change sorting.
+    if ( reset )
+        prefs.set ( "columnOrder", QVariantList{} );
+    const auto    order = prefs.get ( "columnOrder" ).toList ();
+    constexpr int widths[]{ 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270 };
+    for ( int i = 0; i < header->count (); ++i )
+    {
+        bool      ok      = false;
+        const int logical = order.value ( i ).toInt ( &ok );
+        const int from    = header->visualIndex ( ok && logical >= 0 && logical < header->count () ? logical : i );
+        if ( from > i )
+            header->moveSection ( from, i );
+        const auto widthKey = "width" + QString::number ( i ), visibleKey = "column" + QString::number ( i );
+        const int  width = i < int ( std::size ( widths ) ) ? widths[ i ] : 100;
+        if ( reset )
+        {
+            prefs.set ( widthKey, width );
+            if ( i )
+                prefs.set ( visibleKey, i <= 4 );
+        }
+        table->setColumnWidth ( i, prefs.number ( widthKey, width ) );
+        if ( i )
+            table->setColumnHidden ( i, !prefs.enabled ( visibleKey, i <= 4 ) );
+    }
+    if ( reset )
+        table->horizontalScrollBar ()->setValue ( 0 );
+}
 void Navigator::applyOptions ()
 {
     sidebar->setVisible ( prefs.enabled ( "tree", true ) );
@@ -549,14 +646,17 @@ void Navigator::applyOptions ()
     table->setStyleSheet (
         "QTableView{border:none;border-radius:0;gridline-color:" + colors ().line.name ()
         + ";}"
-          "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:3px 4px 0px;border-color:"
-        + colors ().field.name () + ";}QTableView::item{padding:0px 2px 0px 0px;}"
+          "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:1px 4px 0px;border-color:"
+        + colors ().field.name ()
+        + ";}QTableView::item{padding:0px 5px 0px 1px;}"
+          "QScrollBar:horizontal{height:16px;margin:0 17px;}"
+          "QScrollBar::handle:horizontal{margin:6px 0;}"
+          "QScrollBar::handle:horizontal:hover{margin:5px 0;}"
     );
     table->setSelectionBehavior (
         prefs.enabled ( "fullRow", true ) ? QAbstractItemView::SelectRows : QAbstractItemView::SelectItems
     );
-    for ( int i = 1; i < listing->columnCount (); ++i )
-        table->setColumnHidden ( i, !prefs.enabled ( "column" + QString::number ( i ), i <= 4 ) );
+    applyColumns ();
     QFont listFont = font (), treeFont = font ();
     if ( prefs.enabled ( "fontCustom" ) )
         listFont.fromString ( prefs.get ( "fileFont" ).toString () );
@@ -566,7 +666,7 @@ void Navigator::applyOptions ()
     icons->setFont ( listFont );
     tree->setFont ( treeFont );
     table->horizontalHeader ()->setFixedHeight (
-        std::max ( 21, table->horizontalHeader ()->fontMetrics ().height () + 4 )
+        std::max ( 20, table->horizontalHeader ()->fontMetrics ().height () + 3 )
     );
     table->verticalHeader ()->setDefaultSectionSize ( std::max ( 19, QFontMetrics ( listFont ).height () + 2 ) );
     if ( !prefs.enabled ( "imagePreview", true ) )
@@ -800,6 +900,16 @@ void Navigator::fillColumnMenu ( QMenu* menu )
             }
         );
     }
+    menu->addSeparator ();
+    auto* reset = menu->addAction (
+        "恢复默认列布局",
+        this,
+        [ this ]
+        {
+            applyColumns ( true );
+        }
+    );
+    reset->setObjectName ( "resetColumns" );
 }
 void Navigator::chooseColumn ()
 {
@@ -1048,7 +1158,7 @@ public:
         const auto color    = isEnabled () ? colors ().text : colors ().subdued;
         p.setPen ( color );
         if ( showText )
-            p.drawText ( QRect ( 0, height () - 29, width (), 22 ), Qt::AlignCenter, text () );
+            p.drawText ( QRect ( 0, height () - 31, width (), 22 ), Qt::AlignCenter, text () );
         if ( g == Glyph::Down )
         {
             az::icon ( Glyph::Down, 11, color )
@@ -1162,7 +1272,7 @@ void Toolbar::paintEvent ( QPaintEvent* )
     if ( colors ().dark )
     {
         fill.setColorAt ( 0, QColor ( "#1c2028" ) );
-        fill.setColorAt ( .5, QColor ( "#222631" ) );
+        fill.setColorAt ( .5, QColor ( "#1f222b" ) );
         fill.setColorAt ( 1, QColor ( "#1c2029" ) );
     }
     else

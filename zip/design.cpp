@@ -8,10 +8,11 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QFileInfo>
+#include <QHoverEvent>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
-#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmapCache>
@@ -118,6 +119,18 @@ public:
         if ( hint == SH_UnderlineShortcut || hint == SH_ComboBox_Popup )
             return 0;
         return QProxyStyle::styleHint ( hint, option, widget, data );
+    }
+    int pixelMetric ( PixelMetric metric, const QStyleOption* option, const QWidget* widget ) const override
+    {
+        // Fusion applies this margin on both sides of an item's icon and before its label.
+        if ( metric == PM_FocusFrameHMargin && widget )
+        {
+            if ( widget->objectName () == "fileTable" )
+                return 0;
+            if ( widget->objectName () == "folderTree" )
+                return 1;
+        }
+        return QProxyStyle::pixelMetric ( metric, option, widget );
     }
     void drawPrimitive (
         PrimitiveElement    element,
@@ -629,9 +642,34 @@ public:
     }
 
 protected:
+    bool event ( QEvent* event ) override
+    {
+        // The archive's Return and Space shortcuts must not consume a focused tile's keys.
+        if ( event->type () == QEvent::ShortcutOverride || event->type () == QEvent::KeyPress )
+        {
+            auto*      key   = static_cast<QKeyEvent*> ( event );
+            const bool enter = key->key () == Qt::Key_Return || key->key () == Qt::Key_Enter;
+            if ( ( enter || key->key () == Qt::Key_Space ) && !( key->modifiers () & ~Qt::KeypadModifier ) )
+            {
+                if ( event->type () == QEvent::ShortcutOverride )
+                {
+                    event->accept ();
+                    return true;
+                }
+                if ( enter )
+                {
+                    if ( !key->isAutoRepeat () )
+                        click ();
+                    return true;
+                }
+            }
+        }
+        return QAbstractButton::event ( event );
+    }
     void focusInEvent ( QFocusEvent* e ) override
     {
-        keyboardFocus = e->reason () == Qt::TabFocusReason || e->reason () == Qt::BacktabFocusReason;
+        if ( e->reason () != Qt::ActiveWindowFocusReason && e->reason () != Qt::PopupFocusReason )
+            keyboardFocus = e->reason () == Qt::TabFocusReason || e->reason () == Qt::BacktabFocusReason;
         QAbstractButton::focusInEvent ( e );
     }
     void paintEvent ( QPaintEvent* ) override
@@ -1021,7 +1059,7 @@ QStringList localPaths ( const QMimeData* data )
 
 StartPage::StartPage ( QAction* openAction, QAction* newAction, QMenu* history, QMenu* helpMenu )
 {
-    setMouseTracking ( true );
+    setAttribute ( Qt::WA_Hover );
     setAttribute ( Qt::WA_OpaquePaintEvent );
     setObjectName ( "startPage" );
     open   = new Tile ( this, Glyph::Open, "打开压缩文件" );
@@ -1070,9 +1108,10 @@ void StartPage::paintEvent ( QPaintEvent* )
     QLinearGradient fill ( 0, 0, width () * .3, height () );
     if ( scheme.dark )
     {
-        fill.setColorAt ( 0, QColor ( "#282e3a" ) );
-        fill.setColorAt ( .5, QColor ( "#1b1e26" ) );
-        fill.setColorAt ( 1, QColor ( "#181b22" ) );
+        fill.setColorAt ( 0, QColor ( "#272b35" ) );
+        fill.setColorAt ( .28, QColor ( "#252a35" ) );
+        fill.setColorAt ( .65, QColor ( "#1b1e26" ) );
+        fill.setColorAt ( 1, QColor ( "#171a21" ) );
     }
     else
     {
@@ -1084,21 +1123,33 @@ void StartPage::paintEvent ( QPaintEvent* )
     shadow.setColorAt ( 0, scheme.dark ? QColor ( 0, 0, 5, 90 ) : QColor ( 255, 255, 255, 130 ) );
     shadow.setColorAt ( 1, Qt::transparent );
     p.fillRect ( rect (), shadow );
-    if ( underMouse () )
+    if ( rect ().contains ( glowCenter ) )
     {
-        QRadialGradient glow ( mapFromGlobal ( QCursor::pos () ), 59 );
+        QRadialGradient glow ( glowCenter, glowRadius );
         glow.setColorAt ( 0, QColor ( 0, 119, 247, 68 ) );
         glow.setColorAt ( 1, QColor ( 0, 119, 247, 0 ) );
         p.fillRect ( rect (), glow );
     }
 }
-void StartPage::mouseMoveEvent ( QMouseEvent* )
+bool StartPage::event ( QEvent* event )
 {
-    update ();
-}
-void StartPage::leaveEvent ( QEvent* )
-{
-    update ();
+    if ( event->type () == QEvent::HoverMove || event->type () == QEvent::HoverEnter
+         || event->type () == QEvent::HoverLeave )
+    {
+        // Hover events also propagate across the buttons. Invalidate only the two
+        // glow footprints, using local coordinates even on compositors without a global cursor.
+        const QPoint next = event->type () == QEvent::HoverLeave
+                              ? QPoint ( -1, -1 )
+                              : static_cast<QHoverEvent*> ( event )->position ().toPoint ();
+        if ( next != glowCenter )
+        {
+            for ( const auto& pt : { glowCenter, next } )
+                if ( rect ().contains ( pt ) )
+                    update ( QRect ( pt, pt ).adjusted ( -glowRadius, -glowRadius, glowRadius, glowRadius ) );
+            glowCenter = next;
+        }
+    }
+    return QWidget::event ( event );
 }
 
 } // namespace az

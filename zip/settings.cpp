@@ -36,7 +36,7 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     resize ( 743, 429 );
     setMinimumSize ( 695, 404 );
     auto* layout = new QHBoxLayout ( this );
-    layout->setContentsMargins ( 4, 4, 6, 5 );
+    layout->setContentsMargins ( 4, 4, 6, 7 );
     layout->setSpacing ( 12 );
     auto* nav = new QVBoxLayout;
     nav->setSpacing ( 3 );
@@ -46,7 +46,7 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     menu->setSpacing ( 1 );
     menu->setStyleSheet (
         "QListWidget{border:0;background:transparent;}"
-        "QListWidget::item{height:32px;padding-left:3px;border-radius:5px;}"
+        "QListWidget::item{height:32px;padding-left:2px;border-radius:5px;}"
         "QListWidget::item:hover:!selected{background:"
         + colors ().raised.name ()
         + ";}"
@@ -84,8 +84,8 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     auto *reset = button ( "重置" ), *ok = button ( "确定" );
     ok->setObjectName ( "settingsOk" );
     ok->setDefault ( true );
-    reset->setMinimumHeight ( 31 );
-    ok->setMinimumHeight ( 31 );
+    for ( auto* b : { reset, ok } )
+        b->setStyleSheet ( "QPushButton{min-height:27px;}" );
     nav->addWidget ( menu, 1 );
     nav->addLayout ( language );
     nav->addWidget ( reset );
@@ -139,18 +139,19 @@ void SettingsDialog::initialize ()
         auto* rule = new QFrame;
         rule->setObjectName ( "line" );
         rule->setFixedHeight ( 1 );
+        rule->setStyleSheet ( "QFrame#line{background:" + QString ( colors ().dark ? "#626262" : "#c3c3c3" ) + ";}" );
         auto* divider = new QHBoxLayout;
         divider->setContentsMargins ( 0, 0, 12, 0 );
         divider->addWidget ( rule );
         layout->addLayout ( divider );
-        layout->addSpacing ( 7 );
+        layout->addSpacing ( 8 );
     };
     auto check = [ & ] ( QString key, QString title, bool defaultValue = false )
     {
         auto* box = new QCheckBox ( title );
         box->setObjectName ( "opt-" + key );
         box->setChecked ( prefs.enabled ( key, defaultValue ) );
-        box->setStyleSheet ( "QCheckBox{min-height:18px;padding-left:7px;spacing:4px;}" );
+        box->setStyleSheet ( "QCheckBox{min-height:18px;padding-left:8px;spacing:3px;}" );
         layout->addWidget ( box );
         changes.append (
             [ this, box, key ]
@@ -199,11 +200,11 @@ void SettingsDialog::initialize ()
         );
         return box;
     };
-    auto section = [ & ] ( QString title )
+    auto section = [ & ] ( QString title, int extraSpacing = 0 )
     {
-        layout->addSpacing ( 18 );
+        layout->addSpacing ( 18 + extraSpacing );
         auto* label = new QLabel ( title );
-        label->setContentsMargins ( 7, 0, 0, 7 );
+        label->setContentsMargins ( 8, 0, 0, 7 + extraSpacing );
         layout->addWidget ( label );
     };
     page ( "常规设置" );
@@ -214,10 +215,10 @@ void SettingsDialog::initialize ()
     check ( "grid", "显示网格线" );
     check ( "fullRow", "整行选择", true );
     check ( "oneClick", "单击打开项目" );
-    section ( "更新设置" );
+    section ( "更新设置", 3 );
     check ( "checkUpdates", "发现最新版本时通知我" )
         ->setToolTip ( "启用后，启动时每天最多检查一次 AstraZip 的 GitHub 发布页。仅通知，不会自动下载。" );
-    layout->addSpacing ( 8 );
+    layout->addSpacing ( 10 );
     check ( "previewUpdates", "包含测试版本" )
         ->setToolTip ( "检查更新时也查找预发布版本。关闭自动通知后，仍可在“帮助”菜单手动检查。" );
     page ( "扩展名关联" );

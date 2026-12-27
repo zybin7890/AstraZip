@@ -1074,12 +1074,15 @@ private slots:
                         shot ( popup, shotName );
                     }
                     if ( action >= 0 && action < actions.size () && actions.at ( action )->isEnabled () )
-                        QTest::mouseClick (
-                            popup,
-                            Qt::LeftButton,
-                            {},
-                            popup->actionGeometry ( actions.at ( action ) ).center ()
-                        );
+                    {
+                        // A just-opened Qt 6.8 menu may ignore a synthetic click before the cursor has moved.
+                        // Navigate the actual enabled rows, then activate the highlighted entry.
+                        auto* item = actions.at ( action );
+                        for ( qsizetype step = 0; step < actions.size () && popup->activeAction () != item; ++step )
+                            QTest::keyClick ( popup, Qt::Key_Down );
+                        if ( popup->activeAction () == item )
+                            QTest::keyClick ( popup, Qt::Key_Return );
+                    }
                     if ( popup->isVisible () )
                         popup->close ();
                 }

@@ -1533,7 +1533,12 @@ private slots:
         QTest::keyClick ( dest, Qt::Key_Down );
         QTRY_COMPARE ( path (), deep );
         QTRY_VERIFY ( visible () );
+        auto* vertical = tree->verticalScrollBar ();
+        QTRY_VERIFY ( vertical->maximum () > 0 );
+        // choosePath schedules the final reveal after the current index has changed.
+        QCoreApplication::processEvents ();
         shot ( &dialog, "extract-deep" );
+        QVERIFY ( tree->visualRect ( tree->currentIndex () ).top () >= tree->viewport ()->height () * 2 / 3 );
         QVERIFY ( bar->value () > 0 );
         dialog.resize ( dialog.minimumWidth (), dialog.height () );
         QTRY_VERIFY ( visible () );
@@ -1574,6 +1579,23 @@ private slots:
         dialog.resize ( dialog.width () + 30, dialog.height () );
         QTRY_COMPARE ( bar->value (), bar->maximum () );
         QVERIFY ( bar->value () > 0 );
+        vertical->triggerAction ( QAbstractSlider::SliderToMinimum );
+        dialog.resize ( dialog.width (), dialog.height () + 30 );
+        QCoreApplication::processEvents ();
+        QCOMPARE ( vertical->value (), 0 );
+
+        dest->setFocus ();
+        QTest::keyClick ( dest, Qt::Key_Up );
+        QTRY_COMPARE ( path (), deep );
+        QCoreApplication::processEvents ();
+        const auto ancestor = tree->currentIndex ().parent ();
+        QVERIFY ( tree->isExpanded ( ancestor ) );
+        for ( auto* button : dialog.findChildren<QToolButton*> () )
+            if ( button->text () == QStringLiteral ( "我的电脑" ) )
+                QTest::mouseClick ( button, Qt::LeftButton );
+        QCoreApplication::processEvents ();
+        QVERIFY ( !tree->isExpanded ( ancestor ) );
+        QCOMPARE ( vertical->value (), 0 );
     }
     void extractActions ()
     {

@@ -772,8 +772,14 @@ public:
 };
 class FolderTree final : public QTreeView
 {
-    bool follow = true;
-    void alignRow ( const QModelIndex& index )
+    enum class Follow
+    {
+        Selection,
+        Destination,
+        Manual
+    };
+    Follow follow = Follow::Selection;
+    void   alignRow ( const QModelIndex& index )
     {
         if ( !index.isValid () )
             return;
@@ -791,7 +797,7 @@ class FolderTree final : public QTreeView
     void resizeEvent ( QResizeEvent* event ) override
     {
         QTreeView::resizeEvent ( event );
-        if ( follow )
+        if ( follow != Follow::Manual )
             alignRow ( currentIndex () );
     }
 
@@ -804,10 +810,14 @@ public:
         // Recheck after layout, but never undo a user's scroll.
         auto keepVisible = [ this ]
         {
-            if ( !follow || !isVisible () || !currentIndex ().isValid () )
+            if ( follow == Follow::Manual || !isVisible () || !currentIndex ().isValid () )
                 return;
             const auto row = visualRect ( currentIndex () );
-            if ( row.isValid () && ( row.top () < 0 || row.bottom () >= viewport ()->height () ) )
+            if ( !row.isValid () ) // Do not reopen a collapsed parent.
+                return;
+            if ( follow == Follow::Destination )
+                scrollTo ( currentIndex (), PositionAtBottom );
+            else if ( row.top () < 0 || row.bottom () >= viewport ()->height () )
                 scrollTo ( currentIndex (), PositionAtCenter );
         };
         connect ( folders, &QAbstractItemModel::layoutChanged, this, keepVisible, Qt::QueuedConnection );
@@ -818,7 +828,7 @@ public:
             this,
             [ this ]
             {
-                follow = true;
+                follow = Follow::Selection;
             }
         );
         for ( auto* bar : { horizontalScrollBar (), verticalScrollBar () } )
@@ -828,15 +838,27 @@ public:
                 this,
                 [ this ]
                 {
-                    follow = false;
+                    follow = Follow::Manual;
                 }
             );
     }
     void scrollTo ( const QModelIndex& index, ScrollHint hint = EnsureVisible ) override
     {
-        if ( hint == PositionAtCenter )
-            follow = true;
-        QTreeView::scrollTo ( index, hint );
+        auto edge = index;
+        if ( hint == PositionAtBottom && index == currentIndex () )
+        {
+            follow = Follow::Destination;
+            // Keep the parent chain in sight while showing the first two
+            // children beneath the destination, even after a delayed sort.
+            for ( int i = 0; i < 2; ++i )
+            {
+                const auto below = indexBelow ( edge );
+                if ( !below.isValid () )
+                    break;
+                edge = below;
+            }
+        }
+        QTreeView::scrollTo ( edge, hint );
         alignRow ( index );
     }
 };
@@ -1144,7 +1166,7 @@ void ExtractDialog::choosePath ( const QString& path )
     {
         const auto idx = fs->index ( path );
         if ( idx.isValid () && qtPath ( folder->currentText () ) == QDir::fromNativeSeparators ( path ) )
-            paths->scrollTo ( idx, QAbstractItemView::PositionAtCenter );
+            paths->scrollTo ( idx, QAbstractItemView::PositionAtBottom );
     };
     QTimer::singleShot ( 0, this, reveal );
 }

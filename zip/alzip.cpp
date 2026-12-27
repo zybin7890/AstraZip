@@ -1,6 +1,7 @@
 // Read-only ALZ and EGG containers. Layout references (CC0):
 // https://github.com/alkegi/docs/blob/master/alz.md
 // https://github.com/alkegi/docs/blob/master/egg.md
+#include "alzbzip.h"
 #include "archive.h"
 
 #include <algorithm>
@@ -593,12 +594,13 @@ struct Decoder
                 input = input.sliced ( n );
             }
         }
-        else if ( b.method == Index::Azo || b.method == Index::AlzBzip2 )
+        else if ( b.method == Index::AlzBzip2 )
         {
-            throw Error{
-                b.method == Index::Azo ? "暂不支持 EGG 的 AZO 压缩方法。" : "暂不支持 ALZ 的非标准 BZip2 压缩方法。",
-                path
-            };
+            alzbzip::decode ( input, b.size, engine, consume );
+        }
+        else if ( b.method == Index::Azo )
+        {
+            throw Error{ "暂不支持 EGG 的 AZO 压缩方法。", path };
         }
         else if ( b.method == Index::Deflate && b.size <= std::min ( 128, engine.memoryMiB ) * MiB )
         {

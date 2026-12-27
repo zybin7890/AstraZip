@@ -24,7 +24,7 @@ sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-base-dev-too
 bash packaging/debian.sh
 ```
 
-脚本会编译、运行测试并检查软件包。成品在 dist 目录内。指定 `BUILD_DIR` 可以复用之前的 Ninja 构建目录。系统 GCC 14 使用 `-std=c++2c`。
+脚本会编译、运行测试并检查软件包。成品在 dist 目录内。指定 `BUILD_DIR` 可以复用之前的 Ninja 构建目录。项目在编译器支持时使用 `-std=c++26`，也可接受 `-std=c++2c`。
 
 DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt Core 和归档引擎的 `AstraZipEntry` 目标。图形程序 `/usr/bin/astrazip-gui` 来自 `AstraZip` 目标。桌面快捷方式仍调用 `astrazip`。入口使用 `/proc/self/exe` 定位同目录图形程序，启动图形界面需要可用的 procfs。请一起部署两个文件。
 
@@ -35,3 +35,7 @@ dpkg-deb -x dist/astrazip_1.10.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```
+
+## ALZ 方法 1
+
+解码器随源码构建，无需另装 libbz2。保留 `zip/alzbzip.h`。构建测试目标后，运行 `build/zip/archive_test alzBzip2 eggBlocks`（Windows 使用 `archive_test.exe`）可检查 ALZ 的变种 BZip2 和 EGG 多块解码。测试包含 ALZ 数据块之间的非字节对齐、预览、提取、转存、损坏数据拒绝和取消。

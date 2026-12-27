@@ -601,6 +601,78 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void alzBzip2 ()
+    {
+        // Independent bz2 compression of "a" and "bc", reframed as two
+        // bit-aligned DLZ blocks. No archive or data from a third party.
+        const auto data =
+            QByteArray::fromHex ( "444c5a0100000002004000400042308d1113168040000000800c0010001080415a2262d010" );
+        const auto path   = f ( "legacy.alz" );
+        auto       sample = [] ( const QByteArray& payload, quint32 crc = 0x352441c2u )
+        {
+            QByteArray  buf;
+            QDataStream out ( &buf, QIODevice::WriteOnly );
+            out.setByteOrder ( QDataStream::LittleEndian );
+            out << quint32 ( 0x015a4c41 ) << quint32 ( 10 ) << quint32 ( 0x015a4c42 ) << quint16 ( 5 ) << quint8 ( 32 )
+                << quint32 ( 0 ) << quint16 ( 0x40 ) << quint16 ( 1 ) << crc << quint32 ( payload.size () )
+                << quint32 ( 3 );
+            out.writeRawData ( "v.txt", 5 );
+            out.writeRawData ( payload.constData (), payload.size () );
+            out << quint32 ( 0x015a4c43 ) << quint64 ( 0 ) << quint32 ( 0x025a4c43 );
+            return buf;
+        };
+        try
+        {
+            write ( path, sample ( data ) );
+            const auto a = engine.open ( path );
+            QCOMPARE ( a.entry ( "v.txt" ).method, "ALZ BZip2" );
+            engine.test ( a );
+            QCOMPARE ( engine.preview ( a, "v.txt" ), "abc" );
+            const auto dest = f ( "legacy-out" );
+            QCOMPARE ( engine.extract ( a, { dest, { "v.txt" } } ).written, 1 );
+            QCOMPARE ( bytes ( dest + "/v.txt" ), "abc" );
+            Pack p;
+            p.path         = f ( "legacy.zip" );
+            const auto zip = engine.open ( engine.convert ( a, p ) );
+            QCOMPARE ( engine.preview ( zip, "v.txt" ), "abc" );
+            write ( dest + "/v.txt", "keep" );
+            for ( const auto& bad : { sample ( data.chopped ( 1 ) ), sample ( data + '\0' ), sample ( data, 0 ) } )
+            {
+                write ( path, bad );
+                const auto damaged = engine.open ( path );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.extract ( damaged, { dest, {}, Conflict::Replace } );
+                    }
+                ) );
+                QCOMPARE ( bytes ( dest + "/v.txt" ), "keep" );
+            }
+            // A damaged stream can keep adjusting a code length before the
+            // first data symbol. It must remain cancellable at this stage.
+            const auto prefix = QByteArray::fromHex ( "444c5a0100000080008000400042" );
+            write ( path, sample ( prefix + QByteArray ( 16384, char ( 0xbb ) ) ) );
+            const auto damaged = engine.open ( path );
+            Engine     cancel;
+            int        polls = 0;
+            cancel.cancelled = [ & ]
+            {
+                return ++polls >= 8;
+            };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    cancel.test ( damaged );
+                },
+                Error::Cancelled
+            ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+
     void eggBlocks ()
     {
         // One EGG member, four independently encoded blocks. No third-party archive.

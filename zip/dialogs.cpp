@@ -1162,13 +1162,10 @@ void ExtractDialog::choosePath ( const QString& path )
         paths->expand ( p );
     paths->setCurrentIndex ( node );
     paths->expand ( node );
-    auto reveal = [ this, path ]
-    {
-        const auto idx = fs->index ( path );
-        if ( idx.isValid () && qtPath ( folder->currentText () ) == QDir::fromNativeSeparators ( path ) )
-            paths->scrollTo ( idx, QAbstractItemView::PositionAtBottom );
-    };
-    QTimer::singleShot ( 0, this, reveal );
+    // Arm the destination before returning to the event loop. FolderTree
+    // handles subsequent layouts only while the user has not scrolled.
+    if ( node.isValid () )
+        paths->scrollTo ( node, QAbstractItemView::PositionAtBottom );
 }
 void ExtractDialog::accept ()
 {

@@ -1535,7 +1535,7 @@ private slots:
         QTRY_VERIFY ( visible () );
         auto* vertical = tree->verticalScrollBar ();
         QTRY_VERIFY ( vertical->maximum () > 0 );
-        // choosePath schedules the final reveal after the current index has changed.
+        // Include queued updates from QFileSystemModel before checking the final position.
         QCoreApplication::processEvents ();
         shot ( &dialog, "extract-deep" );
         QVERIFY ( tree->visualRect ( tree->currentIndex () ).top () >= tree->viewport ()->height () * 2 / 3 );

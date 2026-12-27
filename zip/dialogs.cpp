@@ -133,7 +133,9 @@ bool askName ( QWidget* parent, bool folder, QString& name )
     dialog.setTextValue ( name );
     dialog.setOkButtonText ( folder ? "新建" : "重命名" );
     dialog.setCancelButtonText ( "取消" );
-    dialog.setMinimumWidth ( 360 );
+    // QInputDialog recalculates its layout when shown. Size the editor itself.
+    if ( auto* input = dialog.findChild<QLineEdit*> () )
+        input->setMinimumWidth ( 336 );
     compact ( &dialog );
     if ( dialog.exec () != QDialog::Accepted )
         return false;

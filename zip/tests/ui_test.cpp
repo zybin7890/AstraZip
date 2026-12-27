@@ -1997,6 +1997,8 @@ private slots:
                         QVERIFY ( d );
                         QCOMPARE ( d->okButtonText (), key == "folder" ? QString ( "新建" ) : QString ( "重命名" ) );
                         QCOMPARE ( d->cancelButtonText (), QString ( "取消" ) );
+                        auto* input = d->findChild<QLineEdit*> ();
+                        QVERIFY ( input && input->isVisible () && input->width () >= 336 );
                         d->setTextValue ( name );
                         QTest::keyClick ( d, Qt::Key_Return );
                     }

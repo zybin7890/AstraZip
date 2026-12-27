@@ -282,11 +282,8 @@ void Window::batch ( QStringList paths, const QString& operation )
                         Outcome outcome;
                         try
                         {
-                            const auto archive = engine.open (
-                                source,
-                                secret,
-                                source.endsWith ( ".zip", Qt::CaseInsensitive ) ? codepage : 0
-                            );
+                            const auto archive =
+                                engine.open ( source, secret, supportsZipCodepage ( source ) ? codepage : 0 );
                             if ( operation == Check )
                             {
                                 engine.test ( archive, secret );

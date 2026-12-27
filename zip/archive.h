@@ -47,6 +47,10 @@ struct Entry
     }
 };
 
+namespace detail
+{
+class ZipxParts;
+}
 struct AlzipIndex;
 struct ExtraIndex;
 struct ZpaqIndex;
@@ -63,16 +67,27 @@ struct Archive
     std::shared_ptr<const AlzipIndex> alzip;
     std::shared_ptr<const ExtraIndex> extra;
     std::shared_ptr<const ZpaqIndex>  zpaq;
+    // Original location remains authoritative. A private ZIP view is used for
+    // disk-relative .z01 sets and explicitly decoded names.
+    std::shared_ptr<const detail::ZipxParts> zipxParts;
+    std::shared_ptr<QTemporaryDir>           zipxView;
     // Compressed tar uses the inner archive for browsing and extraction.
     std::shared_ptr<QTemporaryDir> cache;
     QString                        inner;
     QByteArray                     tarData;
     QString                        source () const
     {
+        if ( zipxView )
+            return zipxView->filePath ( codepage > 0 ? "names.zip" : "part.zip" );
         return inner.isEmpty () ? path : inner;
+    }
+    int readCodepage () const
+    {
+        return zipxView ? 0 : codepage;
     }
     QString      name () const;
     QString      stem () const;
+    bool         zipx () const;
     bool         editable () const;
     bool         canUpdateDocument ( const Entry& item ) const;
     QString      extractTo ( bool smart = true, bool folderForSingleFile = false ) const;
@@ -151,6 +166,7 @@ QString     canonicalFormat ( const QString& suffix );
 bool        rawStream ( const QString& suffix );
 QString     archiveFilter ();
 bool        looksLikeArchive ( const QString& name );
+bool        supportsZipCodepage ( const QString& name );
 
 class Engine
 {
@@ -169,7 +185,8 @@ public:
     void       edit (
         const Archive&                                archive,
         const Edit&                                   change,
-        const std::function<void ( const Archive& )>& beforeCommit = {}
+        const std::function<void ( const Archive& )>& beforeCommit = {},
+        const QString&                                password     = {}
     );
     Digest              hash ( const QString& file );
     QList<MemberDigest> memberDigests (
@@ -189,7 +206,7 @@ private:
     void        copyFile ( const QString& src, const QString& dst );
     Archive     list ( const QString& file, const QString& password, int codepage );
     QString     scanFiles ( const QString& directory, const Archive& archive, const QList<int>& indices );
-    QStringList inputList ( const QStringList& inputs, const QString& output );
+    QStringList inputList ( const QStringList& inputs, const QString& output, QHash<QString, qint64>* added = nullptr );
     QString     label;
 };
 

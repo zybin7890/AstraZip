@@ -81,10 +81,11 @@ class Window final : public QMainWindow
     void        pack ( QStringList paths = {}, bool convert = false );
     void        createPackages ( const QList<Pack>& plans, bool convert, bool recycle );
     void        quickPack ( const QStringList& inputs, const QString& format );
-    bool        modify ( const Edit& op );
+    bool        modify ( const Edit& op, QWidget* owner = nullptr );
     void        add ( const QStringList& files );
     void        rename ( bool folder );
     void        removeFiles ( QStringList paths = {} );
+    bool        previewEntry ( QWidget* owner, const Entry& entry, bool edit );
     void        previewSelection ();
     void        extractDialog ( QStringList requested = {}, bool all = false );
     void        extract ( Unpack options, bool recycle = false, bool quit = false );

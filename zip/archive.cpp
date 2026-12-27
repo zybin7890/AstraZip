@@ -1,6 +1,8 @@
 #include "archive.h"
 
 #include "safety.h"
+#include "zipx_names.h"
+#include "zipx_parts.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -169,6 +171,11 @@ QString archiveFilter ()
 {
     return "压缩文件 (*." + extensions.join ( " *." ) + ");;自解压文件 (*.exe);;所有文件 (*)";
 }
+bool supportsZipCodepage ( const QString& name )
+{
+    return name.endsWith ( ".zip", Qt::CaseInsensitive ) || name.endsWith ( ".zipx", Qt::CaseInsensitive )
+        || name.endsWith ( ".zipx.001", Qt::CaseInsensitive ) || name.endsWith ( ".z01", Qt::CaseInsensitive );
+}
 bool looksLikeArchive ( const QString& name )
 {
     const QFileInfo info ( name );
@@ -243,7 +250,7 @@ bool standalone ( const Archive& a )
 // 7-Zip reports ZIP LZMA as LZMA:eos. Only pass known encoder names.
 QString zipxEncoder ( const Entry& item )
 {
-    const auto method = item.method.section ( ':', 0, 0 );
+    const auto method = item.method.section ( ' ', -1 ).section ( ':', 0, 0 );
     if ( method == "Store" )
         return "Copy";
     for ( const auto* name : { "LZMA", "Deflate", "Deflate64", "BZip2", "PPMd" } )
@@ -251,23 +258,140 @@ QString zipxEncoder ( const Entry& item )
             return QLatin1String ( name );
     return {};
 }
-} // namespace
-
-bool Archive::canUpdateDocument ( const Entry& item ) const
+QString zipxCipher ( const Entry& item )
 {
-    if ( item.folder || item.link || item.encrypted )
-        return false;
-    if ( editable () )
-        return true;
-    if ( !standalone ( *this ) || format != "zip" || !path.endsWith ( ".zipx", Qt::CaseInsensitive )
-         || zipxEncoder ( item ).isEmpty () )
-        return false;
-    const QFileInfo file ( path );
-    return file.isFile () && file.isWritable () && !detail::linked ( file );
+    if ( !item.encrypted )
+        return {};
+    auto name = item.method.section ( ' ', 0, 0 );
+    if ( name == "ZipCrypto" )
+        return name;
+    if ( name == "AES-256" || name == "AES-192" || name == "AES-128" )
+        return name.remove ( '-' );
+    throw Error{ "不能确认该条目的加密方式，未修改原包。", item.path };
 }
 
+QString additionCipher ( const Archive& a )
+{
+    QString result;
+    for ( const auto& item : a.entries )
+    {
+        if ( !item.encrypted )
+            continue;
+        const auto cipher = zipxCipher ( item );
+        if ( !result.isEmpty () && result != cipher )
+            return "AES256";
+        result = cipher;
+    }
+    return result;
+}
+
+void verifyZipx (
+    const Archive&                before,
+    const Archive&                after,
+    const Edit&                   op,
+    const QString&                member,
+    const QHash<QString, qint64>& additions,
+    const QString&                cipher
+)
+{
+    if ( after.format != "zip" || ( op.mode != Edit::Comment && after.comment != before.comment ) )
+        throw Error{ "ZIPX 格式或注释发生变化，已保留原文件。" };
+    const auto sameMethod = [ & ] ( const Entry& old, const Entry& saved )
+    {
+        if ( old.method == saved.method )
+            return true;
+        // 7-Zip appends a version to some unencrypted entries (Store:v1).
+        // The native directory reader exposes only the ZIP method number.
+        if ( before.nativeZip == after.nativeZip || old.encrypted || saved.encrypted )
+            return false;
+        const auto& native = before.nativeZip ? old.method : saved.method;
+        const auto& codec  = before.nativeZip ? saved.method : old.method;
+        return ( native == "Store" || native == "Deflate" ) && codec.startsWith ( native + ':' );
+    };
+    QSet<QString> removed;
+    if ( op.mode == Edit::Delete )
+    {
+        removed = QSet<QString> ( op.paths.cbegin (), op.paths.cend () );
+        for ( const auto& path : std::as_const ( removed ) )
+            if ( after.index.contains ( path ) )
+                throw Error{ "ZIPX 中的项目未删除，已保留原文件。", path };
+    }
+    if ( op.mode == Edit::Folder && !after.entry ( op.target ).folder )
+        throw Error{ "ZIPX 未能创建文件夹，已保留原文件。", op.target };
+    const bool rename = op.mode == Edit::Rename;
+    const auto from   = rename ? op.paths.first () : QString ();
+    if ( rename
+         && ( after.index.contains ( from ) || after.entry ( op.target ).folder != before.entry ( from ).folder ) )
+        throw Error{ "ZIPX 重命名校验失败，已保留原文件。", from };
+    int files = 0;
+    for ( const auto& old : before.entries )
+    {
+        if ( old.synthetic )
+            continue;
+        if ( !removed.isEmpty () )
+        {
+            bool deleted = removed.contains ( old.path );
+            for ( auto i = old.path.indexOf ( '/' ); !deleted && i >= 0; i = old.path.indexOf ( '/', i + 1 ) )
+                deleted = removed.contains ( old.path.left ( i ) );
+            if ( deleted )
+                continue;
+        }
+        if ( !old.folder )
+            ++files;
+        const auto  dest  = rename && ( old.path == from || old.path.startsWith ( from + '/' ) )
+                              ? op.target + old.path.mid ( from.size () )
+                              : old.path;
+        const auto& saved = after.entry ( dest );
+        if ( old.path == member )
+        {
+            if ( saved.folder || saved.size != QFileInfo ( op.paths.first () ).size () || zipxCipher ( saved ) != cipher
+                 || ( zipxEncoder ( saved ) != zipxEncoder ( old ) && zipxEncoder ( saved ) != "Copy" ) )
+                throw Error{ "ZIPX 回写校验失败，已保留原文件。", member };
+        }
+        else if (
+            saved.synthetic || saved.folder != old.folder
+            || ( !old.folder
+                 && ( saved.size != old.size || saved.packed != old.packed || saved.crc != old.crc
+                      || !sameMethod ( old, saved ) || saved.encrypted != old.encrypted ) )
+        )
+            throw Error{ "ZIPX 中的其他条目发生变化，已保留原文件。", old.path };
+    }
+    const auto prefix = op.target.isEmpty () ? QString () : op.target + '/';
+    for ( auto i = additions.cbegin (); i != additions.cend (); ++i )
+    {
+        const auto& saved = after.entry ( prefix + i.key () );
+        if ( saved.folder != ( i.value () < 0 )
+             || ( !saved.folder && ( saved.size != i.value () || zipxCipher ( saved ) != cipher ) ) )
+            throw Error{ "ZIPX 新增条目校验失败，已保留原文件。", saved.path };
+        if ( !saved.folder )
+            ++files;
+    }
+    if ( files != after.files )
+        throw Error{ "ZIPX 文件数量不符，已保留原文件。" };
+}
+} // namespace
+bool Archive::zipx () const
+{
+    return format == "zip"
+        && ( path.endsWith ( ".zipx", Qt::CaseInsensitive ) || path.endsWith ( ".zipx.001", Qt::CaseInsensitive ) );
+}
+bool Archive::canUpdateDocument ( const Entry& item ) const
+{
+    return !item.folder && !item.link && editable () && ( !zipx () || !zipxEncoder ( item ).isEmpty () );
+}
 bool Archive::editable () const
 {
+    if ( zipx () )
+    {
+        if ( cache || !inner.isEmpty () || readCodepage () )
+            return false;
+        if ( zipxParts )
+            return zipxParts->writable ();
+        if ( volumes != 1 || path.endsWith ( ".001" ) )
+            return false;
+        const QFileInfo file ( path );
+        return file.isFile () && file.isWritable () && !detail::linked ( file );
+    }
     return standalone ( *this )
         && ( ( format == "zip" && path.endsWith ( ".zip", Qt::CaseInsensitive ) )
              || ( format == "7z" && path.endsWith ( ".7z", Qt::CaseInsensitive ) )
@@ -330,6 +454,8 @@ QString externalSource ( const Archive& a, std::unique_ptr<QTemporaryDir>& scrat
 }
 void unchanged ( const Archive& a )
 {
+    if ( a.zipxParts )
+        a.zipxParts->unchanged ();
     const QFileInfo f ( a.path );
     if ( !f.isFile () || f.size () != a.size || f.lastModified () != a.modified )
         throw Error{ "压缩包已被修改或移动，请重新打开。", a.path };
@@ -548,28 +674,56 @@ QByteArray Engine::command ( QStringList args, const QString& password, const QS
 Archive Engine::list ( const QString& file, const QString& password, int codepage )
 {
     Archive   a;
-    QFileInfo fi ( file );
+    auto      input = detail::zipxInput ( file, codepage > 0, *this );
+    QFileInfo fi ( input.last.isEmpty () ? file : input.last );
     if ( !fi.isFile () )
         throw Error{ "找不到压缩文件。", file };
-    a.path     = fi.absoluteFilePath ();
-    a.size     = fi.size ();
-    a.modified = fi.lastModified ();
-    a.codepage = codepage;
-    if ( ( !forceExternal && !codepage && detail::readZip ( a, *this ) ) || detail::readZpaq ( a, *this )
-         || detail::readAlzip ( a, *this ) || detail::readExtra ( a, *this ) )
+    a.path             = fi.absoluteFilePath ();
+    a.size             = fi.size ();
+    a.modified         = fi.lastModified ();
+    a.codepage         = codepage;
+    const bool numeric = a.path.endsWith ( ".zipx.001", Qt::CaseInsensitive );
+    const bool parts   = numeric || input.volumes > 1;
+    if ( codepage > 0 && ( numeric || a.path.endsWith ( ".zipx", Qt::CaseInsensitive ) ) )
+    {
+        // Explicit code pages must be applied to legacy headers only. Some
+        // readers otherwise reinterpret even entries that are already UTF-8.
+        auto view = std::make_shared<QTemporaryDir> ();
+        if ( !view->isValid () )
+            throw Error{ "无法准备 ZIPX 编码转换目录。", view->errorString () };
+        auto single = a.path;
+        if ( parts )
+        {
+            a.volumes   = input.volumes;
+            a.format    = "zip";
+            a.zipxParts = std::make_shared<detail::ZipxParts> ( a );
+            single      = view->filePath ( "single.zip" );
+            a.zipxParts->readSingle ( single, *this );
+        }
+        detail::ZipxNames ( codepage ).normalize ( single, view->filePath ( "names.zip" ), *this );
+        if ( parts )
+            QFile::remove ( single );
+        a.zipxView = std::move ( view );
+        detail::unchanged ( a );
+    }
+    else
+        a.zipxView = std::move ( input.alias );
+    if ( !parts && !a.zipxView
+         && ( ( !forceExternal && !codepage && detail::readZip ( a, *this ) ) || detail::readZpaq ( a, *this )
+              || detail::readAlzip ( a, *this ) || detail::readExtra ( a, *this ) ) )
     {
         detail::indexEntries ( a );
         return a;
     }
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
-    if ( !forceExternal && !codepage && password.isEmpty () && detail::readSeven ( a, *this ) )
+    if ( !parts && !forceExternal && !codepage && password.isEmpty () && detail::readSeven ( a, *this ) )
     {
         detail::indexEntries ( a );
         return a;
     }
 #endif
-    auto args = QStringList{ "l", "-slt" } + detail::readFlags ( codepage );
-    args << "--" << a.path;
+    auto args = QStringList{ "l", "-slt" } + detail::readFlags ( a.readCodepage () );
+    args << "--" << a.source ();
     const auto data      = command ( args, password );
     bool       inEntries = false, active = false;
     Entry      e;
@@ -616,9 +770,9 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
                 a.solid = value == "+";
             else if ( key == "Method" )
                 a.method = QString::fromUtf8 ( value );
-            else if ( key == "Volumes" )
+            else if ( key == "Volumes" && !a.zipxParts )
                 a.volumes = std::max ( 1, value.toInt () );
-            else if ( key == "Comment" )
+            else if ( key == "Comment" && a.comment.isNull () )
                 a.comment = QString::fromUtf8 ( value );
             continue;
         }
@@ -681,6 +835,8 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
     flush ();
     if ( !inEntries || a.format.isEmpty () )
         throw Error{ "无法读取压缩包中的文件列表。" };
+    if ( parts && a.zipx () && !a.zipxParts )
+        a.zipxParts = std::make_shared<detail::ZipxParts> ( a );
     detail::indexEntries ( a );
     return a;
 }
@@ -759,7 +915,7 @@ void Engine::test ( const Archive& a, const QString& password )
         detail::unchanged ( a );
         return;
     }
-    command ( { "t", "-mmt=on", "--", a.path }, password );
+    command ( { "t", "-mmt=on", "--", a.zipxView ? a.source () : a.path }, password );
     if ( a.cache || !a.tarData.isNull () )
     {
         std::unique_ptr<QTemporaryDir> scratch;
@@ -785,7 +941,7 @@ QByteArray Engine::preview ( const Archive& a, const QString& member, const QStr
         return detail::processAlzip ( a, *this, { a.index.value ( member ) }, {}, true );
     if ( a.extra )
         return detail::processExtra ( a, *this, { a.index.value ( member ) }, {}, true );
-    auto args = QStringList{ "x", "-so", "-bso2", "-bse2" } + detail::readFlags ( a.codepage );
+    auto args = QStringList{ "x", "-so", "-bso2", "-bse2" } + detail::readFlags ( a.readCodepage () );
     std::unique_ptr<QTemporaryDir> scratch;
     args << "--" << detail::externalSource ( a, scratch ) << QDir::toNativeSeparators ( member );
     auto data = command ( args, password, {}, previewLimit );
@@ -794,7 +950,7 @@ QByteArray Engine::preview ( const Archive& a, const QString& member, const QStr
     return data;
 }
 
-QStringList Engine::inputList ( const QStringList& inputs, const QString& output )
+QStringList Engine::inputList ( const QStringList& inputs, const QString& output, QHash<QString, qint64>* added )
 {
     if ( inputs.isEmpty () )
         throw Error{ "请先添加文件或文件夹。" };
@@ -816,6 +972,8 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
         if ( names.contains ( key ) )
             throw Error{ "要打包的项目重名，请先改名或分别压缩。", file };
         names.insert ( key );
+        if ( added )
+            added->insert ( f.fileName (), f.isDir () ? -1 : f.size () );
         if ( f.isDir () )
         {
             QDirIterator it (
@@ -830,6 +988,11 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
                 if ( detail::linked ( item ) || ( !item.isFile () && !item.isDir () )
                      || !validPath ( item.fileName () ) )
                     throw Error{ "源文件夹含有链接或不兼容的名称。", item.filePath () };
+                if ( added )
+                    added->insert (
+                        f.fileName () + '/' + QDir ( src ).relativeFilePath ( item.filePath () ),
+                        item.isDir () ? -1 : item.size ()
+                    );
             }
         }
         result << src;
@@ -1076,10 +1239,17 @@ void Engine::copyFile ( const QString& src, const QString& dst )
         throw Error{ "无法写入临时副本。", dst };
 }
 
-void Engine::edit ( const Archive& a, const Edit& op, const std::function<void ( const Archive& )>& beforeCommit )
+void Engine::edit (
+    const Archive&                                a,
+    const Edit&                                   op,
+    const std::function<void ( const Archive& )>& beforeCommit,
+    const QString&                                password
+)
 {
     detail::unchanged ( a );
-    QString encoder, member;
+    const bool             extended = a.zipx ();
+    QString                encoder, member, cipher;
+    QHash<QString, qint64> added;
     if ( op.mode == Edit::Document )
     {
         if ( op.paths.size () != 1 || !QFileInfo ( op.paths.front () ).isFile () )
@@ -1088,11 +1258,21 @@ void Engine::edit ( const Archive& a, const Edit& op, const std::function<void (
         const auto& existing = a.entry ( member );
         if ( !a.canUpdateDocument ( existing ) )
             throw Error{ "此文档不能回写，请另存为新文件。", member };
-        if ( a.path.endsWith ( ".zipx", Qt::CaseInsensitive ) )
+        if ( extended )
+        {
             encoder = zipxEncoder ( existing );
+            cipher  = zipxCipher ( existing );
+        }
     }
     else if ( !a.editable () )
         throw Error{ "当前压缩包为只读。请另存为未加密的 ZIP、7Z 或 TAR。" };
+    if ( extended && ( a.encrypted || a.zipxParts ) )
+    {
+        // Verify the original, including entries about to be replaced or deleted.
+        if ( a.encrypted && password.isEmpty () )
+            throw Error{ "请输入压缩包密码。", {}, Error::Password };
+        test ( a, password );
+    }
     notify ( "正在准备修改副本" );
     QTemporaryDir temp ( QFileInfo ( a.path ).absolutePath () + "/.astrazip-XXXXXX" );
     if ( !temp.isValid () )
@@ -1154,7 +1334,16 @@ void Engine::edit ( const Archive& a, const Edit& op, const std::function<void (
         }
         else
         {
-            const auto sources = inputList ( op.paths, a.path );
+            const auto sources = inputList ( op.paths, a.path, extended && op.mode == Edit::Add ? &added : nullptr );
+            if ( extended && op.mode == Edit::Add )
+            {
+                encoder = "LZMA";
+                cipher  = additionCipher ( a );
+                // A document replacement must explicitly preserve its original method and cipher.
+                for ( int i : a.children.value ( op.target ) )
+                    if ( added.contains ( a.entries.at ( i ).name () ) )
+                        throw Error{ "同名项目已存在，请单独替换文档或先改名。", a.entries.at ( i ).path };
+            }
             if ( op.target.isEmpty () )
             {
                 items = sources;
@@ -1202,42 +1391,68 @@ void Engine::edit ( const Archive& a, const Edit& op, const std::function<void (
             args << "-mcu=on";
         if ( !encoder.isEmpty () )
             args << "-mm=" + encoder;
+        if ( !cipher.isEmpty () )
+            args << "-p" << "-mem=" + cipher;
         args << copy << "@" + names;
     }
-    copyFile ( a.path, copy );
+    if ( a.zipxParts )
+        a.zipxParts->join ( copy, *this );
+    const bool        transcode = extended && a.codepage > 0;
+    detail::ZipxNames encoding ( a.codepage );
+    if ( transcode )
+    {
+        const auto normalized = a.zipxParts ? temp.filePath ( "utf8.zip" ) : copy;
+        encoding.normalize ( a.zipxParts ? copy : a.path, normalized, *this );
+        if ( a.zipxParts )
+            publish ( normalized, copy, true );
+        if ( op.mode == Edit::Rename )
+            args.insert ( 1, "-mcu=on" );
+    }
+    else if ( !a.zipxParts )
+        copyFile ( a.path, copy );
     notify ( "正在更新压缩包" );
     if ( op.mode == Edit::Comment )
         detail::setComment ( copy, op.target );
     else
-        command ( args, {}, cwd );
+        command ( args, password, cwd );
     notify ( "正在校验修改结果" );
-    if ( verifyChanges || !encoder.isEmpty () )
-        command ( { "t", "--", copy } );
-    const auto candidate = list ( copy, {}, 0 );
-    if ( !encoder.isEmpty () )
+    auto checked = copy;
+    if ( transcode )
     {
-        const auto& updated = candidate.entry ( member );
-        if ( candidate.format != "zip" || candidate.files != a.files || updated.folder
-             || updated.size != QFileInfo ( op.paths.first () ).size ()
-             || ( zipxEncoder ( updated ) != encoder && updated.method != "Store" ) )
-            throw Error{ "ZIPX 回写校验失败，已保留原文件。", member };
-        for ( const auto& old : a.entries )
-        {
-            if ( old.synthetic || old.path == member )
-                continue;
-            const auto& same = candidate.entry ( old.path );
-            if ( same.folder != old.folder || same.synthetic
-                 || ( !old.folder && ( same.size != old.size || same.packed != old.packed || same.crc != old.crc ) ) )
-                throw Error{ "ZIPX 中的其他条目发生变化，已保留原文件。", old.path };
-        }
+        if ( op.mode == Edit::Rename )
+            encoding.restore ( copy, *this, op.paths.first (), op.target );
+        else
+            encoding.restore ( copy, *this );
+        checked = temp.filePath ( "verified.zip" );
+        detail::ZipxNames ( a.codepage ).normalize ( copy, checked, *this );
+    }
+    if ( verifyChanges || extended )
+        command ( { "t", "--", copy }, password );
+    const auto candidate = list ( checked, password, a.readCodepage () );
+    if ( extended )
+        verifyZipx ( a, candidate, op, member, added, cipher );
+    QString staged;
+    if ( a.zipxParts )
+    {
+        staged = a.zipxParts->stage ( copy, *this );
+        command ( { "t", "--", staged }, password );
     }
     if ( beforeCommit )
         beforeCommit ( candidate );
     detail::unchanged ( a );
-    if ( copyZone )
-        detail::copyOrigin ( a.path, copy );
     notify ( "正在保存修改", 100 );
-    publish ( copy, a.path, true );
+    if ( a.zipxParts )
+        a.zipxParts->commit ( staged, *this );
+    else
+    {
+#ifdef Q_OS_LINUX
+        if ( extended && !QFile::setPermissions ( copy, QFileInfo ( a.path ).permissions () ) )
+            throw Error{ "无法保留 ZIPX 文件权限。", a.path };
+#endif
+        if ( copyZone )
+            detail::copyOrigin ( a.path, copy );
+        publish ( copy, a.path, true );
+    }
 }
 
 Digest Engine::hash ( const QString& file )

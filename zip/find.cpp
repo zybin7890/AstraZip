@@ -147,7 +147,7 @@ FindResult findEntries (
     const Archive&                                        archive,
     const QString&                                        folder,
     bool                                                  allowDelete,
-    const std::function<void ( QWidget*, const Entry& )>& preview
+    const std::function<bool ( QWidget*, const Entry& )>& preview
 )
 {
     QDialog dialog ( parent );
@@ -347,7 +347,10 @@ FindResult findEntries (
         show->setVisible ( entry && !entry->folder );
         show->setEnabled ( entry && !entry->folder && preview && entry->size <= Engine::previewLimit );
         show->setToolTip (
-            entry && entry->size > Engine::previewLimit ? "仅支持预览 32 MB 以内的文件。" : "只读预览 (F3)"
+            entry && entry->size > Engine::previewLimit ? "仅支持预览 32 MB 以内的文件。"
+            : entry && allowDelete && archive.canUpdateDocument ( *entry ) && entry->size <= 4 * 1024 * 1024
+                ? "预览文件或编辑 UTF-8 文本 (F3)"
+                : "只读预览 (F3)"
         );
         extract->setEnabled ( n != 0 );
         remove->setEnabled ( n != 0 && allowDelete );
@@ -558,8 +561,8 @@ FindResult findEntries (
         [ & ]
         {
             const auto rows = selection->selectedRows ();
-            if ( rows.size () == 1 && preview )
-                preview ( &dialog, *results->entry ( rows.first ().row () ) );
+            if ( rows.size () == 1 && preview && preview ( &dialog, *results->entry ( rows.first ().row () ) ) )
+                dialog.accept ();
         }
     );
     QObject::connect (

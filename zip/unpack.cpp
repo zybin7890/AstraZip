@@ -320,7 +320,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         QStringList args{ "x", "-mmt=on", "-aoa", "-y", "-snl-", "-snh-", "-sns-", "-o" + stage.path () };
         if ( threads > 0 )
             args[ 1 ] = "-mmt=" + QString::number ( threads );
-        args += detail::readFlags ( a.codepage );
+        args += detail::readFlags ( a.readCodepage () );
         std::unique_ptr<QTemporaryDir> names;
         if ( !selected.isEmpty () )
         {

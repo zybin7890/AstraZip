@@ -130,6 +130,13 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
 template <typename Report>
 void streamFile ( const QString& path, const QString& archive, const uchar* data, const Entry& item, Report report )
 {
+#ifdef Q_OS_LINUX
+    // Keep recently inflated bytes hot for both the kernel copy and the CRC
+    // pass. The compressed input can still be supplied in full MiB chunks.
+    constexpr qint64 blockBytes = chunk / 4;
+#else
+    constexpr qint64 blockBytes = chunk;
+#endif
     QFile out ( path );
     if ( !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
@@ -158,7 +165,7 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
                 inflateEnd ( s );
             }
         } end{ &z };
-        auto   block = std::make_unique_for_overwrite<uchar[]> ( chunk );
+        auto   block = std::make_unique_for_overwrite<uchar[]> ( blockBytes );
         qint64 input = item.packed;
         for ( ;; )
         {
@@ -170,11 +177,11 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
                 data += z.avail_in;
             }
             z.next_out    = block.get ();
-            z.avail_out   = uInt ( chunk );
+            z.avail_out   = uInt ( blockBytes );
             const auto rc = inflate ( &z, Z_NO_FLUSH );
             if ( rc != Z_OK && rc != Z_STREAM_END )
                 throw Error{ "压缩数据损坏。", item.path };
-            write ( block.get (), chunk - z.avail_out );
+            write ( block.get (), blockBytes - z.avail_out );
             if ( rc == Z_STREAM_END )
                 break;
         }
@@ -189,10 +196,10 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
         if ( !source.open ( QIODevice::ReadOnly | QIODevice::Unbuffered )
              || !source.seek ( qint64 ( item.dataOffset ) ) )
             throw Error{ "无法读取未压缩成员。", item.path };
-        auto block = std::make_unique_for_overwrite<uchar[]> ( chunk );
+        auto block = std::make_unique_for_overwrite<uchar[]> ( blockBytes );
         while ( left )
         {
-            const auto n = std::min ( chunk, left );
+            const auto n = std::min ( blockBytes, left );
             if ( source.read ( reinterpret_cast<char*> ( block.get () ), n ) != n )
                 throw Error{ "压缩包读取失败。", item.path };
             write ( block.get (), n );
@@ -261,6 +268,11 @@ bool readZip ( Archive& a, const Engine& engine )
         return false;
     if ( result != AZ_OK )
         throw Error{ "ZIP 中央目录损坏。" };
+    // Archive comments belong to the end record, even if a later member
+    // needs a different decoder (for example LZMA in a ZIPX file).
+    const auto comment = qsizetype ( d.eocd + 22 );
+    if ( comment < a.size )
+        a.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment );
     // Limit allocations before converting the on-disk count to a Qt index.
     // Apply the external listing budget to the central directory as well.
     if ( d.count > 1'000'000 || d.end - d.begin > 256u * 1024 * 1024 )
@@ -370,9 +382,6 @@ bool readZip ( Archive& a, const Engine& engine )
          && !Engine::executable ().isEmpty () )
         return false;
 #endif
-    const auto comment = qsizetype ( d.eocd + 22 );
-    if ( comment < a.size )
-        a.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment );
     a.entries   = std::move ( items );
     a.format    = "zip";
     a.nativeZip = true;

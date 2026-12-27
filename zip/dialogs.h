@@ -127,7 +127,7 @@ FindResult findEntries (
     const Archive&                                        archive,
     const QString&                                        folder,
     bool                                                  allowDelete,
-    const std::function<void ( QWidget*, const Entry& )>& preview
+    const std::function<bool ( QWidget*, const Entry& )>& preview
 );
 void showDigest ( QWidget* parent, Options& prefs, QString file );
 void showMemberDigests (

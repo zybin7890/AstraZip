@@ -1286,9 +1286,7 @@ bool Window::openFile ( const QString& path, int codepage, QString secret, QStri
 {
     const auto file = QFileInfo ( path ).absoluteFilePath ();
     if ( codepage < 0 )
-        codepage = ( file.endsWith ( ".zip", Qt::CaseInsensitive ) || file.endsWith ( ".zipx", Qt::CaseInsensitive ) )
-                     ? codePages ().value ( prefs.number ( "codeIndex" ) )
-                     : 0;
+        codepage = supportsZipCodepage ( file ) ? codePages ().value ( prefs.number ( "codeIndex" ) ) : 0;
     Archive candidate;
     if ( !runJob (
              this,
@@ -1506,22 +1504,24 @@ void Window::createPackages ( const QList<Pack>& plans, bool convert, bool recyc
     if ( openFile ( output, 0, plans.last ().password ) )
         statusBar ()->showMessage ( "压缩操作已成功完成。", 3500 );
 }
-bool Window::modify ( const Edit& op )
+bool Window::modify ( const Edit& op, QWidget* owner )
 {
     if ( !ready () || !back.isEmpty () || ( op.mode != Edit::Document && !archive.editable () ) )
         return false;
     const auto folder = nav->directory ();
+    auto       secret = password;
     if ( !runJob (
-             this,
+             owner ? owner : this,
              prefs,
              "修改压缩文件",
              [ & ] ( Engine& engine )
              {
-                 engine.edit ( archive, op );
-             }
+                 engine.edit ( archive, op, {}, secret );
+             },
+             &secret
          ) )
         return false;
-    if ( !openFile ( archive.path, archive.codepage, {}, folder ) )
+    if ( !openFile ( archive.path, archive.codepage, secret, folder ) )
         return false;
     if ( op.mode == Edit::Folder || op.mode == Edit::Rename )
         nav->selectPath ( op.target );
@@ -1538,6 +1538,19 @@ void Window::add ( const QStringList& files )
         auto key = prefix + QFileInfo ( f ).fileName ();
         if ( archive.index.contains ( key ) )
         {
+            if ( archive.zipx () )
+            {
+                if ( files.size () != 1 || !QFileInfo ( f ).isFile ()
+                     || !archive.canUpdateDocument ( archive.entry ( key ) ) )
+                {
+                    report ( this, "重复的文件", "请单独替换同名文档，或先改名再添加。\n" + key );
+                    return;
+                }
+                if ( confirm ( this, "重复的文件", "压缩包中已有此文档，是否替换内容？\n" + key, "覆盖" )
+                     && modify ( { Edit::Document, files, target } ) )
+                    nav->selectPath ( key );
+                return;
+            }
             if ( !confirm ( this, "重复的文件", "压缩包中已存在同名项目，继续将替换重复的文件。\n" + key, "覆盖" ) )
                 return;
             break;
@@ -1837,40 +1850,51 @@ void Window::activate ( const QString& path, OpenMode mode )
             report ( this, "打开文件", "系统未找到可用的关联程序。" );
         return;
     }
+    previewEntry ( this, entry, edit );
+}
+
+bool Window::previewEntry ( QWidget* owner, const Entry& entry, bool edit )
+{
     QByteArray bytes;
-    // Only update the session password once the preview has loaded.
-    auto secret = password;
+    auto       secret = password;
     if ( !runJob (
-             this,
+             owner,
              prefs,
              "查看文件",
              [ & ] ( Engine& engine )
              {
-                 bytes = engine.preview ( archive, path, secret );
+                 bytes = engine.preview ( archive, entry.path, secret );
              },
              &secret
          ) )
-        return;
+        return false;
     password = std::move ( secret );
-    PreviewDialog preview ( this, entry, bytes, edit && archive.canUpdateDocument ( entry ) && back.isEmpty () );
-    if ( preview.exec () != QDialog::Accepted || preview.edited == bytes )
-        return;
-    QTemporaryDir temp;
-    if ( !temp.isValid () )
+    PreviewDialog preview ( owner, entry, bytes, edit && archive.canUpdateDocument ( entry ) && back.isEmpty () );
+    // Keep the live editor, including the undo stack, on an unsuccessful
+    // write. The user can retry or save the modified text separately.
+    while ( preview.exec () == QDialog::Accepted && preview.edited != bytes )
     {
-        report ( this, "编辑文件", "没有可用的临时目录。" );
-        return;
+        QTemporaryDir temp;
+        if ( !temp.isValid () )
+        {
+            report ( owner, "编辑文件", "没有可用的临时目录。" );
+            continue;
+        }
+        QFile output ( temp.filePath ( entry.name () ) );
+        if ( !output.open ( QIODevice::WriteOnly | QIODevice::NewOnly )
+             || output.write ( preview.edited ) != preview.edited.size () || !output.flush () )
+        {
+            report ( owner, "编辑文件", "无法写入临时文件。", output.errorString () );
+            continue;
+        }
+        output.close ();
+        if ( modify ( { Edit::Document, { output.fileName () }, entry.parent () }, owner ) )
+        {
+            nav->selectPath ( entry.path );
+            return true;
+        }
     }
-    QFile output ( temp.filePath ( entry.name () ) );
-    if ( !output.open ( QIODevice::WriteOnly | QIODevice::NewOnly )
-         || output.write ( preview.edited ) != preview.edited.size () || !output.flush () )
-    {
-        report ( this, "编辑文件", "无法写入临时文件。", output.errorString () );
-        return;
-    }
-    output.close ();
-    if ( modify ( { Edit::Document, { output.fileName () }, entry.parent () } ) )
-        nav->selectPath ( path );
+    return false;
 }
 void Window::previewSelection ()
 {
@@ -1919,25 +1943,17 @@ void Window::find ()
 {
     if ( !ready () )
         return;
-    const auto result = findEntries (
+    // The result model retains row indices until the search window closes.
+    // Committing an edit replaces the main window's archive and its index.
+    const auto snapshot = archive;
+    const auto result   = findEntries (
         this,
-        archive,
+        snapshot,
         nav->directory (),
-        archive.editable () && back.isEmpty (),
+        snapshot.editable () && back.isEmpty (),
         [ this ] ( QWidget* parent, const Entry& entry )
         {
-            QByteArray data;
-            if ( runJob (
-                     parent,
-                     prefs,
-                     "预览文件",
-                     [ & ] ( Engine& engine )
-                     {
-                         data = engine.preview ( archive, entry.path, password );
-                     },
-                     &password
-                 ) )
-                PreviewDialog ( parent, entry, data, false ).exec ();
+            return previewEntry ( parent, entry, true );
         }
     );
     if ( result.paths.isEmpty () )

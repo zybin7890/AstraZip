@@ -77,6 +77,7 @@ QByteArray fingerprint (
 class DocumentDialog final : public QDialog
 {
     Options&                          prefs;
+    QString&                          secret;
     const Archive&                    source;
     const Entry                       item;
     const QString                     file;
@@ -254,27 +255,53 @@ class DocumentDialog final : public QDialog
                 }
                 // The source stays untouched until the staged archive passes its
                 // normal test and this exact member has been read back and compared.
-                engine.verifyChanges = true;
-                engine.edit (
-                    source,
-                    { Edit::Document, { snapshot }, item.parent () },
-                    [ & ] ( const Archive& candidate )
+                engine.verifyChanges     = true;
+                const auto checkOriginal = [ & ]
+                {
+                    try
                     {
-                        const auto dir = temp.filePath ( "verify" );
-                        if ( candidate.files != source.files || candidate.format != source.format
-                             || engine.extract ( candidate, { dir, { item.path }, Conflict::Skip } ).written != 1
-                             || fingerprint ( QDir ( dir ).filePath ( item.path ), engine.cancelled ) != confirmed )
-                            throw Error{ "更新内容校验失败，原压缩包未更改。", item.path };
-                        if ( fingerprint ( source.path, engine.cancelled, {}, false ) != archiveHash )
-                        {
-                            conflict = true;
-                            throw Error{ "原压缩包已被其他程序修改，请将文档另存为新文件。" };
-                        }
-                        if ( fingerprint ( file, engine.cancelled ) != confirmed )
-                            throw Error{ "文档已再次保存，请重新确认。" };
+                        detail::unchanged ( source );
+                        if ( fingerprint ( source.path, engine.cancelled, {}, false ) == archiveHash )
+                            return;
                     }
-                );
-            }
+                    catch ( const Error& e )
+                    {
+                        if ( e.type != Error::General )
+                            throw;
+                    }
+                    conflict = true;
+                    throw Error{ "原压缩包已被其他程序修改，请将文档另存为新文件。" };
+                };
+                try
+                {
+                    engine.edit (
+                        source,
+                        { Edit::Document, { snapshot }, item.parent () },
+                        [ & ] ( const Archive& candidate )
+                        {
+                            const auto dir = temp.filePath ( "verify" );
+                            if ( candidate.files != source.files || candidate.format != source.format
+                                 || engine.extract ( candidate, { dir, { item.path }, Conflict::Skip }, secret ).written
+                                        != 1
+                                 || fingerprint ( QDir ( dir ).filePath ( item.path ), engine.cancelled ) != confirmed )
+                                throw Error{ "更新内容校验失败，原压缩包未更改。", item.path };
+                            checkOriginal ();
+                            if ( fingerprint ( file, engine.cancelled ) != confirmed )
+                                throw Error{ "文档已再次保存，请重新确认。" };
+                        },
+                        secret
+                    );
+                }
+                catch ( const Error& e )
+                {
+                    // An out-of-date source can also fail the engine's metadata
+                    // comparison before the final document check is reached.
+                    if ( !conflict && e.type == Error::General )
+                        checkOriginal ();
+                    throw;
+                }
+            },
+            replace ? &secret : nullptr
         );
         busy = false;
         if ( !ok )
@@ -299,10 +326,12 @@ public:
         const Entry&   entry,
         QString        path,
         QByteArray     initial,
-        QByteArray     sourceHash
+        QByteArray     sourceHash,
+        QString&       sessionPassword
     )
         : QDialog ( parent )
         , prefs ( options )
+        , secret ( sessionPassword )
         , source ( archive )
         , item ( entry )
         , file ( std::move ( path ) )
@@ -468,7 +497,7 @@ void Window::editDocument ( const Entry& entry )
     QByteArray accepted;
     QString    savedAs;
     {
-        DocumentDialog dialog ( this, prefs, source, entry, file, initial, sourceHash );
+        DocumentDialog dialog ( this, prefs, source, entry, file, initial, sourceHash, password );
         dialog.exec ();
         if ( !dialog.opened )
         {
@@ -518,7 +547,7 @@ void Window::editDocument ( const Entry& entry )
     }
     if ( updated )
     {
-        if ( openFile ( source.path, source.codepage, {}, entry.parent () ) )
+        if ( openFile ( source.path, source.codepage, password, entry.parent () ) )
         {
             nav->selectPath ( entry.path );
             statusBar ()->showMessage ( "压缩包中的文档已更新，并通过完整性测试。", 6000 );

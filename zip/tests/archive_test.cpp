@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "zipx_fixture.h"
+#include "zipx_parts.h"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -60,22 +61,6 @@ class ArchiveTest final : public QObject
         p.inputs = { input };
         p.format = name.section ( '.', 1 );
         return p;
-    }
-    void verifyDocumentReadOnly ( const Archive& a, const Entry& item )
-    {
-        QVERIFY ( !a.canUpdateDocument ( item ) );
-        const auto file = f ( "替换/" + item.name () );
-        write ( file, "replacement" );
-        try
-        {
-            engine.edit ( a, { Edit::Document, { file }, item.parent () } );
-            QFAIL ( "Read-only document was updated" );
-        }
-        catch ( const Error& e )
-        {
-            QVERIFY2 ( e.message.contains ( "不能回写" ), qPrintable ( e.message ) );
-            QCOMPARE ( e.detail, item.path );
-        }
     }
 private slots:
     void initTestCase ()
@@ -1090,7 +1075,7 @@ private slots:
             const auto& entry  = a.entry ( source );
             QVERIFY2 ( entry.method.startsWith ( method ), qPrintable ( entry.method ) );
             QVERIFY ( a.canUpdateDocument ( entry ) );
-            QVERIFY ( !a.editable () );
+            QVERIFY ( a.editable () );
             const Edit edit{ Edit::Document, { replacement }, entry.parent () };
             QVERIFY ( fails (
                 [ & ]
@@ -1135,13 +1120,13 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
-    void zipxEncryptedReadOnly_data ()
+    void zipxEncryptedEdit_data ()
     {
         QTest::addColumn<QString> ( "cipher" );
         for ( auto name : { "ZipCrypto", "AES-256" } )
             QTest::newRow ( name ) << QString ( name );
     }
-    void zipxEncryptedReadOnly ()
+    void zipxEncryptedEdit ()
     {
         QFETCH ( QString, cipher );
         auto plan     = pack ( "protected-" + cipher + ".zipx" );
@@ -1169,14 +1154,133 @@ private slots:
                 },
                 Error::Password
             ) );
-            verifyDocumentReadOnly ( locked, item );
+            QVERIFY ( locked.editable () && locked.canUpdateDocument ( item ) );
+            const auto replacement = f ( "修改/" + item.name () );
+            const auto content     = QByteArray ( "Updated inside a protected archive.\n" ).repeated ( 450 );
+            write ( replacement, content );
+            const Edit edit{ Edit::Document, { replacement }, item.parent () };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit ( locked, edit );
+                },
+                Error::Password
+            ) );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit ( locked, edit, {}, "wrong-fixture" );
+                },
+                Error::Password
+            ) );
+            const Edit removeAll{ Edit::Delete, { "项目" } };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit ( locked, removeAll, {}, "wrong-fixture" );
+                },
+                Error::Password
+            ) );
             QCOMPARE ( bytes ( path ), before );
             QCOMPARE ( engine.preview ( locked, source, plan.password ), data );
-            verifyDocumentReadOnly ( locked, item );
-            QCOMPARE ( bytes ( path ), before );
-            const auto saved = engine.open ( path, plan.password );
+            engine.edit ( locked, edit, {}, plan.password );
+            auto saved = engine.open ( path );
             engine.test ( saved, plan.password );
+            QVERIFY ( saved.encrypted && saved.entry ( source ).encrypted );
+            QVERIFY ( saved.entry ( source ).method.contains ( cipher ) );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.preview ( saved, source );
+                },
+                Error::Password
+            ) );
+            QCOMPARE ( engine.preview ( saved, source, plan.password ), content );
             QCOMPARE ( engine.preview ( saved, other, plan.password ), QByteArray ( "abc" ) );
+            const auto extra = f ( "附件.txt" );
+            write ( extra, content );
+            engine.edit ( saved, { Edit::Add, { extra } }, {}, plan.password );
+            saved            = engine.open ( path );
+            const auto added = saved.entry ( "附件.txt" );
+            QVERIFY ( added.encrypted && added.method.contains ( cipher ) );
+            QCOMPARE ( engine.preview ( saved, added.path, plan.password ), content );
+            engine.edit ( saved, { Edit::Rename, { added.path }, "备份.txt" }, {}, plan.password );
+            saved = engine.open ( path );
+            QCOMPARE ( engine.preview ( saved, "备份.txt", plan.password ), content );
+            engine.edit ( saved, { Edit::Delete, { "备份.txt" } }, {}, plan.password );
+            saved = engine.open ( path );
+            QVERIFY ( !saved.index.contains ( "备份.txt" ) );
+            QCOMPARE ( engine.preview ( saved, source, plan.password ), content );
+            QCOMPARE ( engine.preview ( saved, other, plan.password ), QByteArray ( "abc" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void zipxTreeEdit ()
+    {
+        try
+        {
+            auto plan       = pack ( "tree.zipx" );
+            plan.method     = "BZip2";
+            plan.comment    = "unchanged";
+            auto       a    = engine.open ( engine.create ( plan ) );
+            const auto old  = a.entry ( source );
+            const auto path = a.path;
+            write ( f ( "补充/说明.txt" ), data );
+            QVERIFY ( QDir ().mkpath ( f ( "补充/空目录" ) ) );
+            const auto original = bytes ( path );
+            const Edit add{ Edit::Add, { f ( "补充" ) } };
+            bool       checked = false;
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit (
+                        a,
+                        add,
+                        [ & ] ( const Archive& )
+                        {
+                            checked = true;
+                            throw Error{ "取消提交" };
+                        }
+                    );
+                }
+            ) );
+            QVERIFY ( checked );
+            QCOMPARE ( bytes ( path ), original );
+            engine.edit ( a, add );
+            a = engine.open ( path );
+            QCOMPARE ( engine.preview ( a, "补充/说明.txt" ), data );
+            QVERIFY ( a.entry ( "补充/说明.txt" ).method.startsWith ( "LZMA" ) );
+            QVERIFY ( a.entry ( "补充/空目录" ).folder );
+            const auto saved = bytes ( path );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit ( a, add );
+                }
+            ) );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit ( a, { Edit::Rename, { "补充" }, "项目" } );
+                }
+            ) );
+            QCOMPARE ( bytes ( path ), saved );
+            engine.edit ( a, { Edit::Rename, { "补充/说明.txt" }, "补充/资料.txt" } );
+            a = engine.open ( path );
+            QCOMPARE ( engine.preview ( a, "补充/资料.txt" ), data );
+            QVERIFY ( !a.index.contains ( "补充/说明.txt" ) );
+            engine.edit ( a, { Edit::Delete, { "补充", "补充/资料.txt" } } );
+            a = engine.open ( path );
+            QVERIFY ( !a.index.contains ( "补充" ) );
+            QCOMPARE ( a.entry ( source ).method, old.method );
+            QCOMPARE ( a.entry ( source ).packed, old.packed );
+            QCOMPARE ( a.entry ( source ).crc, old.crc );
+            QCOMPARE ( engine.preview ( a, source ), data );
+            QCOMPARE ( a.comment, plan.comment );
+            engine.test ( a );
         }
         catch ( const Error& e )
         {
@@ -1198,71 +1302,414 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
-    void zipxSplitReadOnly ()
+    void zipxSplitEdit_data ()
     {
+        QTest::addColumn<bool> ( "numeric" );
+        QTest::addColumn<int> ( "page" );
+        QTest::newRow ( "numeric" ) << true << 0;
+        QTest::newRow ( "disk-relative" ) << false << 0;
+        QTest::newRow ( "numeric-aes-gbk" ) << true << 936;
+        QTest::newRow ( "disk-relative-aes-gbk" ) << false << 936;
+    }
+    void zipxSplitEdit ()
+    {
+        QFETCH ( bool, numeric );
+        QFETCH ( int, page );
         try
         {
-            auto plan      = pack ( "multiple.zipx" );
+            QTemporaryDir files;
+            QVERIFY ( files.isValid () );
+            const auto        prefix = files.filePath ( "测试" );
+            const auto        base   = prefix + ".zipx";
+            const auto        entry  = numeric ? base + ".001" : base;
+            const auto        first  = numeric ? entry : prefix + ".z01";
+            const QStringList parts{
+                first,
+                numeric ? base + ".002" : prefix + ".z02",
+                numeric ? base + ".003" : entry
+            };
+            const auto inputFile = files.filePath ( "name.txt" ), padding = files.filePath ( "padding.bin" );
+            const auto member = page ? QString ( "报告.txt" ) : QString ( "name.txt" );
+            const auto legacy = QByteArray::fromHex ( "b1a8b8e6" ) + ".txt";
+            write ( inputFile, data );
+            write ( padding, QByteArray ( 2200000, 'x' ) );
+            Pack plan{ numeric ? base : files.filePath ( "single.zip" ), { inputFile, padding }, "zipx" };
             plan.level     = 0;
-            plan.volumeMiB = 1;
-            write ( f ( "filler.bin" ), QByteArray ( 2200000, 'x' ) );
-            plan.inputs << f ( "filler.bin" );
-            const auto path = engine.create ( plan );
-            QCOMPARE ( path, plan.path + ".001" );
-            const QStringList volumes{ path, plan.path + ".002", plan.path + ".003" };
-            QList<QByteArray> before;
-            for ( const auto& part : volumes )
+            plan.volumeMiB = numeric ? 1 : 0;
+            if ( page )
+                plan.password = "temporary-test";
+            const auto created = engine.create ( plan );
+            if ( !numeric )
             {
-                before << bytes ( part );
-                QVERIFY ( !before.last ().isEmpty () );
+                const auto files = detail::splitZip ( created, prefix, 1024 * 1024, engine );
+                QCOMPARE ( files.size (), 3 );
+                QVERIFY ( QFile::rename ( files.last (), entry ) );
             }
-            const auto a = engine.open ( path );
+            QList<QByteArray> before;
+            int               replaced = 0;
+            for ( const auto& part : parts )
+            {
+                auto contents = bytes ( part );
+                QVERIFY ( !contents.isEmpty () );
+                if ( page && contents.contains ( "name.txt" ) )
+                {
+                    replaced += contents.count ( "name.txt" );
+                    contents.replace ( "name.txt", legacy );
+                    write ( part, contents );
+                }
+                before.append ( contents );
+            }
+            QCOMPARE ( replaced, page ? 2 : 0 );
+#ifdef Q_OS_WIN
+            const QByteArray marker = "[ZoneTransfer]\r\nZoneId=3\r\n";
+            QFile            zone ( entry + ":Zone.Identifier" );
+            const bool       streams = zone.open ( QIODevice::WriteOnly );
+            if ( streams )
+            {
+                QCOMPARE ( zone.write ( marker ), marker.size () );
+                zone.close ();
+            }
+#endif
+            auto reopen = [ & ]
+            {
+                return engine.open ( entry, plan.password, page );
+            };
+            auto a = engine.open ( first, {}, page );
+            QCOMPARE ( a.path, entry );
             QCOMPARE ( a.volumes, 3 );
-            QCOMPARE ( a.format, QString ( "zip" ) );
-            const auto& item = a.entry ( source );
-            QCOMPARE ( engine.preview ( a, source ), data );
-            verifyDocumentReadOnly ( a, item );
-            for ( int i = 0; i < volumes.size (); ++i )
-                QCOMPARE ( bytes ( volumes[ i ] ), before[ i ] );
-            QVERIFY ( !QFileInfo::exists ( plan.path ) );
+            QCOMPARE ( a.codepage, page );
+            QVERIFY ( a.editable () && a.canUpdateDocument ( a.entry ( member ) ) );
+            QCOMPARE ( engine.preview ( a, member, plan.password ), data );
+            const auto replacement = files.filePath ( "replace/" + member );
+            write ( replacement, "changed contents" );
+            const Edit op{ Edit::Document, { replacement } };
+            if ( page )
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        engine.edit ( a, op, {}, "incorrect-fixture" );
+                    },
+                    Error::Password
+                ) );
+            bool checked = false;
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.edit (
+                        a,
+                        op,
+                        [ & ] ( const Archive& candidate )
+                        {
+                            checked = engine.preview ( candidate, member, plan.password ) == "changed contents";
+                            throw Error{ "取消保存", {}, Error::Cancelled };
+                        },
+                        plan.password
+                    );
+                },
+                Error::Cancelled
+            ) );
+            QVERIFY ( checked );
+            for ( int i = 0; i < parts.size (); ++i )
+                QCOMPARE ( bytes ( parts.at ( i ) ), before.at ( i ) );
+            engine.edit ( a, op, {}, plan.password );
+            a = reopen ();
+            QCOMPARE ( a.volumes, 3 );
+            QCOMPARE ( engine.preview ( a, member, plan.password ), "changed contents" );
+            QCOMPARE ( a.entry ( member ).encrypted, bool ( page ) );
+            if ( page )
+            {
+                QVERIFY ( a.entry ( member ).method.contains ( "AES-256" ) );
+                // Updating may move the local file header behind the padding.
+                const auto raw = bytes ( first ) + bytes ( parts[ 1 ] ) + bytes ( parts.last () );
+                QCOMPARE ( raw.count ( legacy ), 2 );
+                QVERIFY ( raw.indexOf ( legacy ) >= 30 && raw.lastIndexOf ( legacy ) >= 46 );
+                QCOMPARE ( qFromLittleEndian<quint32> ( raw.constData () + raw.indexOf ( legacy ) - 30 ), 0x04034b50u );
+                QCOMPARE (
+                    qFromLittleEndian<quint32> ( raw.constData () + raw.lastIndexOf ( legacy ) - 46 ),
+                    0x02014b50u
+                );
+            }
+            engine.edit ( a, { Edit::Folder, {}, "附件" }, {}, plan.password );
+            a = reopen ();
+            QVERIFY ( a.entry ( "附件" ).folder );
+            engine.edit ( a, { Edit::Add, { replacement }, "附件" }, {}, plan.password );
+            a = reopen ();
+            QCOMPARE ( engine.preview ( a, "附件/" + member, plan.password ), "changed contents" );
+            QCOMPARE ( a.entry ( "附件/" + member ).encrypted, bool ( page ) );
+            engine.edit ( a, { Edit::Rename, { "附件" }, "存档" }, {}, plan.password );
+            a = reopen ();
+            QCOMPARE ( engine.preview ( a, "存档/" + member, plan.password ), "changed contents" );
+            engine.edit ( a, { Edit::Comment, {}, "ZIPX note" }, {}, plan.password );
+            a = reopen ();
+            QCOMPARE ( a.comment, "ZIPX note" );
+            engine.edit ( a, { Edit::Delete, { "padding.bin", "存档" } }, {}, plan.password );
+            a = reopen ();
+            engine.test ( a, plan.password );
+            QCOMPARE ( a.volumes, 1 );
+            QCOMPARE ( a.files, 1 );
+#ifdef Q_OS_WIN
+            if ( streams )
+                QCOMPARE ( bytes ( zone.fileName () ), marker );
+#endif
+            QCOMPARE ( engine.preview ( a, member, plan.password ), "changed contents" );
+            for ( const auto& part : parts )
+                if ( part != entry )
+                    QVERIFY ( !QFileInfo::exists ( part ) );
+            if ( numeric )
+                QVERIFY ( !QFileInfo::exists ( base ) );
+            engine.edit ( a, { Edit::Delete, { member } }, {}, plan.password );
+            a = reopen ();
+            QCOMPARE ( a.files, 0 );
+            QVERIFY ( a.editable () );
+            engine.test ( a );
         }
         catch ( const Error& e )
         {
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
-    void zipxCodepageReadOnly ()
+    void zipxCodepageEdit_data ()
     {
-        // Use equal-length names to create a legacy CP936 filename in both
-        // ZIP headers, without a Unicode extra field overriding the code page.
-        const auto path = f ( "legacy.ZIPX" ), tmp = f ( "name.txt" );
-        write ( tmp, data );
+        QTest::addColumn<int> ( "cp" );
+        QTest::addColumn<QString> ( "oldName" );
+        QTest::addColumn<QByteArray> ( "legacy" );
+        QTest::addColumn<QByteArray> ( "renamed" );
+        QTest::newRow ( "gbk" ) << 936 << QString ( "报告.txt" ) << QByteArray::fromHex ( "b1a8b8e6" )
+                                << QByteArray::fromHex ( "b8c4c3fb" );
+        // In CP932 the second byte of 表 is 0x5c, not a path separator.
+        QTest::newRow ( "sjis" ) << 932 << QString ( "表紙.txt" ) << QByteArray::fromHex ( "955c8e86" )
+                                 << QByteArray::fromHex ( "89fc96bc" );
+        QTest::newRow ( "big5" ) << 950 << QString ( "報告.txt" ) << QByteArray::fromHex ( "b3f8a769" )
+                                 << QByteArray::fromHex ( "a7efa657" );
+    }
+    void zipxCodepageEdit ()
+    {
+        QFETCH ( int, cp );
+        QFETCH ( QString, oldName );
+        QFETCH ( QByteArray, legacy );
+        QFETCH ( QByteArray, renamed );
+        legacy += ".txt";
+        renamed += ".txt";
+        const auto    dirName   = QString ( "mixed-%1/" ).arg ( cp );
+        const auto    path      = f ( dirName + "mixed.zipx" );
+        const auto    first     = f ( dirName + "name.txt" );
+        const QString otherName = "新增.txt", foreignName = "file🎻.txt";
+        const auto    second = f ( dirName + otherName ), added = f ( dirName + foreignName );
+        write ( first, "legacy contents" );
+        write ( second, "original UTF8" );
+        write ( added, "outside codepage" );
+        const auto verify = [] ( const QByteArray& raw, const QByteArray& name, bool utf8 )
+        {
+            QCOMPARE ( raw.count ( name ), 2 );
+            const auto local   = raw.indexOf ( name ) - 30;
+            const auto central = raw.lastIndexOf ( name ) - 46;
+            QVERIFY ( local >= 0 && central > local );
+            const auto* b = raw.constData ();
+            QCOMPARE ( qFromLittleEndian<quint32> ( b + local ), 0x04034b50u );
+            QCOMPARE ( qFromLittleEndian<quint32> ( b + central ), 0x02014b50u );
+            QCOMPARE ( bool ( qFromLittleEndian<quint16> ( b + local + 6 ) & 0x800 ), utf8 );
+            QCOMPARE ( bool ( qFromLittleEndian<quint16> ( b + central + 8 ) & 0x800 ), utf8 );
+        };
         try
         {
-            engine.create ( { path, { tmp }, "zipx" } );
+            Pack plan{ path, { first, second }, "zipx" };
+            plan.comment = "preserved";
+            engine.create ( plan );
             auto raw = bytes ( path );
-            QCOMPARE ( raw.count ( "name.txt" ), 2 );
-            QVERIFY ( !( qFromLittleEndian<quint16> ( raw.constData () + 6 ) & 0x800 ) );
-            raw.replace ( "name.txt", QByteArray::fromHex ( "b1a8b8e6" ) + ".txt" );
+            verify ( raw, "name.txt", false );
+            verify ( raw, otherName.toUtf8 (), true );
+            raw.replace ( "name.txt", legacy );
             write ( path, raw );
-            const auto a = engine.open ( path, {}, 936 );
-            QCOMPARE ( a.codepage, 936 );
-            QCOMPARE ( a.format, QString ( "zip" ) );
-            const auto& item = a.entry ( "报告.txt" );
-            QVERIFY ( item.method.startsWith ( "LZMA" ) );
-            QCOMPARE ( engine.preview ( a, item.path ), data );
-            verifyDocumentReadOnly ( a, item );
-            QCOMPARE ( bytes ( path ), raw );
+#ifdef Q_OS_LINUX
+            const auto mode = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+            QVERIFY ( QFile::setPermissions ( path, mode ) );
+#endif
+            auto open = [ & ]
+            {
+                return engine.open ( path, {}, cp );
+            };
+            auto a = open ();
+            QCOMPARE ( engine.preview ( a, oldName ), "legacy contents" );
+            QCOMPARE ( engine.preview ( a, otherName ), "original UTF8" );
+            // Both are representable. Updating an existing UTF-8 name must not clear EFS.
+            write ( second, "rewritten UTF8 contents" );
+            engine.edit ( a, { Edit::Document, { second } } );
+            a = open ();
+            QCOMPARE ( engine.preview ( a, otherName ), "rewritten UTF8 contents" );
+            verify ( bytes ( path ), legacy, false );
+            verify ( bytes ( path ), otherName.toUtf8 (), true );
+            engine.edit ( a, { Edit::Rename, { oldName }, "改名.txt" } );
+            a = open ();
+            engine.edit ( a, { Edit::Add, { added } } );
+            a = open ();
+            verify ( bytes ( path ), renamed, false );
+            verify ( bytes ( path ), otherName.toUtf8 (), true );
+            verify ( bytes ( path ), foreignName.toUtf8 (), true );
+            engine.test ( a );
+            const auto dst = f ( dirName + "output" );
+            QCOMPARE ( engine.extract ( a, { dst, {} } ).written, 3 );
+            QCOMPARE ( bytes ( dst + "/改名.txt" ), "legacy contents" );
+            QCOMPARE ( bytes ( dst + "/" + otherName ), "rewritten UTF8 contents" );
+            QCOMPARE ( bytes ( dst + "/" + foreignName ), "outside codepage" );
+            engine.edit ( a, { Edit::Delete, { foreignName } } );
+            a = open ();
+            QVERIFY ( !a.index.contains ( foreignName ) );
+            QCOMPARE ( engine.preview ( a, "改名.txt" ), "legacy contents" );
+            verify ( bytes ( path ), renamed, false );
+            verify ( bytes ( path ), otherName.toUtf8 (), true );
+            QVERIFY ( bytes ( path ).endsWith ( plan.comment.toUtf8 () ) );
+#ifdef Q_OS_LINUX
+            const auto publicBits =
+                QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ReadOther | QFileDevice::WriteOther;
+            QVERIFY ( !( QFileInfo ( path ).permissions () & publicBits ) );
+#endif
         }
         catch ( const Error& e )
         {
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+
+    void zipxPartsTransactions_data ()
+    {
+        QTest::addColumn<bool> ( "raw" );
+        QTest::newRow ( "continuous" ) << true;
+        QTest::newRow ( "disk-relative" ) << false;
+    }
+    void zipxPartsTransactions ()
+    {
+        QFETCH ( bool, raw );
+        try
+        {
+            QTemporaryDir files;
+            QVERIFY ( files.isValid () );
+            const auto        payload = files.filePath ( "body.txt" );
+            const auto        stem    = files.filePath ( "分卷 [1]" );
+            const auto        entry   = stem + ( raw ? ".zipx.001" : ".zipx" );
+            const QStringList disks{
+                stem + ( raw ? ".zipx.001" : ".z01" ),
+                stem + ( raw ? ".zipx.002" : ".z02" ),
+                stem + ( raw ? ".zipx.003" : ".zipx" )
+            };
+            write ( payload, QByteArray ( 2200000, 'x' ) );
+            Pack plan;
+            plan.path          = raw ? stem + ".zipx" : files.filePath ( "single.zip" );
+            plan.inputs        = { payload };
+            plan.format        = "zipx";
+            plan.level         = 0;
+            plan.volumeMiB     = raw ? 1 : 0;
+            const auto created = engine.create ( plan );
+            if ( !raw )
+            {
+                const auto parts = detail::splitZip ( created, stem, 1024 * 1024, engine );
+                QCOMPARE ( parts.size (), 3 );
+                QVERIFY ( QFile::rename ( parts.last (), entry ) );
+            }
+            QList<QByteArray> originals;
+            for ( const auto& disk : disks )
+                originals.append ( bytes ( disk ) );
+            for ( int run = 0; run < 4; ++run )
+            {
+                const auto direct = detail::zipxInput ( disks.first (), true, engine );
+                QCOMPARE ( direct.volumes, 3 );
+                QCOMPARE ( direct.last, entry );
+                QVERIFY ( !direct.alias );
+                auto alias = detail::zipxInput ( disks.first (), false, engine ).alias;
+                QCOMPARE ( bool ( alias ), !raw );
+                auto inputArchive = engine.open ( alias ? alias->filePath ( "part.zip" ) : entry );
+                engine.test ( inputArchive );
+                QCOMPARE ( inputArchive.volumes, 3 );
+                inputArchive.path     = entry;
+                inputArchive.modified = QFileInfo ( entry ).lastModified ();
+                inputArchive.size     = QFileInfo ( entry ).size ();
+                detail::ZipxParts transaction ( inputArchive );
+                QVERIFY ( transaction.writable () );
+                QTemporaryDir scratch ( files.filePath ( ".astrazip-XXXXXX" ) );
+                QVERIFY ( scratch.isValid () );
+                const auto single = scratch.filePath ( "editing.zip" );
+                transaction.join ( single, engine );
+                const auto replacement = scratch.filePath ( "body.txt" );
+                write ( replacement, "saved text" );
+                engine.edit ( engine.open ( single ), { Edit::Document, { replacement } } );
+                const auto staged = transaction.stage ( single, engine );
+                engine.test ( engine.open ( staged ) );
+                if ( run == 0 )
+                {
+                    QTemporaryDir systemCopy;
+                    QVERIFY ( systemCopy.isValid () );
+                    const auto reading = systemCopy.filePath ( "reading.zip" );
+                    transaction.readSingle ( reading, engine );
+                    engine.test ( engine.open ( reading ) );
+                    QCOMPARE ( engine.preview ( engine.open ( reading ), "body.txt" ).size (), 2200000 );
+                    QVERIFY ( fails (
+                        [ & ]
+                        {
+                            transaction.readSingle ( reading, engine );
+                        }
+                    ) );
+
+                    write ( staged, "damaged" );
+                    QVERIFY ( fails (
+                        [ & ]
+                        {
+                            transaction.commit ( staged, engine );
+                        }
+                    ) );
+                }
+                else if ( run == 1 )
+                {
+                    const auto conflict = stem + ( raw ? ".zipx.004" : ".z03" );
+                    write ( conflict, "kept" );
+                    QVERIFY ( fails (
+                        [ & ]
+                        {
+                            transaction.commit ( staged, engine );
+                        }
+                    ) );
+                    QCOMPARE ( bytes ( conflict ), QByteArray ( "kept" ) );
+                    QVERIFY ( QFile::remove ( conflict ) );
+                }
+                else if ( run == 2 )
+                {
+                    Engine interrupted;
+                    interrupted.cancelled = [ & ]
+                    {
+                        return !QFileInfo::exists ( entry );
+                    };
+                    QVERIFY ( fails (
+                        [ & ]
+                        {
+                            transaction.commit ( staged, interrupted );
+                        },
+                        Error::Cancelled
+                    ) );
+                }
+                else
+                {
+                    transaction.commit ( staged, engine );
+                    break;
+                }
+                for ( int i = 0; i < disks.size (); ++i )
+                    QCOMPARE ( bytes ( disks[ i ] ), originals[ i ] );
+            }
+            const auto result = engine.open ( entry );
+            engine.test ( result );
+            QCOMPARE ( result.volumes, 1 );
+            QCOMPARE ( engine.preview ( result, "body.txt" ), QByteArray ( "saved text" ) );
+            for ( const auto& path : disks )
+                if ( path != entry )
+                    QVERIFY ( !QFileInfo::exists ( path ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+
     void editing_data ()
     {
         QTest::addColumn<QString> ( "format" );
-        for ( const auto* name : { "zip", "7z", "tar" } )
+        for ( const auto* name : { "zip", "zipx", "7z", "tar" } )
             QTest::newRow ( name ) << QString ( name );
     }
     void editing ()
@@ -1298,7 +1745,7 @@ private slots:
             QVERIFY ( !a.index.contains ( other ) );
             QVERIFY ( !a.index.contains ( "项目/归档/补充.txt" ) );
             QCOMPARE ( engine.preview ( a, source ), data );
-            if ( format == "zip" )
+            if ( format == "zip" || format == "zipx" )
             {
                 engine.edit ( a, { Edit::Comment, {}, "第一行\n第二行" } );
                 QCOMPARE ( engine.open ( path ).comment, QString ( "第一行\n第二行" ) );

@@ -19,6 +19,7 @@
 #include <QHeaderView>
 #include <QHelpEvent>
 #include <QHoverEvent>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListView>
@@ -1580,14 +1581,28 @@ private slots:
         QVERIFY ( result.paths.contains ( a.entries.last ().path ) );
         QVERIFY ( result.paths.contains ( a.entries.at ( count - 2 ).path ) );
     }
+    void findPreview_data ()
+    {
+        QTest::addColumn<bool> ( "writable" );
+        QTest::newRow ( "editable-zip" ) << true;
+        QTest::newRow ( "readonly-cbz" ) << false;
+    }
     void findPreview ()
     {
+        QFETCH ( bool, writable );
         Pack plan;
-        plan.path   = temp.filePath ( "查找预览.zip" );
+        plan.path   = temp.filePath ( writable ? "查找预览.zip" : "查看副本.zip" );
         plan.inputs = { fixture };
-        window->launch ( { "--browse", Engine ().create ( plan ) } );
-        bool readOnly = false;
-        auto prompt   = onModal (
+        auto path   = Engine ().create ( plan );
+        if ( !writable )
+        {
+            const auto alias = temp.filePath ( "查看副本.cbz" );
+            QVERIFY ( QFile::rename ( path, alias ) );
+            path = alias;
+        }
+        window->launch ( { "--browse", path } );
+        bool seen   = false;
+        auto prompt = onModal (
             [ & ]
             {
                 auto* d = modal ( "findDialog" );
@@ -1605,13 +1620,13 @@ private slots:
                         if ( !view )
                             return;
                         auto* text = view->findChild<QPlainTextEdit*> ( "previewText" );
-                        readOnly   = text && text->isReadOnly () && text->toPlainText ().toUtf8 () == original;
-                        shot ( view, "find-preview" );
+                        seen = text && text->isReadOnly () == !writable && text->toPlainText ().toUtf8 () == original;
+                        shot ( view, writable ? "find-edit" : "find-preview" );
                         view->close ();
                     }
                 );
                 QTest::keyClick ( table, Qt::Key_F3 );
-                QVERIFY ( readOnly && d->isVisible () );
+                QVERIFY ( seen && d->isVisible () );
                 QCOMPARE ( input->text (), QString ( "*.txt" ) );
                 const auto pos = table->visualRect ( table->model ()->index ( 0, 0 ) ).center ();
                 QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
@@ -1619,9 +1634,99 @@ private slots:
             }
         );
         window->findChild<QAction*> ( "act-find" )->trigger ();
-        QVERIFY ( readOnly );
+        QVERIFY ( seen );
         QCOMPARE ( window->findChild<Navigator*> ()->selection (), QStringList{ "项目/资料/示例.txt" } );
         window->findChild<QAction*> ( "act-close" )->trigger ();
+    }
+    void zipxFindEdit_data ()
+    {
+        QTest::addColumn<bool> ( "conflict" );
+        QTest::newRow ( "save" ) << false;
+        QTest::newRow ( "keep-on-error" ) << true;
+    }
+    void zipxFindEdit ()
+    {
+        QFETCH ( bool, conflict );
+        QTemporaryDir dir;
+        QVERIFY ( dir.isValid () );
+        const auto    path    = dir.filePath ( "搜索.zipx" );
+        const auto    moved   = dir.filePath ( "移动.zipx" );
+        const QString member  = "项目/资料/示例.txt";
+        const QString content = "通过搜索直接编辑。";
+        Engine        engine;
+        try
+        {
+            engine.create ( { path, { fixture }, "zipx" } );
+            window->launch ( { "--browse", path } );
+            int  visits  = 0;
+            bool warning = false;
+            auto search  = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "findDialog" );
+                    if ( !d )
+                        return;
+                    auto* input = d->findChild<QLineEdit*> ( "findInput" );
+                    input->setText ( "*.txt" );
+                    QTest::keyClick ( input, Qt::Key_Return );
+                    auto* table = d->findChild<QTableView*> ( "findResults" );
+                    QCOMPARE ( table->model ()->rowCount (), 1 );
+                    std::unique_ptr<QTimer> watch;
+                    watch = onModal (
+                        [ & ]
+                        {
+                            if ( auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () ) )
+                            {
+                                QVERIFY ( conflict && !warning );
+                                QVERIFY ( box->text ().contains ( "修改或移动" ) );
+                                warning = true;
+                                QVERIFY ( QFile::rename ( moved, path ) );
+                                box->accept ();
+                                watch->start ();
+                                return;
+                            }
+                            auto* view = modal ( "previewDialog" );
+                            if ( !view )
+                                return;
+                            auto* text = view->findChild<QPlainTextEdit*> ( "previewText" );
+                            QVERIFY ( text && !text->isReadOnly () );
+                            if ( ++visits == 1 )
+                            {
+                                QCOMPARE ( text->toPlainText ().toUtf8 (), original );
+                                text->selectAll ();
+                                text->insertPlainText ( content );
+                                if ( conflict )
+                                {
+                                    QVERIFY ( QFile::rename ( path, moved ) );
+                                    watch->start ();
+                                }
+                                else
+                                    shot ( view, "zipx-find-edit" );
+                            }
+                            else
+                            {
+                                QVERIFY ( conflict && warning && visits == 2 );
+                                QCOMPARE ( text->toPlainText (), content );
+                                QVERIFY ( text->document ()->isUndoAvailable () );
+                            }
+                            QTest::keyClick ( text, Qt::Key_S, Qt::ControlModifier );
+                        }
+                    );
+                    QTest::keyClick ( table, Qt::Key_F3 );
+                    QVERIFY ( !d->isVisible () );
+                }
+            );
+            window->findChild<QAction*> ( "act-find" )->trigger ();
+            QCOMPARE ( visits, conflict ? 2 : 1 );
+            QCOMPARE ( warning, conflict );
+            QCOMPARE ( window->findChild<Navigator*> ()->selection (), QStringList{ member } );
+            QCOMPARE ( engine.preview ( engine.open ( path ), member ), content.toUtf8 () );
+            window->findChild<QAction*> ( "act-close" )->trigger ();
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
     }
     void findActions ()
     {
@@ -1869,24 +1974,115 @@ private slots:
         QVERIFY ( dialog.request.selection.isEmpty () );
         QVERIFY ( QFileInfo::exists ( sample ) );
     }
-    void zipxPreviewEdit ()
+    void zipxTreeActions ()
     {
-        const QString member = "项目/资料/示例.txt";
-        const auto    path   = temp.filePath ( "中文 归档.ZiPx" );
-        Engine        engine;
+        Engine     engine;
+        const auto path = temp.filePath ( "课程资料.zipx" );
         try
         {
             engine.create ( { path, { fixture }, "zipx" } );
             window->launch ( { "--browse", path } );
             auto* nav = window->findChild<Navigator*> ();
+            auto  act = [ & ] ( const QString& key )
+            {
+                return window->findChild<QAction*> ( "act-" + key );
+            };
+            QVERIFY ( nav && act ( "folder" )->isEnabled () );
+            auto nameAction = [ & ] ( const QString& key, const QString& name )
+            {
+                auto prompt = onModal (
+                    [ & ]
+                    {
+                        auto* d = qobject_cast<QInputDialog*> ( QApplication::activeModalWidget () );
+                        QVERIFY ( d );
+                        d->setTextValue ( name );
+                        d->accept ();
+                    }
+                );
+                act ( key )->trigger ();
+                QCOMPARE ( nav->selection (), QStringList{ name } );
+                QVERIFY ( window->current ().entry ( name ).folder );
+            };
+            nameAction ( "folder", "入库" );
+            nameAction ( "rename", "待整理" );
+            QVERIFY ( !window->current ().index.contains ( "入库" ) );
+            shot ( window.get (), "zipx-folder" );
+            auto remove = [ & ] ( QMessageBox::ButtonRole role )
+            {
+                bool asked  = false;
+                auto prompt = onModal (
+                    [ & ]
+                    {
+                        auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                        QVERIFY ( box && box->windowTitle () == "删除文件" );
+                        for ( auto* b : box->buttons () )
+                            if ( box->buttonRole ( b ) == role )
+                            {
+                                asked = true;
+                                b->click ();
+                                return;
+                            }
+                    }
+                );
+                act ( "remove" )->trigger ();
+                QVERIFY ( asked );
+            };
+            remove ( QMessageBox::RejectRole );
+            QVERIFY ( engine.open ( path ).index.contains ( "待整理" ) );
+            remove ( QMessageBox::AcceptRole );
+            const auto saved = engine.open ( path );
+            QVERIFY ( !saved.index.contains ( "待整理" ) );
+            QVERIFY ( saved.index.contains ( "项目/资料/示例.txt" ) );
+            act ( "close" )->trigger ();
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void zipxPreviewEdit_data ()
+    {
+        QTest::addColumn<QString> ( "cipher" );
+        QTest::newRow ( "plain" ) << QString ();
+        QTest::newRow ( "aes" ) << QString ( "AES-256" );
+        QTest::newRow ( "legacy" ) << QString ( "ZipCrypto" );
+    }
+    void zipxPreviewEdit ()
+    {
+        QFETCH ( QString, cipher );
+        const QString member = "项目/资料/示例.txt";
+        const auto    path   = temp.filePath ( "中文 归档" + cipher + ".ZiPx" );
+        Engine        engine;
+        try
+        {
+            Pack source{ path, { fixture }, "zipx" };
+            if ( !cipher.isEmpty () )
+                source.password = "temporary-ui-test";
+            zipx_fixture::create ( source, cipher == "ZipCrypto" );
+            window->launch ( { "--browse", path } );
+            auto* nav = window->findChild<Navigator*> ();
             nav->selectPath ( member );
-            for ( auto key : { "add", "rename", "remove", "commentEdit" } )
-                QVERIFY ( !window->findChild<QAction*> ( "act-" + QString ( key ) )->isEnabled () );
-            const QString content = QString ( "更新文档内容。" ).repeated ( 2000 );
-            bool          edited  = false;
-            auto          prompt  = onModal (
+            for ( auto key : { "add", "rename", "remove", "folder", "paste", "commentEdit" } )
+                QVERIFY ( window->findChild<QAction*> ( "act-" + QString ( key ) )->isEnabled () );
+            const QString           content = QString ( "更新文档内容。" ).repeated ( 2000 );
+            bool                    edited  = false;
+            int                     prompts = 0;
+            std::unique_ptr<QTimer> prompt;
+            prompt = onModal (
                 [ & ]
                 {
+                    auto* w = QApplication::activeModalWidget ();
+                    if ( w && w->objectName () == "passwordDialog" )
+                    {
+                        QVERIFY ( !source.password.isEmpty () && prompts == 0 );
+                        ++prompts;
+                        auto* field = w->findChild<QLineEdit*> ( "password" );
+                        QVERIFY ( field && field->text ().isEmpty () );
+                        QTest::keyClicks ( field, source.password );
+                        QTest::keyClick ( field, Qt::Key_Return );
+                        prompt->start ();
+                        return;
+                    }
                     auto* dialog = modal ( "previewDialog" );
                     if ( !dialog )
                         return;
@@ -1904,7 +2100,11 @@ private slots:
             QVERIFY ( edited );
             const auto saved = engine.open ( path );
             QCOMPARE ( saved.format, QString ( "zip" ) );
-            QCOMPARE ( engine.preview ( saved, member ), content.toUtf8 () );
+            QCOMPARE ( prompts, source.password.isEmpty () ? 0 : 1 );
+            QCOMPARE ( saved.entry ( member ).encrypted, !cipher.isEmpty () );
+            if ( !cipher.isEmpty () )
+                QVERIFY ( saved.entry ( member ).method.contains ( cipher ) );
+            QCOMPARE ( engine.preview ( saved, member, source.password ), content.toUtf8 () );
             QCOMPARE ( nav->selection (), QStringList{ member } );
             window->findChild<QAction*> ( "act-close" )->trigger ();
         }
@@ -1930,9 +2130,14 @@ private slots:
                 "save-as",
                 "zipx-split",
                 "zipx-codepage",
+                "zipx-split-update",
+                "zipx-codepage-update",
+                "zipx-aes-split-codepage-update",
                 "zipx-nested",
                 "zipx-traditional",
                 "zipx-aes",
+                "zipx-traditional-update",
+                "zipx-aes-update",
                 "zipx-traditional-retry",
                 "zipx-aes-retry",
                 "zipx-traditional-f3-reopen",
@@ -1968,7 +2173,8 @@ private slots:
         QTemporaryDir folder ( temp.filePath ( "外部编辑-XXXXXX" ) );
         QVERIFY ( folder.isValid () );
         const bool office = action == "root-docx" || action == "zipx-docx";
-        const bool split = action == "zipx-split", coded = action == "zipx-codepage", nested = action == "zipx-nested";
+        const bool split = action.contains ( "-split" ), coded = action.contains ( "-codepage" ),
+                   nested        = action == "zipx-nested";
         const bool retry         = action == "zipx-traditional-retry" || action == "zipx-aes-retry";
         const bool legacy        = action.startsWith ( "zipx-traditional" );
         const bool encrypted     = legacy || action.startsWith ( "zipx-aes" );
@@ -1982,8 +2188,8 @@ private slots:
         const bool restricted    = split || coded || nested || encrypted;
         const bool zipx = restricted || action == "zipx-docx" || action == "update-zipx" || action == "zipx-conflict";
         const bool conflict = action == "conflict" || action == "zipx-conflict";
-        const bool replace =
-            action == "update" || action == "update-zipx" || office || action == "repeat-7z" || action == "update-tar";
+        const bool replace  = action == "update" || action == "update-zipx" || ( zipx && action.endsWith ( "-update" ) )
+                           || office || action == "repeat-7z" || action == "update-tar";
         QString    dir = folder.filePath ( "资料" ), member = office ? "编辑草稿.docx" : "资料/编辑草稿.txt";
         auto       target       = folder.filePath ( "导出副本.txt" );
         QByteArray originalText = "AstraZip fixture v1\n", updatedText = "AstraZip fixture v2\n";
@@ -2060,9 +2266,9 @@ private slots:
             pack.level     = 0;
             pack.volumeMiB = 1;
         }
-        else if ( encrypted )
+        if ( encrypted )
             pack.password = "fixture-test";
-        else if ( type == "zip" || zipx )
+        else if ( !split && ( type == "zip" || zipx ) )
             pack.comment = "source note";
         Pack       inner;
         QByteArray innerBytes;
@@ -2153,8 +2359,12 @@ private slots:
                 QVERIFY2 ( item.method.contains ( legacy ? "ZipCrypto" : "AES-256" ), qPrintable ( item.method ) );
             }
             // With nesting the only reason for read-only is the window's stack.
-            QCOMPARE ( a.canUpdateDocument ( a.entry ( member ) ), nested );
+            QVERIFY ( a.canUpdateDocument ( a.entry ( member ) ) );
         }
+        auto readOnly = [ & ]
+        {
+            return nested || ( layers && pack.path == inner.path );
+        };
         // One reply per expected prompt. An empty string means Escape, while
         // an empty list means the operation must not ask for a password.
         const QStringList wrongCancel{ "wrong-fixture", QString () };
@@ -2171,7 +2381,7 @@ private slots:
             QVERIFY2 ( description.contains ( message ), qPrintable ( description ) );
             QCOMPARE ( read ( path ), expected );
             const auto& a = window->current ();
-            QVERIFY ( !a.canUpdateDocument ( a.entry ( member ) ) );
+            QVERIFY ( a.canUpdateDocument ( a.entry ( member ) ) );
             const auto answer = answers.takeFirst ();
             expectError       = !answer.isEmpty () && answer != pack.password;
             if ( answer.isEmpty () )
@@ -2204,11 +2414,15 @@ private slots:
                     if ( !d )
                         return;
                     auto* text = d->findChild<QPlainTextEdit*> ( "previewText" );
-                    QVERIFY ( text && text->isReadOnly () );
+                    QVERIFY ( text );
+                    QCOMPARE ( text->isReadOnly (), readOnly () );
                     QCOMPARE ( text->toPlainText ().toUtf8 (), originalText );
-                    QVERIFY ( !d->findChild<QPushButton*> ( "previewCommit" ) );
-                    QTest::keyClick ( text, Qt::Key_S, Qt::ControlModifier );
-                    QVERIFY ( d->isVisible () );
+                    QCOMPARE ( d->findChild<QPushButton*> ( "previewCommit" ) != nullptr, !readOnly () );
+                    if ( readOnly () )
+                    {
+                        QTest::keyClick ( text, Qt::Key_S, Qt::ControlModifier );
+                        QVERIFY ( d->isVisible () );
+                    }
                     seen = true;
                 }
             );
@@ -2224,7 +2438,7 @@ private slots:
                 QCOMPARE ( nav->selection (), QStringList{ member } );
             }
             QCOMPARE ( read ( path ), expected );
-            QCOMPARE ( a.canUpdateDocument ( a.entry ( member ) ), nested );
+            QVERIFY ( a.canUpdateDocument ( a.entry ( member ) ) );
         };
         if ( restricted && !direct && !crossPreview && !crossExternal && !isolation && !layers )
         {
@@ -2303,7 +2517,7 @@ private slots:
                     {
                         prompt = true;
                         if ( encrypted )
-                            QVERIFY ( box->text ().contains ( "只读" ) );
+                            QCOMPARE ( box->text ().contains ( "只读" ), readOnly () );
                         QVERIFY ( externalFile.isEmpty () );
                         if ( action == "decline" )
                         {
@@ -2414,8 +2628,8 @@ private slots:
                     QCOMPARE ( editor.exitCode (), 0 );
                     QTRY_VERIFY_WITH_TIMEOUT ( status->text ().contains ( "已修改" ), 5000 );
                 }
-                QCOMPARE ( update->isEnabled (), !restricted && action != "read-only" );
-                if ( restricted )
+                QCOMPARE ( update->isEnabled (), !readOnly () && action != "read-only" );
+                if ( readOnly () )
                     QVERIFY ( status->text ().contains ( "只读" ) );
                 QCOMPARE ( read ( path ), expected );
                 if ( action == "keep" )
@@ -2484,8 +2698,9 @@ private slots:
             if ( !encrypted )
                 return;
             const auto& a = window->current ();
-            QVERIFY ( !a.canUpdateDocument ( a.entry ( member ) ) );
-            QCOMPARE ( read ( path ), expected );
+            QVERIFY ( a.canUpdateDocument ( a.entry ( member ) ) );
+            if ( !replace )
+                QCOMPARE ( read ( path ), expected );
             if ( !cancelPassword )
                 return;
             QVERIFY ( !session && !picked && !kept && externalFile.isEmpty () );
@@ -2571,7 +2786,7 @@ private slots:
                     path             = archive.path;
                     expected         = innerBytes;
                     const auto& item = archive.entry ( member );
-                    QVERIFY ( archive.encrypted && item.encrypted && !archive.canUpdateDocument ( item ) );
+                    QVERIFY ( archive.encrypted && item.encrypted && archive.canUpdateDocument ( item ) );
                     QVERIFY2 ( item.method.contains ( legacy ? "AES-256" : "ZipCrypto" ), qPrintable ( item.method ) );
                 }
                 nav->selectPath ( member );
@@ -2738,7 +2953,7 @@ private slots:
                 const auto& a = window->current ();
                 QCOMPARE ( a.path, path );
                 const auto& item = a.entry ( member );
-                QVERIFY ( a.encrypted && item.encrypted && !a.canUpdateDocument ( item ) );
+                QVERIFY ( a.encrypted && item.encrypted && a.canUpdateDocument ( item ) );
                 const bool traditional = path == first.path ? legacy : !legacy;
                 QVERIFY2 ( item.method.contains ( traditional ? "ZipCrypto" : "AES-256" ), qPrintable ( item.method ) );
 
@@ -2796,7 +3011,7 @@ private slots:
             QVERIFY ( !QFileInfo::exists ( externalFile ) );
         if ( !replace )
             QCOMPARE ( read ( path ), expected );
-        if ( restricted )
+        if ( restricted && !replace )
         {
             QVERIFY ( picked );
             QCOMPARE ( read ( window->current ().path ), expected );
@@ -2818,7 +3033,7 @@ private slots:
         try
         {
             Engine     engine;
-            const auto a = engine.open ( path, pack.password );
+            const auto a = engine.open ( path, pack.password, coded ? 936 : 0 );
             engine.test ( a, pack.password );
             if ( zipx )
             {

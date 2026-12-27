@@ -1,6 +1,7 @@
 #include "cli.h"
 
 #include "archive.h"
+#include "zipx_names.h"
 
 #include <cstdio>
 #include <QCoreApplication>
@@ -62,7 +63,7 @@ int commandLine ( const QStringList& args )
 {
     const auto help = QStringLiteral (
         "AstraZip [--engine auto|7z] [--conflict rename|skip|replace] [--password-stdin] "
-        "[--level 0..9] [--volume-mib N] --extract-to DIR ARCHIVE [MEMBER...] | "
+        "[--codepage N] [--level 0..9] [--volume-mib N] --extract-to DIR ARCHIVE [MEMBER...] | "
         "--list ARCHIVE | --test ARCHIVE | --create OUTPUT INPUT... | --hash FILE | "
         "--repair-to NEWFILE DAMAGEDZIP | --version"
     );
@@ -86,7 +87,8 @@ int commandLine ( const QStringList& args )
         Unpack      options;
         Pack        pack;
         QString     password;
-        QStringList rest = args;
+        int         codepage = 0;
+        QStringList rest     = args;
         while ( rest.size () >= 2 )
         {
             const auto arg = rest.first ();
@@ -102,6 +104,14 @@ int commandLine ( const QStringList& args )
                     engine.forceExternal = true;
                 else if ( rest[ 1 ] != "auto" )
                     throw Error{ help };
+            }
+            else if ( arg == "--codepage" )
+            {
+                if ( codepage )
+                    throw Error{ help };
+                codepage = rest[ 1 ].toInt ();
+                if ( !detail::ZipxNames::supports ( codepage ) )
+                    throw Error{ "不支持此 ZIP 文件名编码。", rest[ 1 ] };
             }
             else if ( arg == "--conflict" )
             {
@@ -130,6 +140,8 @@ int commandLine ( const QStringList& args )
         if ( rest.size () < 2 )
             throw Error{ help };
         const auto op = rest.takeFirst ();
+        if ( codepage && op != "--extract-to" && op != "--test" && op != "--list" )
+            throw Error{ "--codepage 仅用于列出、测试和解压 ZIP 或 ZIPX。" };
         if ( rest.size () > 1 && rest.first () == "--" )
             rest.removeFirst ();
         QElapsedTimer timer;
@@ -171,7 +183,13 @@ int commandLine ( const QStringList& args )
         {
             if ( op == "--extract-to" )
                 options.destination = rest.takeFirst ();
-            const auto a    = engine.open ( rest.takeFirst (), password );
+            if ( codepage )
+            {
+                if ( !supportsZipCodepage ( rest.first () ) )
+                    throw Error{ "--codepage 仅适用于 ZIP 或 ZIPX 文件。" };
+                out[ "codepage" ] = codepage;
+            }
+            const auto a    = engine.open ( rest.takeFirst (), password, codepage );
             out[ "engine" ] = a.zpaq                        ? "libzpaq"
                             : ( a.alzip || a.extra )        ? "AstraZip"
                             : a.nativeZip && op != "--test" ? "libdeflate"

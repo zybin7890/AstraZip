@@ -496,7 +496,8 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
     );
     // Allocate the largest entries first. With descending sizes, each worker's
     // first item bounds its buffer, so we only need to budget the top N.
-    const bool uneven = largest * count > memory;
+    const bool uneven   = largest * count > memory;
+    int        heavyEnd = 0, helpers = 0;
     if ( uneven )
     {
         std::sort (
@@ -510,12 +511,36 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
         qint64 reserved = 0;
         for ( int i = 0; i < count; ++i )
         {
-            reserved += needed ( files.at ( i ) );
-            if ( reserved > memory )
+            const auto cost = needed ( files.at ( i ) );
+            if ( cost > memory - reserved )
             {
-                count = std::max ( i, 1 );
+                // The next large member does not fit, but the archive may
+                // also contain many small files. Assign only the affordable
+                // suffix to extra workers. Each helper keeps its own share
+                // of the unused budget for the lifetime of its buffer.
+                const auto spare = memory - reserved;
+                for ( int n = count - i; n > 0; --n )
+                {
+                    const auto limit = spare / n;
+                    const auto first = std::partition_point (
+                        files.cbegin () + i,
+                        files.cend (),
+                        [ & ] ( int index )
+                        {
+                            return needed ( index ) > limit;
+                        }
+                    );
+                    if ( files.cend () - first >= n )
+                    {
+                        heavyEnd = int ( first - files.cbegin () );
+                        helpers  = n;
+                        break;
+                    }
+                }
+                count = i;
                 break;
             }
+            reserved += cost;
         }
     }
     // Windows serializes many simultaneous creates in one directory. Let
@@ -570,7 +595,7 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
         }
     }
 #endif
-    std::atomic<int>     cursor{ 0 };
+    std::atomic<int>     heavyCursor{ 0 }, cursor{ heavyEnd };
     std::atomic<quint64> done{ 0 };
     std::atomic_bool     failed{ false };
     std::mutex           lock;
@@ -591,7 +616,7 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
             engine.progress ( percent, name );
         }
     };
-    auto worker = [ & ]
+    auto worker = [ & ] ( bool takeHeavy )
     {
         try
         {
@@ -611,7 +636,15 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
             {
                 if ( next == end )
                 {
-                    next = cursor.fetch_add ( batch, std::memory_order_relaxed );
+                    // Once the large jobs have all been claimed, their
+                    // workers can also consume the shared small-file queue.
+                    if ( takeHeavy )
+                    {
+                        next      = heavyCursor.fetch_add ( 1, std::memory_order_relaxed );
+                        takeHeavy = next < heavyEnd;
+                    }
+                    if ( !takeHeavy )
+                        next = cursor.fetch_add ( batch, std::memory_order_relaxed );
                     if ( next >= files.size () )
                         break;
                     end = std::min ( next + batch, int ( files.size () ) );
@@ -706,10 +739,12 @@ int unpackZip ( const Archive& a, const QList<int>& indices, const QString& dest
     };
     {
         std::vector<std::jthread> threads;
-        threads.reserve ( size_t ( count - 1 ) );
+        threads.reserve ( size_t ( count + helpers - 1 ) );
         for ( int i = 1; i < count; ++i )
-            threads.emplace_back ( worker );
-        worker ();
+            threads.emplace_back ( worker, heavyEnd > 0 );
+        for ( int i = 0; i < helpers; ++i )
+            threads.emplace_back ( worker, false );
+        worker ( heavyEnd > 0 );
     }
     if ( failure )
         std::rethrow_exception ( failure );

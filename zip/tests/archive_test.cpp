@@ -1343,6 +1343,56 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void mixedSizeZip ()
+    {
+        try
+        {
+            // The first two members cannot be decoded together within 1 MiB.
+            // The remaining files fit into the spare memory in several groups.
+            auto p = pack ( "mixed.zip" );
+            p.inputs.clear ();
+            for ( int kib : { 768, 640, 256, 96, 53, 48, 32, 24, 16, 8, 2 } )
+            {
+                const auto path = f ( QString ( "mixed/文档%1.bin" ).arg ( kib ) );
+                write ( path, QByteArray ( kib * 1024, char ( kib % 127 + 1 ) ) );
+                p.inputs.append ( path );
+            }
+            const auto a = engine.open ( engine.create ( p ) );
+            QVERIFY ( a.nativeZip );
+            Engine low;
+            low.memoryMiB    = 1;
+            low.threads      = 4;
+            const auto out   = f ( "mixed-complete" );
+            auto       stats = low.extract ( a, { out, {} } );
+            QCOMPARE ( stats.written, p.inputs.size () );
+            for ( const auto& inputPath : std::as_const ( p.inputs ) )
+            {
+                const auto name = QFileInfo ( inputPath ).fileName ();
+                QVERIFY ( a.entry ( name ).deflated );
+                QCOMPARE ( bytes ( out + '/' + name ), bytes ( inputPath ) );
+            }
+            // Failure in either group must leave the entire old output alone.
+            for ( const auto& name : { QString ( "文档640.bin" ), QString ( "文档16.bin" ) } )
+            {
+                auto damaged = a;
+                damaged.entries[ damaged.index.value ( name ) ].dataCrc ^= 1;
+                const auto dest = f ( "mixed-rollback" );
+                write ( dest + "/文档768.bin", "existing" );
+                QVERIFY ( fails (
+                    [ & ]
+                    {
+                        low.extract ( damaged, { dest, {}, Conflict::Replace } );
+                    }
+                ) );
+                QCOMPARE ( bytes ( dest + "/文档768.bin" ), QByteArray ( "existing" ) );
+                QCOMPARE ( QDir ( dest ).entryList ( QDir::Files ).size (), 1 );
+            }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void streamOutsideMemoryBudget ()
     {
         try

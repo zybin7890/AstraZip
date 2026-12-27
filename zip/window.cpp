@@ -41,6 +41,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QWindow>
 
 namespace az
 {
@@ -949,6 +950,22 @@ void Window::shortcuts ()
 }
 void Window::applyOptions ()
 {
+    // Reuse the existing actions so their enablement and confirmation prompts stay intact.
+    const bool bandizip = prefs.enabled ( "bandizipShortcuts" );
+    auto bind = [ this, bandizip ] ( const QString& name, QList<QKeySequence> layout )
+    {
+        auto* action = commands[ name ];
+        if ( !action->property ( "standardKeys" ).isValid () )
+            action->setProperty ( "standardKeys", QVariant::fromValue ( action->shortcuts () ) );
+        action->setShortcuts ( bandizip ? layout : action->property ( "standardKeys" ).value<QList<QKeySequence>> () );
+    };
+    bind ( "saveAs", {} );
+    bind ( "top", { QKeySequence ( "Ctrl+Shift+A" ) } );
+    bind ( "close", { QKeySequence ( "F4" ), QKeySequence ( "Ctrl+F4" ) } );
+    bind ( "remove", { QKeySequence ( "Del" ), QKeySequence ( "Ctrl+D" ) } );
+    bind ( "commentEdit", { QKeySequence ( "F9" ), QKeySequence ( "Ctrl+Shift+M" ) } );
+    for ( int i = 0; i < 4; ++i )
+        bind ( "view" + QString::number ( i ), { QKeySequence ( QString ( "Ctrl+Shift+%1" ).arg ( 4 - i ) ) } );
     for ( const auto* key : { "tree", "comment", "imagePreview", "status" } )
     {
         commands[ key ]->setChecked ( prefs.enabled ( key, QString ( key ) != "comment" ) );
@@ -1148,8 +1165,11 @@ void Window::moveEvent ( QMoveEvent* event )
 }
 void Window::toggleTop ( bool enabled )
 {
-    setWindowFlag ( Qt::WindowStaysOnTopHint, enabled );
-    show ();
+    // Change the existing native window's stacking, preserving focus and its position.
+    if ( auto* handle = windowHandle () )
+        handle->setFlag ( Qt::WindowStaysOnTopHint, enabled );
+    else
+        setWindowFlag ( Qt::WindowStaysOnTopHint, enabled );
 }
 void Window::newWindow ()
 {

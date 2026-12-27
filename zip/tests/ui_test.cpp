@@ -45,6 +45,9 @@
 #include <QToolTip>
 #include <QTreeWidget>
 #include <QWindow>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 using namespace az;
 
@@ -950,6 +953,115 @@ private slots:
         QVERIFY ( session.findChild<QAction*> ( "act-preview" )->isEnabled () );
         QTest::keyClick ( session.focusWidget (), Qt::Key_F3 );
         QVERIFY ( previewed );
+    }
+    void bandizipShortcuts ()
+    {
+        const auto ini = temp.filePath ( "bandizip-keys.ini" );
+        {
+            Window plain ( ini );
+            QCOMPARE ( plain.findChild<QAction*> ( "act-saveAs" )->shortcut (), QKeySequence ( "Ctrl+Shift+A" ) );
+            QVERIFY ( plain.findChild<QAction*> ( "act-top" )->shortcuts ().isEmpty () );
+            QCOMPARE ( plain.findChild<QAction*> ( "act-remove" )->shortcuts ().size (), 1 );
+        }
+        Options options ( ini );
+        options.set ( "bandizipShortcuts", true );
+        QVERIFY ( options.sync () );
+        Window session ( ini );
+        auto   action = [ & ] ( const QString& id )
+        {
+            return session.findChild<QAction*> ( "act-" + id );
+        };
+        QVERIFY ( action ( "saveAs" )->shortcuts ().isEmpty () );
+        QCOMPARE ( action ( "top" )->shortcut (), QKeySequence ( "Ctrl+Shift+A" ) );
+        QCOMPARE ( action ( "close" )->shortcut (), QKeySequence ( "F4" ) );
+        for ( const bool enable : { false, true } )
+        {
+            auto changeLayout = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "settingsDialog" );
+                    QVERIFY ( d );
+                    auto* setting = d->findChild<QCheckBox*> ( "opt-bandizipShortcuts" );
+                    QVERIFY ( setting && setting->isVisible () );
+                    QCOMPARE ( setting->isChecked (), !enable );
+                    setting->click ();
+                    d->findChild<QPushButton*> ( "settingsOk" )->click ();
+                }
+            );
+            action ( "settings" )->trigger ();
+            QCOMPARE ( action ( "top" )->shortcut ().isEmpty (), !enable );
+            QCOMPARE ( action ( "saveAs" )->shortcut ().isEmpty (), enable );
+            QCOMPARE ( action ( "view3" )->shortcut ().isEmpty (), !enable );
+            QCOMPARE ( action ( "remove" )->shortcuts ().size (), enable ? 2 : 1 );
+        }
+        QCOMPARE ( action ( "remove" )->shortcut (), QKeySequence ( "Del" ) );
+        QVERIFY ( action ( "commentEdit" )->shortcuts ().contains ( QKeySequence ( "Ctrl+Shift+M" ) ) );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        Pack plan;
+        plan.path   = temp.filePath ( "keys.zip" );
+        plan.inputs = { fixture + "/资料/示例.txt" };
+        try
+        {
+            session.launch ( { "--browse", Engine ().create ( plan ) } );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        QVERIFY ( action ( "commentEdit" )->isEnabled () );
+        for ( int i = 0; i < 4; ++i )
+        {
+            QTest::keyClick ( &session, Qt::Key ( Qt::Key_1 + i ), Qt::ControlModifier | Qt::ShiftModifier );
+            QVERIFY ( action ( "view" + QString::number ( 3 - i ) )->isChecked () );
+        }
+        const auto handle = session.winId ();
+        for ( const bool pinned : { true, false } )
+        {
+            QTest::keyClick ( &session, Qt::Key_A, Qt::ControlModifier | Qt::ShiftModifier );
+            QCOMPARE ( action ( "top" )->isChecked (), pinned );
+            QCoreApplication::processEvents ();
+            QCOMPARE ( session.winId (), handle );
+            QCOMPARE ( session.windowHandle ()->flags ().testFlag ( Qt::WindowStaysOnTopHint ), pinned );
+#ifdef Q_OS_WIN
+            if ( qApp->platformName () == "windows" )
+            {
+                const auto style = GetWindowLongPtrW ( reinterpret_cast<HWND> ( handle ), GWL_EXSTYLE );
+                QCOMPARE ( bool ( style & WS_EX_TOPMOST ), pinned );
+            }
+#endif
+            QVERIFY ( session.isActiveWindow () );
+        }
+        bool editor     = false;
+        auto editPrompt = onModal (
+            [ & ]
+            {
+                editor = QApplication::activeModalWidget ()->windowTitle () == "压缩文件注释";
+            }
+        );
+        QTest::keyClick ( &session, Qt::Key_F9 );
+        QVERIFY ( editor );
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        action ( "select" )->trigger ();
+        QVERIFY ( action ( "remove" )->isEnabled () );
+        bool confirmed    = false;
+        auto deletePrompt = onModal (
+            [ & ]
+            {
+                auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                confirmed = box && box->windowTitle () == "删除文件" && box->defaultButton ()
+                         && box->buttonRole ( box->defaultButton () ) == QMessageBox::RejectRole;
+            }
+        );
+        QTest::keyClick ( &session, Qt::Key_D, Qt::ControlModifier );
+        QVERIFY ( confirmed );
+        QCOMPARE ( session.current ().files, 1 );
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        QTest::keyClick ( &session, Qt::Key_F4, Qt::ControlModifier );
+        QVERIFY ( session.current ().path.isEmpty () );
     }
     void keyboardAfterOpening ()
     {

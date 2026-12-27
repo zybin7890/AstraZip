@@ -215,6 +215,8 @@ void SettingsDialog::initialize ()
     check ( "grid", "显示网格线" );
     check ( "fullRow", "整行选择", true );
     check ( "oneClick", "单击打开项目" );
+    check ( "bandizipShortcuts", "使用 Bandizip 快捷键" )
+        ->setToolTip ( "Ctrl+Shift+A 置顶，Ctrl+Shift+1 至 4 切换视图，F9 编辑注释。另存为可从文件菜单打开。" );
     section ( "更新设置", 3 );
     check ( "checkUpdates", "发现最新版本时通知我" )
         ->setToolTip ( "启用后，启动时每天最多检查一次 AstraZip 的 GitHub 发布页。仅通知，不会自动下载。" );

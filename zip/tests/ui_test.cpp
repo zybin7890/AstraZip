@@ -1,6 +1,7 @@
 #include "dialogs.h"
 #include "navigator.h"
 #include "window.h"
+#include "zipx_fixture.h"
 
 #include <QAbstractButton>
 #include <QAction>
@@ -1688,6 +1689,31 @@ private slots:
                 "repeat-7z",
                 "update-tar",
                 "save-as",
+                "zipx-split",
+                "zipx-codepage",
+                "zipx-nested",
+                "zipx-traditional",
+                "zipx-aes",
+                "zipx-traditional-retry",
+                "zipx-aes-retry",
+                "zipx-traditional-f3-reopen",
+                "zipx-aes-f3-reopen",
+                "zipx-traditional-direct-cancel",
+                "zipx-aes-direct-cancel",
+                "zipx-traditional-direct-wrong-cancel",
+                "zipx-aes-direct-wrong-cancel",
+                "zipx-traditional-direct-retry",
+                "zipx-aes-direct-retry",
+                "zipx-traditional-direct-reopen",
+                "zipx-aes-direct-reopen",
+                "zipx-traditional-cross-f3",
+                "zipx-aes-cross-f3",
+                "zipx-traditional-cross-external",
+                "zipx-aes-cross-external",
+                "zipx-traditional-session",
+                "zipx-aes-session",
+                "zipx-traditional-layers",
+                "zipx-aes-layers",
                 "keep",
                 "close-at-save",
                 "sibling",
@@ -1702,13 +1728,25 @@ private slots:
         QFETCH ( QString, action );
         QTemporaryDir folder ( temp.filePath ( "外部编辑-XXXXXX" ) );
         QVERIFY ( folder.isValid () );
-        const bool office   = action == "root-docx" || action == "zipx-docx";
-        const bool zipx     = action == "zipx-docx" || action == "update-zipx" || action == "zipx-conflict";
+        const bool office = action == "root-docx" || action == "zipx-docx";
+        const bool split = action == "zipx-split", coded = action == "zipx-codepage", nested = action == "zipx-nested";
+        const bool retry         = action == "zipx-traditional-retry" || action == "zipx-aes-retry";
+        const bool legacy        = action.startsWith ( "zipx-traditional" );
+        const bool encrypted     = legacy || action.startsWith ( "zipx-aes" );
+        const bool previewReopen = encrypted && action.endsWith ( "-f3-reopen" );
+        const bool direct        = encrypted && action.contains ( "-direct-" );
+        const bool reopen        = direct && action.endsWith ( "-reopen" );
+        const bool crossPreview  = encrypted && action.endsWith ( "-cross-f3" );
+        const bool crossExternal = encrypted && action.endsWith ( "-cross-external" );
+        const bool isolation     = encrypted && action.endsWith ( "-session" );
+        const bool layers        = encrypted && action.endsWith ( "-layers" );
+        const bool restricted    = split || coded || nested || encrypted;
+        const bool zipx = restricted || action == "zipx-docx" || action == "update-zipx" || action == "zipx-conflict";
         const bool conflict = action == "conflict" || action == "zipx-conflict";
         const bool replace =
             action == "update" || action == "update-zipx" || office || action == "repeat-7z" || action == "update-tar";
         QString    dir = folder.filePath ( "资料" ), member = office ? "编辑草稿.docx" : "资料/编辑草稿.txt";
-        const auto target       = folder.filePath ( "导出副本.txt" );
+        auto       target       = folder.filePath ( "导出副本.txt" );
         QByteArray originalText = "AstraZip fixture v1\n", updatedText = "AstraZip fixture v2\n";
         auto       write = [] ( QString path, QByteArray bytes )
         {
@@ -1775,12 +1813,35 @@ private slots:
         Pack          pack{ folder.filePath ( "原件." + type ), { dir }, type };
         if ( office )
             pack.inputs << folder.filePath ( member );
-        if ( type == "zip" || zipx )
+        if ( split )
+        {
+            const auto filler = folder.filePath ( "padding.bin" );
+            QVERIFY ( write ( filler, QByteArray ( 1200000, 'x' ) ) );
+            pack.inputs << filler;
+            pack.level     = 0;
+            pack.volumeMiB = 1;
+        }
+        else if ( encrypted )
+            pack.password = "fixture-test";
+        else if ( type == "zip" || zipx )
             pack.comment = "source note";
-        QString path;
+        Pack       inner;
+        QByteArray innerBytes;
+        QString    path;
         try
         {
-            path = Engine ().create ( pack );
+            if ( layers )
+            {
+                inner          = pack;
+                inner.path     = folder.filePath ( "内层.zipx" );
+                inner.password = "inner-fixture";
+                QVERIFY ( inner.password != pack.password );
+                QCOMPARE ( zipx_fixture::create ( inner, !legacy ), inner.path );
+                innerBytes = read ( inner.path );
+                QVERIFY ( !innerBytes.isEmpty () );
+                QVERIFY ( QFile::copy ( inner.path, dir + "/内层.zipx" ) );
+            }
+            path = zipx_fixture::create ( pack, legacy );
         }
         catch ( const Error& e )
         {
@@ -1792,10 +1853,158 @@ private slots:
             QVERIFY ( QFile::rename ( path, alias ) );
             path = alias;
         }
-        auto expected = read ( path );
-        window->launch ( { "--browse", path } );
+        auto       expected = read ( path );
+        const auto second   = split ? read ( pack.path + ".002" ) : QByteArray{};
+        if ( split )
+            QVERIFY ( !second.isEmpty () );
+        QString    outer;
+        QByteArray originalOuter;
+        if ( nested )
+        {
+            outer = folder.filePath ( "外层.zip" );
+            try
+            {
+                Engine ().create ( { outer, { path }, "zip" } );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+            originalOuter = read ( outer );
+            window->launch ( { "--browse", outer } );
+            auto* table = window->findChild<QTableView*> ( "fileTable" );
+            QCOMPARE ( table->model ()->rowCount (), 1 );
+            const auto pos = table->visualRect ( table->model ()->index ( 0, 0 ) ).center ();
+            QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+            QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+            QVERIFY ( window->windowTitle ().contains ( "外层.zip" ) );
+            QCOMPARE ( window->current ().name (), QFileInfo ( path ).fileName () );
+            // The actual inner member is materialized separately from the input.
+            QVERIFY ( window->current ().path != path );
+            QCOMPARE ( read ( window->current ().path ), expected );
+        }
+        else
+            window->launch ( { "--browse", path } );
+        if ( coded )
+        {
+            auto* button = window->findChild<QAbstractButton*> ( "tool-代码页" );
+            QVERIFY ( button && button->isEnabled () );
+            button->click ();
+            auto* menu = qobject_cast<QMenu*> ( QApplication::activePopupWidget () );
+            QVERIFY ( menu );
+            const int idx = codePages ().indexOf ( 936 );
+            QVERIFY ( idx >= 0 && idx < menu->actions ().size () );
+            auto* gbk = menu->actions ().at ( idx );
+            menu->hide ();
+            gbk->trigger ();
+            QCOMPARE ( window->current ().codepage, 936 );
+        }
         auto* nav = window->findChild<Navigator*> ();
         nav->selectPath ( member );
+        if ( restricted )
+        {
+            const auto& a = window->current ();
+            QCOMPARE ( a.format, QString ( "zip" ) );
+            if ( split )
+                QCOMPARE ( a.volumes, 2 );
+            if ( encrypted )
+            {
+                const auto& item = a.entry ( member );
+                QVERIFY ( a.encrypted && item.encrypted );
+                QVERIFY2 ( item.method.contains ( legacy ? "ZipCrypto" : "AES-256" ), qPrintable ( item.method ) );
+            }
+            // With nesting the only reason for read-only is the window's stack.
+            QCOMPARE ( a.canUpdateDocument ( a.entry ( member ) ), nested );
+        }
+        // One reply per expected prompt. An empty string means Escape, while
+        // an empty list means the operation must not ask for a password.
+        const QStringList wrongCancel{ "wrong-fixture", QString () };
+        auto              answerPassword = [ & ] ( QWidget* dialog, QStringList& answers, bool& expectError )
+        {
+            QVERIFY ( dialog && !answers.isEmpty () );
+            auto* field = dialog->findChild<QLineEdit*> ( "password" );
+            QVERIFY ( field && field->text ().isEmpty () );
+            const auto  message = expectError ? "密码错误" : "请输入压缩包密码";
+            QStringList labels;
+            for ( auto* label : dialog->findChildren<QLabel*> () )
+                labels << label->text ();
+            const auto description = labels.join ( ' ' );
+            QVERIFY2 ( description.contains ( message ), qPrintable ( description ) );
+            QCOMPARE ( read ( path ), expected );
+            const auto& a = window->current ();
+            QVERIFY ( !a.canUpdateDocument ( a.entry ( member ) ) );
+            const auto answer = answers.takeFirst ();
+            expectError       = !answer.isEmpty () && answer != pack.password;
+            if ( answer.isEmpty () )
+            {
+                QTest::keyClick ( field, Qt::Key_Escape );
+            }
+            else
+            {
+                QTest::keyClicks ( field, answer );
+                QTest::keyClick ( field, Qt::Key_Return );
+            }
+            QVERIFY ( !dialog->isVisible () );
+        };
+        auto requestPreview = [ & ] ( QStringList answers )
+        {
+            const auto&             a         = window->current ();
+            const bool              cancelled = !answers.isEmpty () && answers.last ().isEmpty ();
+            bool                    seen = false, expectError = false;
+            std::unique_ptr<QTimer> preview;
+            preview = onModal (
+                [ & ]
+                {
+                    if ( !answers.isEmpty () )
+                    {
+                        answerPassword ( modal ( "passwordDialog" ), answers, expectError );
+                        preview->start ();
+                        return;
+                    }
+                    auto* d = modal ( "previewDialog" );
+                    if ( !d )
+                        return;
+                    auto* text = d->findChild<QPlainTextEdit*> ( "previewText" );
+                    QVERIFY ( text && text->isReadOnly () );
+                    QCOMPARE ( text->toPlainText ().toUtf8 (), originalText );
+                    QVERIFY ( !d->findChild<QPushButton*> ( "previewCommit" ) );
+                    QTest::keyClick ( text, Qt::Key_S, Qt::ControlModifier );
+                    QVERIFY ( d->isVisible () );
+                    seen = true;
+                }
+            );
+            window->activateWindow ();
+            QTRY_VERIFY ( window->isActiveWindow () );
+            QTest::keyClick ( window.get (), Qt::Key_F3 );
+            preview->stop ();
+            QVERIFY ( answers.isEmpty () && !expectError );
+            QCOMPARE ( seen, !cancelled );
+            if ( previewReopen || crossPreview || crossExternal || isolation || layers )
+            {
+                QCOMPARE ( a.path, path );
+                QCOMPARE ( nav->selection (), QStringList{ member } );
+            }
+            QCOMPARE ( read ( path ), expected );
+            QCOMPARE ( a.canUpdateDocument ( a.entry ( member ) ), nested );
+        };
+        if ( restricted && !direct && !crossPreview && !crossExternal && !isolation && !layers )
+        {
+            if ( retry || previewReopen )
+            {
+                requestPreview ( { QString () } );
+                requestPreview ( wrongCancel );
+                QVERIFY ( !QFileInfo::exists ( target ) );
+                if ( previewReopen )
+                {
+                    requestPreview ( { pack.password } );
+                    requestPreview ( {} );
+                }
+                else
+                    requestPreview ( { "wrong-fixture", pack.password } );
+            }
+            else
+                requestPreview ( encrypted ? QStringList{ pack.password } : QStringList{} );
+        }
         auto* open = window->findChild<QAction*> ( "act-external" );
         QVERIFY ( open && open->isEnabled () );
 
@@ -1822,9 +2031,11 @@ private slots:
                     dir.removeRecursively ();
             }
         );
-        bool    prompt = false, session = false, kept = false, picked = false;
-        QString warning;
-        QTimer  messages;
+        bool        prompt = false, session = false, kept = false, picked = false;
+        bool        cancelPassword = false, editError = false;
+        QStringList editAnswers;
+        QString     warning;
+        QTimer      messages;
         connect (
             &messages,
             &QTimer::timeout,
@@ -1834,11 +2045,26 @@ private slots:
                 auto* w = QApplication::activeModalWidget ();
                 if ( !w || !w->isVisible () )
                     return;
+                if ( w->objectName () == "passwordDialog" )
+                {
+                    const auto dismiss = qScopeGuard (
+                        [ & ]
+                        {
+                            if ( w->isVisible () )
+                                w->close ();
+                        }
+                    );
+                    QVERIFY ( prompt && !session && externalFile.isEmpty () );
+                    answerPassword ( w, editAnswers, editError );
+                    return;
+                }
                 if ( auto* box = qobject_cast<QMessageBox*> ( w ) )
                 {
                     if ( box->windowTitle () == "打开外部文档" )
                     {
                         prompt = true;
+                        if ( encrypted )
+                            QVERIFY ( box->text ().contains ( "只读" ) );
                         QVERIFY ( externalFile.isEmpty () );
                         if ( action == "decline" )
                         {
@@ -1870,7 +2096,6 @@ private slots:
                 }
             }
         );
-        messages.start ( 10 );
         QTimer interact;
         connect (
             &interact,
@@ -1890,6 +2115,7 @@ private slots:
                     }
                 );
                 session = true;
+                QVERIFY ( !cancelPassword && editAnswers.isEmpty () && !editError );
                 QTRY_VERIFY_WITH_TIMEOUT ( !externalFile.isEmpty (), 2000 );
                 QVERIFY ( prompt );
                 QCOMPARE ( read ( externalFile ), originalText );
@@ -1949,7 +2175,9 @@ private slots:
                     QCOMPARE ( editor.exitCode (), 0 );
                     QTRY_VERIFY_WITH_TIMEOUT ( status->text ().contains ( "已修改" ), 5000 );
                 }
-                QCOMPARE ( update->isEnabled (), action != "read-only" );
+                QCOMPARE ( update->isEnabled (), !restricted && action != "read-only" );
+                if ( restricted )
+                    QVERIFY ( status->text ().contains ( "只读" ) );
                 QCOMPARE ( read ( path ), expected );
                 if ( action == "keep" )
                 {
@@ -1996,9 +2224,323 @@ private slots:
                 }
             }
         );
-        interact.start ( 25 );
-        open->trigger ();
-        QVERIFY ( prompt );
+        auto requestEdit = [ & ] ( QStringList answers )
+        {
+            if ( reopen || crossPreview || crossExternal || isolation || layers )
+            {
+                QCOMPARE ( window->current ().path, path );
+                QCOMPARE ( nav->selection (), QStringList{ member } );
+                QVERIFY ( open->isEnabled () );
+            }
+            prompt         = false;
+            editAnswers    = std::move ( answers );
+            cancelPassword = !editAnswers.isEmpty () && editAnswers.last ().isEmpty ();
+            // Only observe external dialogs during this action, never during F3.
+            messages.start ( 10 );
+            interact.start ( 25 );
+            open->trigger ();
+            interact.stop ();
+            messages.stop ();
+            QVERIFY ( prompt && editAnswers.isEmpty () && !editError );
+            if ( !encrypted )
+                return;
+            const auto& a = window->current ();
+            QVERIFY ( !a.canUpdateDocument ( a.entry ( member ) ) );
+            QCOMPARE ( read ( path ), expected );
+            if ( !cancelPassword )
+                return;
+            QVERIFY ( !session && !picked && !kept && externalFile.isEmpty () );
+            QVERIFY2 ( warning.isEmpty (), qPrintable ( warning ) );
+            QVERIFY ( !QFileInfo::exists ( target ) );
+        };
+        int  copyNumber = 0;
+        auto beginEdit  = [ & ]
+        {
+            // Only reset the test editor's state. Never clear the application's password.
+            externalFile.clear ();
+            session = picked = kept = false;
+            target                  = folder.filePath ( QString ( "另存副本-%1.txt" ).arg ( ++copyNumber ) );
+            QVERIFY ( !QFileInfo::exists ( target ) );
+        };
+        auto checkDocument = [ & ] ( bool externalFirst, QStringList answers )
+        {
+            if ( QTest::currentTestFailed () )
+                return;
+            beginEdit ();
+            if ( externalFirst )
+            {
+                requestEdit ( answers );
+                if ( QTest::currentTestFailed () )
+                    return;
+                requestPreview ( {} );
+            }
+            else
+            {
+                requestPreview ( answers );
+                if ( QTest::currentTestFailed () )
+                    return;
+                requestEdit ( {} );
+            }
+            QVERIFY ( session && picked && !kept && warning.isEmpty () );
+            QVERIFY ( !externalFile.isEmpty () && !QFileInfo::exists ( externalFile ) );
+            QCOMPARE ( read ( target ), updatedText );
+        };
+        if ( layers )
+        {
+            const auto  parent      = pack;
+            const auto  parentBytes = expected;
+            const auto  embedded    = QString ( "资料/内层.zipx" );
+            const auto& archive     = window->current ();
+            QVERIFY ( archive.entry ( embedded ).encrypted );
+            auto* table        = window->findChild<QTableView*> ( "fileTable" );
+            auto* closeArchive = window->findChild<QAction*> ( "act-close" );
+            QVERIFY ( table && closeArchive );
+
+            auto enter = [ & ] ( QStringList answers )
+            {
+                if ( QTest::currentTestFailed () )
+                    return;
+                QCOMPARE ( archive.path, parent.path );
+                nav->selectPath ( embedded );
+                QCOMPARE ( nav->selection (), QStringList{ embedded } );
+                const auto              pos         = table->visualRect ( table->currentIndex () ).center ();
+                const bool              cancel      = !answers.isEmpty () && answers.last ().isEmpty ();
+                bool                    expectError = false;
+                std::unique_ptr<QTimer> observer;
+                observer = onModal (
+                    [ & ]
+                    {
+                        answerPassword ( modal ( "passwordDialog" ), answers, expectError );
+                        observer->start ();
+                    }
+                );
+                QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                observer->stop ();
+                QVERIFY ( answers.isEmpty () && !expectError );
+                QCOMPARE ( read ( parent.path ), parentBytes );
+                if ( cancel )
+                {
+                    QCOMPARE ( archive.path, parent.path );
+                }
+                else
+                {
+                    QCOMPARE ( archive.name (), QFileInfo ( inner.path ).fileName () );
+                    QVERIFY ( archive.path != inner.path );
+                    QCOMPARE ( read ( archive.path ), innerBytes );
+                    pack             = inner;
+                    path             = archive.path;
+                    expected         = innerBytes;
+                    const auto& item = archive.entry ( member );
+                    QVERIFY ( archive.encrypted && item.encrypted && !archive.canUpdateDocument ( item ) );
+                    QVERIFY2 ( item.method.contains ( legacy ? "AES-256" : "ZipCrypto" ), qPrintable ( item.method ) );
+                }
+                nav->selectPath ( member );
+            };
+            auto leave = [ & ]
+            {
+                if ( QTest::currentTestFailed () )
+                    return;
+                QCOMPARE ( read ( archive.path ), innerBytes );
+                QVERIFY ( closeArchive->isEnabled () );
+                closeArchive->trigger ();
+                QCOMPARE ( archive.path, parent.path );
+                QCOMPARE ( nav->selection (), QStringList{ embedded } );
+                QCOMPARE ( read ( parent.path ), parentBytes );
+                pack     = parent;
+                path     = parent.path;
+                expected = parentBytes;
+                nav->selectPath ( member );
+            };
+
+            auto rejectOuterPassword = [ & ] ( bool externalFirst )
+            {
+                if ( QTest::currentTestFailed () )
+                    return;
+                const QStringList rejectParent{ parent.password, QString () };
+                if ( externalFirst )
+                {
+                    beginEdit ();
+                    requestEdit ( rejectParent );
+                }
+                else
+                    requestPreview ( rejectParent );
+            };
+
+            // Mirror the F3 / external order for the two encryption layouts.
+            const bool editorFirst = legacy;
+            // The enclosing archive must reject the child's password.
+            enter ( { inner.password, QString () } );
+            checkDocument ( editorFirst, { parent.password } );
+
+            // Leave immediately after the child rejects the parent's password.
+            enter ( {} );
+            rejectOuterPassword ( editorFirst );
+            leave ();
+            checkDocument ( !editorFirst, {} );
+
+            // Cancel via the other action, then unlock the child and return.
+            enter ( {} );
+            rejectOuterPassword ( !editorFirst );
+            checkDocument ( editorFirst, { inner.password } );
+            leave ();
+            checkDocument ( editorFirst, {} );
+
+            // A new visit to the same child must require its password again.
+            enter ( {} );
+            checkDocument ( !editorFirst, { inner.password } );
+            leave ();
+            checkDocument ( !editorFirst, {} );
+            if ( QTest::currentTestFailed () )
+                return;
+
+            // This time the first double-click supplies the valid parent password.
+            closeArchive->trigger ();
+            QVERIFY ( archive.path.isEmpty () );
+            window->launch ( { "--browse", parent.path } );
+            enter ( { parent.password } );
+            leave ();
+            checkDocument ( editorFirst, {} );
+            if ( QTest::currentTestFailed () )
+                return;
+            QCOMPARE ( read ( inner.path ), innerBytes );
+        }
+        else if ( isolation )
+        {
+            // Same archive basename and member path; different containers and passwords.
+            const auto first      = pack;
+            const auto firstBytes = expected;
+            auto       other      = first;
+            QVERIFY ( QDir ().mkpath ( folder.filePath ( "另一目录" ) ) );
+            other.path     = folder.filePath ( "另一目录/" + QFileInfo ( first.path ).fileName () );
+            other.password = "second-fixture";
+            QVERIFY ( other.password != first.password );
+            try
+            {
+                QCOMPARE ( zipx_fixture::create ( other, !legacy ), other.path );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+            const auto otherBytes = read ( other.path );
+            QVERIFY ( !otherBytes.isEmpty () && otherBytes != firstBytes );
+
+            // Check the on-disk pair independently of the window's session.
+            try
+            {
+                Engine engine;
+                for ( const auto& plan : { first, other } )
+                {
+                    const auto  a     = engine.open ( plan.path );
+                    const auto& wrong = plan.path == first.path ? other.password : first.password;
+                    try
+                    {
+                        engine.preview ( a, member, wrong );
+                        QFAIL ( "Archive accepted the other fixture's password" );
+                    }
+                    catch ( const Error& e )
+                    {
+                        QCOMPARE ( e.type, Error::Password );
+                    }
+                    engine.test ( a, plan.password );
+                }
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+
+            auto* closeArchive = window->findChild<QAction*> ( "act-close" );
+            QVERIFY ( closeArchive );
+            enum class Transition
+            {
+                Initial,
+                CloseAndReopen,
+                Switch
+            };
+            enum class Unlock
+            {
+                Preview,
+                External
+            };
+            struct Visit
+            {
+                Transition transition;
+                Unlock     unlock;
+            };
+            const Visit visits[]{
+                { Transition::Initial, Unlock::Preview },
+                { Transition::CloseAndReopen, Unlock::External },
+                { Transition::Switch, Unlock::Preview },
+                { Transition::Switch, Unlock::External },
+                { Transition::CloseAndReopen, Unlock::Preview }
+            };
+            for ( const auto [ transition, unlock ] : visits )
+            {
+                if ( transition == Transition::CloseAndReopen )
+                {
+                    QVERIFY ( closeArchive->isEnabled () );
+                    closeArchive->trigger ();
+                    QVERIFY ( window->current ().path.isEmpty () );
+                }
+                else if ( transition == Transition::Switch )
+                {
+                    QCOMPARE ( window->current ().path, path );
+                    pack     = path == first.path ? other : first;
+                    path     = pack.path;
+                    expected = path == first.path ? firstBytes : otherBytes;
+                }
+                if ( transition != Transition::Initial )
+                {
+                    window->launch ( { "--browse", path } );
+                    nav->selectPath ( member );
+                }
+                const auto& a = window->current ();
+                QCOMPARE ( a.path, path );
+                const auto& item = a.entry ( member );
+                QVERIFY ( a.encrypted && item.encrypted && !a.canUpdateDocument ( item ) );
+                const bool traditional = path == first.path ? legacy : !legacy;
+                QVERIFY2 ( item.method.contains ( traditional ? "ZipCrypto" : "AES-256" ), qPrintable ( item.method ) );
+
+                checkDocument ( unlock == Unlock::External, { pack.password } );
+                if ( QTest::currentTestFailed () )
+                    return;
+                QCOMPARE ( read ( first.path ), firstBytes );
+                QCOMPARE ( read ( other.path ), otherBytes );
+            }
+        }
+        else if ( crossPreview )
+        {
+            // Keep the same archive and selection through both cancelled attempts.
+            // The last action must reuse the other entry point's successful password.
+            requestPreview ( wrongCancel );
+            requestEdit ( wrongCancel );
+            requestPreview ( { pack.password } );
+            requestEdit ( {} );
+        }
+        else if ( crossExternal )
+        {
+            requestEdit ( wrongCancel );
+            requestPreview ( wrongCancel );
+            requestEdit ( { pack.password } );
+            requestPreview ( {} );
+        }
+        else if ( reopen )
+        {
+            requestEdit ( { QString () } );
+            requestEdit ( wrongCancel );
+            requestEdit ( { pack.password } );
+        }
+        else if ( direct && action.endsWith ( "-cancel" ) )
+        {
+            requestEdit ( action.endsWith ( "-wrong-cancel" ) ? wrongCancel : QStringList{ QString () } );
+            return;
+        }
+        else if ( direct )
+            requestEdit ( { "wrong-fixture", pack.password } );
+        else
+            requestEdit ( {} );
         QCOMPARE ( session, action != "decline" );
         QCOMPARE ( kept, action == "keep" || action == "existing" || action == "close-at-save" || action == "sibling" );
         if ( action == "sibling" )
@@ -2015,21 +2557,39 @@ private slots:
             QVERIFY ( !QFileInfo::exists ( externalFile ) );
         if ( !replace )
             QCOMPARE ( read ( path ), expected );
+        if ( restricted )
+        {
+            QVERIFY ( picked );
+            QCOMPARE ( read ( window->current ().path ), expected );
+            if ( split )
+            {
+                QCOMPARE ( read ( pack.path + ".002" ), second );
+                QVERIFY ( !QFileInfo::exists ( pack.path ) );
+            }
+            if ( nested )
+            {
+                window->findChild<QAction*> ( "act-close" )->trigger ();
+                QCOMPARE ( window->current ().path, outer );
+                QCOMPARE ( read ( outer ), originalOuter );
+                QCOMPARE ( nav->selection (), QStringList{ QFileInfo ( path ).fileName () } );
+            }
+        }
         if ( picked )
             QCOMPARE ( read ( target ), action == "existing" ? QByteArray ( "existing" ) : updatedText );
         try
         {
             Engine     engine;
-            const auto a = engine.open ( path );
-            engine.test ( a );
+            const auto a = engine.open ( path, pack.password );
+            engine.test ( a, pack.password );
             if ( zipx )
             {
-                QVERIFY ( path.endsWith ( ".zipx" ) );
+                QVERIFY ( path.endsWith ( split ? ".zipx.001" : ".zipx" ) );
                 QCOMPARE ( a.format, QString ( "zip" ) );
-                QVERIFY ( read ( path ).endsWith ( conflict ? "changed tag" : "source note" ) );
+                if ( !split && !encrypted )
+                    QVERIFY ( read ( path ).endsWith ( conflict ? "changed tag" : "source note" ) );
             }
-            QCOMPARE ( engine.preview ( a, member ), replace ? updatedText : originalText );
-            QCOMPARE ( engine.preview ( a, "资料/other.txt" ), QByteArray ( "intact" ) );
+            QCOMPARE ( engine.preview ( a, member, pack.password ), replace ? updatedText : originalText );
+            QCOMPARE ( engine.preview ( a, "资料/other.txt", pack.password ), QByteArray ( "intact" ) );
         }
         catch ( const Error& e )
         {

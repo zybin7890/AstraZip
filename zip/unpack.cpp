@@ -240,6 +240,13 @@ Unpacked merge (
 }
 } // namespace
 
+void detail::checkSpace ( const QString& directory, qint64 bytes, bool nativeZip )
+{
+    const auto available = availableSpace ( directory, nativeZip );
+    if ( available >= 0 && bytes > available )
+        throw Error{ "可用空间不足。", "需要 " + formatSize ( bytes ) + "，可用 " + formatSize ( available ) };
+}
+
 Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& password )
 {
     detail::unchanged ( a );
@@ -271,9 +278,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         throw Error{ "请选择普通文件夹作为目标。", target };
     const QString parent = info.exists () ? target : info.absolutePath ();
     detail::ensureDirectory ( parent );
-    const auto available = availableSpace ( parent, a.nativeZip );
-    if ( available >= 0 && bytes > available )
-        throw Error{ "可用空间不足。", "需要 " + formatSize ( bytes ) + "，可用 " + formatSize ( available ) };
+    detail::checkSpace ( parent, bytes, a.nativeZip );
     QTemporaryDir stage ( QDir ( parent ).filePath ( ".astrazip-XXXXXX" ) );
     if ( !stage.isValid () )
         throw Error{ "无法在目标磁盘创建临时目录。", stage.errorString () };

@@ -375,8 +375,19 @@ struct Session
             if ( e.link || !validPath ( e.path ) )
                 throw Error{ "压缩包包含不安全的路径或特殊条目。", e.path };
 #ifdef Q_OS_LINUX
-            // Preserve executable or restricted permissions via the original codec.
-            if ( ( unixMode & 07777 ) && ( unixMode & 07777 ) != ( e.folder ? 0755u : 0644u ) )
+            // A fallback here can decode the entire compressed TAR a second time.
+            // Regular owner-writable data files need only creation-time permissions.
+            // Keep executables, special modes and nonstandard directories with 7z.
+            const auto bits = unixMode & 07777u;
+            if ( format.id == 0xee && !e.folder && ( bits & ~0044u ) == 0600u )
+            {
+                e.tarPermissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+                if ( bits & 0040u )
+                    e.tarPermissions |= QFileDevice::ReadGroup;
+                if ( bits & 0004u )
+                    e.tarPermissions |= QFileDevice::ReadOther;
+            }
+            else if ( bits && bits != ( e.folder ? 0755u : 0644u ) )
                 return false;
 #endif
             // Delegate uncommon Windows metadata to the full 7z executable.
@@ -502,6 +513,18 @@ struct Extractor final : Local<Callback, 6, 0x20>
     {
         writers.setMaxThreadCount ( 4 );
     }
+    static bool createFile ( QFile& file, const Entry& item )
+    {
+        constexpr auto flags = QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered;
+#ifdef Q_OS_LINUX
+        // Supply the mode to open(2) so umask still applies, without a chmod window.
+        if ( item.tarPermissions )
+            return file.open ( flags, item.tarPermissions );
+#else
+        Q_UNUSED ( item )
+#endif
+        return file.open ( flags );
+    }
     static bool finish ( QFile& file, const Entry& item )
     {
         if ( !file.isOpen () || !file.flush () )
@@ -525,8 +548,8 @@ struct Extractor final : Local<Callback, 6, 0x20>
                 try
                 {
                     QFile file ( stage + '/' + entry->path );
-                    if ( !file.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered )
-                         || file.write ( data ) != data.size () || !finish ( file, *entry ) )
+                    if ( !createFile ( file, *entry ) || file.write ( data ) != data.size ()
+                         || !finish ( file, *entry ) )
                         failed = true;
                 }
                 catch ( ... )
@@ -595,7 +618,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
                 else
                 {
                     sink.file.setFileName ( path );
-                    if ( !sink.file.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
+                    if ( !createFile ( sink.file, item ) )
                         return E_FAIL;
                 }
             }
@@ -727,7 +750,9 @@ bool readTarMemory ( const Archive& a, Archive& inner, const Engine& engine )
     if ( bytes.isEmpty () )
         return false;
     unchanged ( a );
-    inner.path    = a.path;
+    inner.path = a.path;
+    // Publish only complete, checked data. The external TAR reader can reuse
+    // it if the in-process handler declines the inner archive.
     inner.tarData = std::move ( bytes );
     if ( !readSeven ( inner, engine ) )
         return false;
@@ -752,6 +777,9 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine 
     {
         const auto &old = a.entries.at ( i ), &item = current.entries.at ( i );
         if ( item.path != old.path || item.folder != old.folder || item.crc != old.crc
+#ifdef Q_OS_LINUX
+             || item.tarPermissions != old.tarPermissions
+#endif
              || ( !item.folder && item.size != old.size ) )
             throw Error{ "压缩包已更改，请重新打开。" };
     }

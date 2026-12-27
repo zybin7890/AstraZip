@@ -10,12 +10,14 @@ Obtain matching Qt sources without charge from the [Qt 6.9.2 archive](https://do
 
 The Windows runtime includes GCC 16.2.0 libstdc++ and libgcc under GPL 3.0 with the GCC Runtime Library Exception and the MinGW-w64 14.0.0 winpthreads runtime. See [GCC sources](https://gcc.gnu.org/releases.html), [MinGW-w64 sources](https://www.mingw-w64.org/) and [WinLibs](https://winlibs.com/). Windows installers use [Inno Setup](https://jrsoftware.org/isinfo.php) and the Simplified Chinese messages maintained by Zhenghan Yang and contributors.
 
+The Debian package ships two AstraZip executables. Both include the same archive engine, libdeflate and libzpaq sources. Both dynamically link the system Qt Core and zlib libraries. Only the desktop executable requires the Qt Widgets stack. Debian provides the 7-Zip CLI and optional in-process codec library through the 7zip package. The CLI and GUI use the same system codecs.
+
 ## Archives
 
 AstraZip uses the unmodified [7-Zip 26.06](https://www.7-zip.org/download.html) executable and library on Windows. Copyright © 1999–2026 Igor Pavlov and other contributors. The distribution includes LGPL 2.1 or later code, the unRAR restriction and BSD notices. See licenses/7-Zip/License.txt and licenses/LGPL-2.1.txt. Matching [7-Zip source](https://www.7-zip.org/a/7z2606-src.7z) is available from the author. The DLL and CLI may be replaced by the user. Debian uses the distribution's 7zip package.
 
 AstraZip contains the standard, unmodified 7-Zip 26.06 `7z.sfx` GUI extraction module on Windows, covered by the LGPL terms above. Selecting EXE embeds that module in the output archive. When distributing these files, include 7-Zip's copyright, license notices, and corresponding source information. AstraZip uses selected C sources of [libdeflate 1.27](https://github.com/ebiggers/libdeflate/tree/v1.27). See zip/third_party/libdeflate/COPYING for the MIT license and author credits.
 
-Large Deflate members use [zlib](https://zlib.net/) when the decoded size exceeds the worker memory budget. Windows builds include zlib 1.4. See licenses/zlib.txt. Debian uses the system zlib1g package.
+Streaming Deflate extraction uses [zlib](https://zlib.net/) when the native ZIP decoder needs bounded output buffers. Windows builds include zlib 1.4. See licenses/zlib.txt. Debian uses the system zlib1g package.
 
 AstraZip includes [libzpaq 7.15](https://github.com/zpaq/zpaq) in portable interpreter mode (NOJIT). The library is in the public domain except for libdivsufsort-lite, which is provided under the MIT license. See `zip/third_party/libzpaq/COPYING` in the source, `licenses/libzpaq/COPYING` on Windows, or `/usr/share/doc/astrazip/copyright` on Debian.

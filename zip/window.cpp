@@ -1684,18 +1684,21 @@ QStringList Window::materialize ( const QStringList& paths )
     }
     const auto selection = compactSelection ( paths );
     auto       output    = temp->filePath ( "files" );
+    // A cancelled extraction must not replace the enclosing archive's password.
+    auto secret = password;
     if ( !runJob (
              this,
              prefs,
              "提取选定文件",
              [ & ] ( Engine& engine )
              {
-                 engine.extract ( archive, { output, selection, Conflict::Skip }, password );
+                 engine.extract ( archive, { output, selection, Conflict::Skip }, secret );
              },
-             &password,
+             &secret,
              archive.nativeZip
          ) )
         return {};
+    password = std::move ( secret );
     QStringList result;
     for ( const auto& name : selection )
         result << QDir ( output ).filePath ( name );
@@ -1755,17 +1758,20 @@ void Window::activate ( const QString& path, bool edit, bool external )
         return;
     }
     QByteArray bytes;
+    // Only update the session password once the preview has loaded.
+    auto secret = password;
     if ( !runJob (
              this,
              prefs,
              "查看文件",
              [ & ] ( Engine& engine )
              {
-                 bytes = engine.preview ( archive, path, password );
+                 bytes = engine.preview ( archive, path, secret );
              },
-             &password
+             &secret
          ) )
         return;
+    password = std::move ( secret );
     PreviewDialog preview ( this, entry, bytes, edit && archive.canUpdateDocument ( entry ) && back.isEmpty () );
     if ( preview.exec () != QDialog::Accepted || preview.edited == bytes )
         return;

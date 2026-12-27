@@ -15,6 +15,8 @@
 - **压缩并分享**　支持 ZIP、7Z、ZIPX、TAR、GZ、BZ2、XZ 和组合格式，可设置分卷、压缩级别及密码。需要中文密码时请用 7Z。
 - **批处理脚本**　命令行会返回 JSON。可以列目录、创建归档、解压选定文件或测试归档。
 
+打开只含一份文档的归档后，按 **Home** 再按 **F3** 就能预览。多项列表用 Home、End 跳到首尾，按住 Shift 可连续选择。拖动表头可调整列顺序，下次打开时保留。要恢复初始顺序、宽度和显示列，右键单击表头，选择“恢复默认列布局”。
+
 ```powershell
 .\AstraZip.exe --list "资料.zip" | ConvertFrom-Json
 .\AstraZip.exe --extract-to ".\导出" "资料.zip" "项目/说明.txt" | ConvertFrom-Json
@@ -39,7 +41,9 @@
 
 选中已有的文本，按 F3 编辑，按 Ctrl+S 写回。也可以在关联程序里修改文档，关闭后确认更新。遇到原包变化或校验失败时，请将修改另存。
 
-仅适用于使用默认编码、未加密、没有分卷的顶层 ZIPX，支持存储、Deflate、Deflate64、LZMA、BZip2 和 PPMd。暂不支持新增、删除或改名。
+回写仅适用于使用默认编码、未加密、没有分卷的顶层 ZIPX，支持存储、Deflate、Deflate64、LZMA、BZip2 和 PPMd。暂不支持新增、删除或改名。
+
+加密 ZIPX 可用已知密码预览文档，修改后请另存副本。预览和外部编辑在当前归档中共用已验证的密码。进入嵌套归档后会单独验证，返回时保留外层的有效密码。密码输错后取消，再试时可以重新输入。
 
 <img src="docs/zipx-edit.png" width="520" alt="中文 ZIPX 文本编辑与保存">
 
@@ -60,7 +64,7 @@
 
 常见的 ZIP 和 ZIP64 文件可并行解压，Windows 版对大文件使用内存映射。符合条件的 7Z 通过同目录的 7-Zip 动态库直接提取，其他格式按需调用 7-Zip。速度受归档结构、磁盘、系统缓存和文件数量影响。
 
-Debian 版使用系统的 7zip。解压部分 RAR 和 CBR 时还需要系统提供 7zip-rar。程序不写入 RAR 或 LZH。未加密的单卷、非固实 ALZ 和 EGG 支持多种压缩方法，具体限制见[格式表](zip/README.md)。
+Debian 版的命令行操作可以直接运行，无需加载桌面界面。处理 TAR.GZ、TAR.XZ 等归档时，符合条件的内层 TAR 可重复利用已校验的解码结果。系统需提供 7zip，解压部分 RAR 和 CBR 时还需 7zip-rar。程序不写入 RAR 或 LZH。未加密的单卷、非固实 ALZ 和 EGG 支持多种压缩方法，具体限制见[格式表](zip/README.md)。
 
 Windows 创建归档时可选「EXE 自解压 (7Z)」。它使用标准的 7-Zip 自解压模块，收件人可以直接选择保存位置。此选项不支持分卷。
 
@@ -73,7 +77,7 @@ Windows 11 x64 可选当前用户安装包或便携 ZIP。便携版请完整解�
 Debian 13 amd64 下载 DEB 后，在下载目录运行以下命令。
 
 ```sh
-sudo apt install ./astrazip_1.9.0_amd64.deb
+sudo apt install ./astrazip_1.10.0_amd64.deb
 ```
 
 开发者可单独构建 [Windows 11 右键菜单扩展](shell/modern/README.md)。该扩展需要签名和额外注册，标准安装程序不会注册这个组件。

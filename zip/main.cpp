@@ -1,11 +1,20 @@
-#include "../updates.h"
 #include "cli.h"
+
+#ifdef ASTRA_DEB_ENTRY
+#include <cstdio>
+#include <QCoreApplication>
+#include <QFile>
+#include <QFileInfo>
+#include <unistd.h>
+#else
+#include "../updates.h"
 #include "window.h"
 #ifdef ASTRA_HAS_SHELL
 #include "astra_shell.h"
 #endif
 #include <QApplication>
 #include <QTimer>
+#endif
 #ifdef Q_OS_WIN
 // clang-format off
 #include <windows.h>
@@ -81,6 +90,18 @@ int main ( int argc, char** argv )
 #endif
         return az::commandLine ( original );
     }
+#ifdef ASTRA_DEB_ENTRY
+    // Use the installed sibling, never PATH, cwd or an untrusted argv[0].
+    // execv keeps the original PID, argument bytes and exit status.
+    const auto self = QFile::symLinkTarget ( "/proc/self/exe" );
+    if ( !self.isEmpty () )
+    {
+        const auto gui = QFile::encodeName ( QFileInfo ( self ).absolutePath () + "/astrazip-gui" );
+        execv ( gui.constData (), argv );
+    }
+    std::fputs ( "AstraZip: cannot start the desktop executable.\n", stderr );
+    return 2;
+#else
     // Qt consumes options by compacting argv. Match the remaining pointers
     // back to their original Unicode text, and keep everything after -- literal.
     const int    split = int ( original.indexOf ( "--" ) );
@@ -125,4 +146,5 @@ int main ( int argc, char** argv )
         }
     );
     return app.exec ();
+#endif
 }

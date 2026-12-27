@@ -25,3 +25,13 @@ bash packaging/debian.sh
 ```
 
 脚本会编译、运行测试并检查软件包。成品在 dist 目录内。指定 `BUILD_DIR` 可以复用之前的 Ninja 构建目录。系统 GCC 14 使用 `-std=c++2c`。
+
+DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt Core 和归档引擎的 `AstraZipEntry` 目标。图形程序 `/usr/bin/astrazip-gui` 来自 `AstraZip` 目标。桌面快捷方式仍调用 `astrazip`。入口使用 `/proc/self/exe` 定位同目录图形程序，启动图形界面需要可用的 procfs。请一起部署两个文件。
+
+普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
+
+```sh
+dpkg-deb -x dist/astrazip_1.10.0_amd64.deb unpacked
+unpacked/usr/bin/astrazip --version
+unpacked/usr/bin/astrazip-gui --version
+```

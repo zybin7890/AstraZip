@@ -38,15 +38,17 @@ mkdir -p -- "$build"
 build=$(realpath -- "$build")
 
 cmake -S "$src" -B "$build" -G Ninja -DASTRA_APPS=zip -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-nice -n 10 cmake --build "$build" --target AstraZip archive_test zip_ui_test --parallel 2
+nice -n 10 cmake --build "$build" --target AstraZip AstraZipEntry archive_test zip_ui_test --parallel 2
 ctest --test-dir "$build" -R '^zip_' --output-on-failure -j1
 
 cd "$staging"
 pkg="$staging/package"
 doc="$pkg/usr/share/doc/$name"
 exe="$pkg/usr/bin/$name"
-install -Dm755 "$build/zip/AstraZip" "$exe"
-strip --strip-unneeded "$exe"
+gui="$pkg/usr/bin/astrazip-gui"
+install -Dm755 "$build/zip/AstraZip" "$gui"
+install -Dm755 "$build/zip/AstraZipEntry" "$exe"
+strip --strip-unneeded "$exe" "$gui"
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
 dpkg --validate-version "$version"
 [[ $("$exe" --version) == "{\"name\":\"AstraZip\",\"ok\":true,\"version\":\"$version\"}" ]] ||
@@ -74,9 +76,12 @@ AstraZip uses the system 7zip package. Debian's DFSG build excludes
 the unRAR decoder. Compressed RAR and CBR content needs the optional
 7zip-rar plugin from non-free and a plugin-capable 7z executable.
 ClamAV is optional for on-demand scanning.
+The command entry /usr/bin/astrazip locates the sibling astrazip-gui
+through /proc/self/exe for desktop operations. Keep both files installed.
 
 AstraZip 使用系统的 7zip 软件包。提取压缩的 RAR、CBR 内容需另备
 non-free 区的 7zip-rar 插件和可加载插件的 7z。按需扫描使用 ClamAV。
+桌面入口通过 /proc/self/exe 定位同目录的 astrazip-gui，请保留两个程序。
 NOTES
 gzip -9n < "$src/zip/README.md" > "$doc/README.md.gz"
 
@@ -93,7 +98,7 @@ Depends: ${shlibs:Depends}, 7zip, qt6-qpa-plugins
 Description: AstraZip desktop archive manager
  Qt desktop archive manager with a command-line interface.
 EOF
-deps=$(dpkg-shlibdeps -O "$exe" | sed -n 's/^shlibs:Depends=//p')
+deps=$(dpkg-shlibdeps -O "$exe" "$gui" | sed -n 's/^shlibs:Depends=//p')
 [[ -n $deps ]] || { echo "dpkg-shlibdeps did not find the runtime libraries." >&2; exit 1; }
 size=$(du -sk "$pkg/usr" | cut -f1)
 cat > "$pkg/DEBIAN/control" <<EOF

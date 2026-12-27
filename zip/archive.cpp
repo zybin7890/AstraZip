@@ -313,7 +313,7 @@ void ensureDirectory ( const QString& path )
     if ( !QDir ().mkpath ( clean ) )
         throw Error{ "无法创建目标文件夹。", clean };
 }
-// Only external consumers (test, preview and selections) need a file path.
+// Only external consumers need a file path.
 QString externalSource ( const Archive& a, std::unique_ptr<QTemporaryDir>& scratch )
 {
     if ( a.tarData.isNull () )
@@ -699,13 +699,33 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
         if ( !detail::readTarMemory ( a, inner, *this ) )
 #endif
         {
-            auto temp = std::make_shared<QTemporaryDir> ();
-            if ( !temp->isValid () )
-                throw Error{ "无法创建 TAR 临时目录。", temp->errorString () };
-            auto res = extract ( a, { temp->path (), {}, Conflict::Skip }, password );
-            if ( res.roots.size () != 1 )
-                throw Error{ "无法确定内部 TAR 文件名。" };
-            inner = list ( res.roots.constFirst (), password, 0 );
+            std::shared_ptr<QTemporaryDir> temp;
+            QString                        path;
+#ifdef Q_OS_LINUX
+            // Even when TAR metadata requires the external reader, the outer
+            // stream may already have been decoded and verified in full.
+            if ( !inner.tarData.isNull () )
+            {
+                check ();
+                detail::checkSpace ( QDir::tempPath (), inner.tarData.size (), false );
+                std::unique_ptr<QTemporaryDir> scratch;
+                path = detail::externalSource ( inner, scratch );
+                temp = std::move ( scratch );
+                check ();
+                detail::unchanged ( a );
+            }
+            else
+#endif
+            {
+                temp = std::make_shared<QTemporaryDir> ();
+                if ( !temp->isValid () )
+                    throw Error{ "无法创建 TAR 临时目录。", temp->errorString () };
+                auto res = extract ( a, { temp->path (), {}, Conflict::Skip }, password );
+                if ( res.roots.size () != 1 )
+                    throw Error{ "无法确定内部 TAR 文件名。" };
+                path = res.roots.constFirst ();
+            }
+            inner = list ( path, password, 0 );
             if ( inner.format != "tar" )
                 throw Error{ "压缩内容不是 TAR 文件。" };
             inner.cache = std::move ( temp );

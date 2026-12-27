@@ -34,6 +34,9 @@ struct Entry
     quint64 dataOffset = 0;
     qint64  modifiedMs = 0;
     bool    deflated   = false;
+#ifdef Q_OS_LINUX
+    QFileDevice::Permissions tarPermissions{};
+#endif
     QString name () const
     {
         return path.section ( '/', -1 );
@@ -185,6 +188,7 @@ QString     externalSource ( const Archive& archive, std::unique_ptr<QTemporaryD
 void        indexEntries ( Archive& archive );
 void        unchanged ( const Archive& archive );
 void        ensureDirectory ( const QString& path );
+void        checkSpace ( const QString& directory, qint64 bytes, bool nativeZip );
 void        writeNames ( const QString& file, const QStringList& names );
 bool        linked ( const QFileInfo& file );
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )

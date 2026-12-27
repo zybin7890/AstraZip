@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "zipx_fixture.h"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -59,6 +60,22 @@ class ArchiveTest final : public QObject
         p.inputs = { input };
         p.format = name.section ( '.', 1 );
         return p;
+    }
+    void verifyDocumentReadOnly ( const Archive& a, const Entry& item )
+    {
+        QVERIFY ( !a.canUpdateDocument ( item ) );
+        const auto file = f ( "替换/" + item.name () );
+        write ( file, "replacement" );
+        try
+        {
+            engine.edit ( a, { Edit::Document, { file }, item.parent () } );
+            QFAIL ( "Read-only document was updated" );
+        }
+        catch ( const Error& e )
+        {
+            QVERIFY2 ( e.message.contains ( "不能回写" ), qPrintable ( e.message ) );
+            QCOMPARE ( e.detail, item.path );
+        }
     }
 private slots:
     void initTestCase ()
@@ -828,31 +845,124 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void zipxEncryptedReadOnly_data ()
+    {
+        QTest::addColumn<QString> ( "cipher" );
+        for ( auto name : { "ZipCrypto", "AES-256" } )
+            QTest::newRow ( name ) << QString ( name );
+    }
+    void zipxEncryptedReadOnly ()
+    {
+        QFETCH ( QString, cipher );
+        auto plan     = pack ( "protected-" + cipher + ".zipx" );
+        plan.password = "sample-test";
+        try
+        {
+            const auto  path   = zipx_fixture::create ( plan, cipher == "ZipCrypto" );
+            const auto  before = bytes ( path );
+            const auto  locked = engine.open ( path, plan.password );
+            const auto& item   = locked.entry ( source );
+            QCOMPARE ( locked.format, QString ( "zip" ) );
+            QVERIFY ( locked.encrypted && item.encrypted );
+            QVERIFY2 ( item.method.contains ( cipher ), qPrintable ( item.method ) );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.preview ( locked, source );
+                },
+                Error::Password
+            ) );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.preview ( locked, source, "wrong-fixture" );
+                },
+                Error::Password
+            ) );
+            verifyDocumentReadOnly ( locked, item );
+            QCOMPARE ( bytes ( path ), before );
+            QCOMPARE ( engine.preview ( locked, source, plan.password ), data );
+            verifyDocumentReadOnly ( locked, item );
+            QCOMPARE ( bytes ( path ), before );
+            const auto saved = engine.open ( path, plan.password );
+            engine.test ( saved, plan.password );
+            QCOMPARE ( engine.preview ( saved, other, plan.password ), QByteArray ( "abc" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void zipxRestricted ()
     {
         try
         {
-            auto plan     = pack ( "protected.zipx" );
-            plan.password = "sample-test";
-            auto path     = engine.create ( plan );
-            auto locked   = engine.open ( path, plan.password );
-            QVERIFY ( locked.encrypted );
-            QVERIFY ( !locked.canUpdateDocument ( locked.entry ( source ) ) );
-            auto       plain = engine.create ( pack ( "restricted.zipx" ) );
-            auto       a     = engine.open ( plain );
-            const auto entry = a.entry ( source );
-            QVERIFY ( a.canUpdateDocument ( entry ) );
-            a.volumes = 2;
-            QVERIFY ( !a.canUpdateDocument ( entry ) );
-            a.volumes  = 1;
-            a.codepage = 936;
-            QVERIFY ( !a.canUpdateDocument ( entry ) );
-            a.codepage = 0;
-            a.format   = "7z";
-            QVERIFY ( !a.canUpdateDocument ( entry ) );
-            a.format = "zip";
-            a.inner  = plain;
-            QVERIFY ( !a.canUpdateDocument ( entry ) );
+            const auto disguised = f ( "wrong-format.zipx" );
+            QVERIFY ( QFile::rename ( engine.create ( pack ( "wrong-format.7z" ) ), disguised ) );
+            auto wrong = engine.open ( disguised );
+            QCOMPARE ( wrong.format, QString ( "7z" ) );
+            QVERIFY ( !wrong.canUpdateDocument ( wrong.entry ( source ) ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void zipxSplitReadOnly ()
+    {
+        try
+        {
+            auto plan      = pack ( "multiple.zipx" );
+            plan.level     = 0;
+            plan.volumeMiB = 1;
+            write ( f ( "filler.bin" ), QByteArray ( 2200000, 'x' ) );
+            plan.inputs << f ( "filler.bin" );
+            const auto path = engine.create ( plan );
+            QCOMPARE ( path, plan.path + ".001" );
+            const QStringList volumes{ path, plan.path + ".002", plan.path + ".003" };
+            QList<QByteArray> before;
+            for ( const auto& part : volumes )
+            {
+                before << bytes ( part );
+                QVERIFY ( !before.last ().isEmpty () );
+            }
+            const auto a = engine.open ( path );
+            QCOMPARE ( a.volumes, 3 );
+            QCOMPARE ( a.format, QString ( "zip" ) );
+            const auto& item = a.entry ( source );
+            QCOMPARE ( engine.preview ( a, source ), data );
+            verifyDocumentReadOnly ( a, item );
+            for ( int i = 0; i < volumes.size (); ++i )
+                QCOMPARE ( bytes ( volumes[ i ] ), before[ i ] );
+            QVERIFY ( !QFileInfo::exists ( plan.path ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void zipxCodepageReadOnly ()
+    {
+        // Use equal-length names to create a legacy CP936 filename in both
+        // ZIP headers, without a Unicode extra field overriding the code page.
+        const auto path = f ( "legacy.ZIPX" ), tmp = f ( "name.txt" );
+        write ( tmp, data );
+        try
+        {
+            engine.create ( { path, { tmp }, "zipx" } );
+            auto raw = bytes ( path );
+            QCOMPARE ( raw.count ( "name.txt" ), 2 );
+            QVERIFY ( !( qFromLittleEndian<quint16> ( raw.constData () + 6 ) & 0x800 ) );
+            raw.replace ( "name.txt", QByteArray::fromHex ( "b1a8b8e6" ) + ".txt" );
+            write ( path, raw );
+            const auto a = engine.open ( path, {}, 936 );
+            QCOMPARE ( a.codepage, 936 );
+            QCOMPARE ( a.format, QString ( "zip" ) );
+            const auto& item = a.entry ( "报告.txt" );
+            QVERIFY ( item.method.startsWith ( "LZMA" ) );
+            QCOMPARE ( engine.preview ( a, item.path ), data );
+            verifyDocumentReadOnly ( a, item );
+            QCOMPARE ( bytes ( path ), raw );
         }
         catch ( const Error& e )
         {

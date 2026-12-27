@@ -440,6 +440,8 @@ void Window::editDocument ( const Entry& entry )
     const auto file = work.filePath ( entry.name () );
     QByteArray initial, sourceHash;
     const bool scan = prefs.enabled ( "scanFirst" );
+    // Only update the session password once the document copy is ready.
+    auto secret = password;
     if ( !runJob (
              this,
              prefs,
@@ -452,14 +454,15 @@ void Window::editDocument ( const Entry& entry )
                  const auto dir = extracted.filePath ( "content" );
                  if ( writable )
                      sourceHash = fingerprint ( source.path, engine.cancelled, {}, false );
-                 if ( engine.extract ( source, { dir, { entry.path }, Conflict::Skip, scan }, password ).written != 1
+                 if ( engine.extract ( source, { dir, { entry.path }, Conflict::Skip, scan }, secret ).written != 1
                       || !QFile::rename ( QDir ( dir ).filePath ( entry.path ), file ) )
                      throw Error{ "无法提取指定文档。", entry.path };
                  initial = fingerprint ( file, engine.cancelled );
              },
-             &password
+             &secret
          ) )
         return;
+    password = std::move ( secret );
 
     bool       updated = false;
     QByteArray accepted;

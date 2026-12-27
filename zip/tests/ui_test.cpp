@@ -12,6 +12,7 @@
 #include <QContextMenuEvent>
 #include <QDateEdit>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileSystemModel>
@@ -1999,6 +2000,31 @@ private slots:
                         QCOMPARE ( d->cancelButtonText (), QString ( "取消" ) );
                         auto* input = d->findChild<QLineEdit*> ();
                         QVERIFY ( input && input->isVisible () && input->width () >= 336 );
+                        auto* actions = d->findChild<QDialogButtonBox*> ();
+                        QVERIFY ( actions );
+                        auto* primary = actions->button ( QDialogButtonBox::Ok );
+                        auto* cancel  = actions->button ( QDialogButtonBox::Cancel );
+                        QVERIFY ( primary && cancel && primary->isDefault () );
+                        QVERIFY ( primary->height () >= 32 && primary->size () == cancel->size () );
+                        for ( auto* b : { primary, cancel } )
+                        {
+                            const auto pixels = b->icon ().pixmap ( b->iconSize () ).toImage ();
+                            const auto color  = b->palette ().buttonText ().color ();
+                            int        marks  = 0;
+                            for ( int y = 0; y < pixels.height (); ++y )
+                                for ( int x = 0; x < pixels.width (); ++x )
+                                {
+                                    auto p = pixels.pixelColor ( x, y );
+                                    if ( p.alpha () < 192 )
+                                        continue;
+                                    ++marks;
+                                    QVERIFY ( qAbs ( p.red () - color.red () ) < 4 );
+                                    QVERIFY ( qAbs ( p.green () - color.green () ) < 4 );
+                                    QVERIFY ( qAbs ( p.blue () - color.blue () ) < 4 );
+                                }
+                            QVERIFY ( marks >= 6 );
+                        }
+                        shot ( d, "name-" + key );
                         d->setTextValue ( name );
                         QTest::keyClick ( d, Qt::Key_Return );
                     }

@@ -10,6 +10,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QDragEnterEvent>
 #include <QFileDialog>
 #include <QFileSystemModel>
@@ -135,8 +136,31 @@ bool askName ( QWidget* parent, bool folder, QString& name )
     dialog.setCancelButtonText ( "取消" );
     // QInputDialog recalculates its layout when shown. Size the editor itself.
     if ( auto* input = dialog.findChild<QLineEdit*> () )
-        input->setMinimumWidth ( 336 );
-    compact ( &dialog );
+        input->setMinimumSize ( 336, 34 );
+    auto* bar = dialog.findChild<QDialogButtonBox*> ();
+    if ( bar )
+        bar->button ( QDialogButtonBox::Ok )->setProperty ( "primary", true );
+    dialog.setStyleSheet (
+        QString ( "QPushButton,QLineEdit{border-radius:7px;} QLineEdit{padding:5px 9px;border-color:%1;}"
+                  "QLineEdit:focus{border:1px solid %2;}" )
+            .arg ( colors ().line.name (), colors ().accent.name () )
+    );
+    dialog.layout ()->setContentsMargins ( 18, 14, 18, 16 );
+    dialog.layout ()->setSpacing ( 8 );
+    if ( bar )
+    {
+        bar->setContentsMargins ( 0, 6, 0, 0 );
+        bar->layout ()->setSpacing ( 8 );
+        for ( auto role : { QDialogButtonBox::Ok, QDialogButtonBox::Cancel } )
+        {
+            auto* action = bar->button ( role );
+            auto  mark   = role == QDialogButtonBox::Ok ? Glyph::Check : Glyph::Close;
+            action->setMinimumSize ( 98, 32 );
+            action->setIconSize ( { 18, 18 } );
+            action->ensurePolished ();
+            action->setIcon ( icon ( mark, 18, action->palette ().buttonText ().color () ) );
+        }
+    }
     if ( dialog.exec () != QDialog::Accepted )
         return false;
     name = dialog.textValue ();

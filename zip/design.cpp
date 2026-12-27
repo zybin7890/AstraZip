@@ -122,6 +122,23 @@ public:
             return 0;
         return QProxyStyle::styleHint ( hint, option, widget, data );
     }
+    QIcon standardIcon ( StandardPixmap value, const QStyleOption* option, const QWidget* widget ) const override
+    {
+        switch ( value )
+        {
+        case SP_DialogOkButton:
+        case SP_DialogApplyButton:
+        case SP_DialogYesButton:
+            return az::icon ( Glyph::Check, 18 );
+        case SP_DialogCancelButton:
+        case SP_DialogCloseButton:
+        case SP_DialogNoButton:
+        case SP_DialogAbortButton:
+            return az::icon ( Glyph::Close, 18 );
+        default:
+            return QProxyStyle::standardIcon ( value, option, widget );
+        }
+    }
     int pixelMetric ( PixelMetric metric, const QStyleOption* option, const QWidget* widget ) const override
     {
         // Fusion applies this margin on both sides of an item's icon and before its label.
@@ -438,6 +455,7 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& ink )
         break;
     case Glyph::Close:
     case Glyph::Stop:
+        pen ( 2.6 );
         line ( 7, 7, 25, 25 );
         line ( 7, 25, 25, 7 );
         break;
@@ -577,8 +595,8 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& ink )
         rounded ( 9, 18, 14, 10, 1 );
         break;
     case Glyph::Check:
-        line ( 5, 16, 13, 24 );
-        line ( 13, 24, 27, 8 );
+        pen ( 2.6 );
+        p.drawPolyline ( QPolygonF{ { 5, 16 }, { 12.5, 23.5 }, { 27, 8.5 } } );
         break;
     case Glyph::Pause:
         pen ( 4 );

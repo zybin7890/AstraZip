@@ -68,15 +68,18 @@ class InterfaceTest final : public QObject
     // the real modal and scope its observer to the test owning the captures.
     auto onModal ( auto action )
     {
-        auto timer = std::make_unique<QTimer> ();
+        // A nested operation may process events before the child dialog opens.
+        // The dialog that triggered it must remain untouched while we wait.
+        const QPointer<QWidget> origin = QApplication::activeModalWidget ();
+        auto                    timer  = std::make_unique<QTimer> ();
         connect (
             timer.get (),
             &QTimer::timeout,
             this,
-            [ t = timer.get (), action ]
+            [ t = timer.get (), action, origin ]
             {
                 QPointer<QWidget> w = QApplication::activeModalWidget ();
-                if ( !w || w->objectName () == "jobDialog" || !w->isVisible () || !w->windowHandle ()
+                if ( !w || w == origin || w->objectName () == "jobDialog" || !w->isVisible () || !w->windowHandle ()
                      || !w->windowHandle ()->isExposed () )
                     return;
                 t->stop ();

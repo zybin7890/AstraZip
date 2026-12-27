@@ -346,4 +346,61 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     result.streamedDeflate = streamed;
     return result;
 }
+
+QList<MemberDigest> Engine::memberDigests (
+    const Archive&     archive,
+    const QStringList& selection,
+    const QString&     password
+)
+{
+    if ( selection.isEmpty () )
+        return {};
+    check ();
+    QTemporaryDir scratch;
+    if ( !scratch.isValid () )
+        throw Error{ "无法创建临时目录。", scratch.errorString () };
+
+    const auto names = compactSelection ( selection );
+    const auto root  = scratch.filePath ( "files" );
+    // One extraction for the entire selection, including solid archives. Reuse
+    // normal path, size, free-space and integrity checks before reading any file.
+    Engine worker   = *this;
+    worker.progress = [ this ] ( int percent, const QString& label )
+    {
+        notify ( label, percent < 0 ? -1 : percent / 2 );
+    };
+    worker.extract ( archive, { root, names, Conflict::Skip }, password );
+
+    const auto          indices = selectedItems ( archive, names );
+    QList<MemberDigest> rows;
+    rows.reserve ( indices.size () );
+    int last        = -1;
+    worker.progress = [ & ] ( int percent, const QString& )
+    {
+        const int total = 50 + int ( ( rows.size () * 100LL + percent ) / ( 2 * indices.size () ) );
+        if ( total != last )
+        {
+            notify ( "正在计算校验值", total );
+            last = total;
+        }
+    };
+    for ( int index : indices )
+    {
+        check ();
+        const auto& entry = archive.entries.at ( index );
+        if ( entry.folder )
+            rows.append ( { entry.path + '/', -1, {} } );
+        else
+        {
+            const auto file   = QDir ( root ).filePath ( entry.path );
+            auto       digest = worker.fileDigest ( file, true );
+            digest.crc32      = digest.crc32.toLower ();
+            rows.append (
+                { entry.path, entry.size >= 0 ? entry.size : QFileInfo ( file ).size (), std::move ( digest ) }
+            );
+        }
+    }
+    notify ( "校验和计算完成", 100 );
+    return rows;
+}
 } // namespace az

@@ -1315,6 +1315,65 @@ private slots:
         QCOMPARE ( result.crc32, "352441C2" );
         QCOMPARE ( result.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" );
     }
+    void memberDigests ()
+    {
+        try
+        {
+            const auto local = engine.hash ( f ( other ) );
+            QCOMPARE (
+                local.sha512,
+                QString::fromLatin1 ( QCryptographicHash::hash ( "abc", QCryptographicHash::Sha512 ).toHex () )
+            );
+            const auto archive = engine.open ( engine.create ( pack ( "digests.zip" ) ) );
+            QVERIFY ( engine.memberDigests ( archive, {} ).isEmpty () );
+            const auto one = engine.memberDigests ( archive, { other } );
+            QCOMPARE ( one.size (), 1 );
+            QCOMPARE ( one.front ().path, other );
+            QCOMPARE ( one.front ().size, 3 );
+            QCOMPARE ( one.front ().values.crc32, "352441c2" );
+            QCOMPARE ( one.front ().values.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d" );
+            QCOMPARE ( one.front ().values.sha256, local.sha256 );
+            QCOMPARE ( one.front ().values.md5, "900150983cd24fb0d6963f7d28e17f72" );
+            const auto rows = engine.memberDigests ( archive, { "项目", source, other, other } );
+            QCOMPARE ( rows.size (), archive.entries.size () );
+            QHash<QString, MemberDigest> byPath;
+            for ( const auto& row : rows )
+                byPath.insert ( row.path, row );
+            QCOMPARE ( byPath.size (), rows.size () );
+            QVERIFY ( byPath.contains ( "项目/空目录/" ) );
+            QCOMPARE ( byPath.value ( "项目/空目录/" ).size, -1 );
+            QCOMPARE ( byPath.value ( "项目/空文件" ).values.crc32, "00000000" );
+            QCOMPARE ( byPath.value ( source ).values.sha256, engine.hash ( f ( source ) ).sha256 );
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    engine.memberDigests ( archive, { "../outside" } );
+                }
+            ) );
+
+            Engine cancelled;
+            bool   stop         = false;
+            cancelled.cancelled = [ & ]
+            {
+                return stop;
+            };
+            cancelled.progress = [ & ] ( int value, const QString& )
+            {
+                stop = value > 50;
+            };
+            QVERIFY ( fails (
+                [ & ]
+                {
+                    cancelled.memberDigests ( archive, { "项目" } );
+                },
+                Error::Cancelled
+            ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void conversionAndSplit ()
     {
         try

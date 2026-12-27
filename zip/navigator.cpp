@@ -5,6 +5,7 @@
 #include <QAction>
 #include <QBuffer>
 #include <QCollator>
+#include <QContextMenuEvent>
 #include <QHeaderView>
 #include <QImageReader>
 #include <QItemSelectionModel>
@@ -12,6 +13,7 @@
 #include <QLabel>
 #include <QListView>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
@@ -77,6 +79,33 @@ class FileView final : public Base
 {
     std::function<void ()> send;
 
+    void targetRow ( const QPoint& point )
+    {
+        auto*      selection = this->selectionModel ();
+        const auto hit       = this->indexAt ( point );
+        // A blank area and the synthetic ".." row aren't archive members.
+        if ( !hit.data ( Qt::UserRole ).isValid () )
+        {
+            selection->clearSelection ();
+            return;
+        }
+        const auto row = hit.siblingAtColumn ( 0 );
+        if ( selection->isSelected ( row ) )
+            selection->setCurrentIndex ( row, QItemSelectionModel::NoUpdate );
+        else
+            selection->setCurrentIndex ( row, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows );
+    }
+    void keyboardMenu ()
+    {
+        auto*      viewport = this->viewport ();
+        const auto row      = this->currentIndex ().siblingAtColumn ( 0 );
+        if ( row.isValid () )
+            this->scrollTo ( row );
+        const auto rect  = this->visualRect ( row ).intersected ( viewport->rect () );
+        const auto point = rect.isEmpty () ? QPoint ( 8, 8 ) : rect.bottomLeft () + QPoint ( 12, 1 );
+        emit this->customContextMenuRequested ( point );
+    }
+
 public:
     explicit FileView ( std::function<void ()> start )
         : send ( std::move ( start ) )
@@ -88,6 +117,29 @@ public:
     }
 
 protected:
+    void mousePressEvent ( QMouseEvent* event ) override
+    {
+        if ( event->button () != Qt::RightButton )
+            return Base::mousePressEvent ( event );
+        this->setFocus ( Qt::MouseFocusReason );
+        targetRow ( event->pos () );
+        event->accept ();
+    }
+    void mouseReleaseEvent ( QMouseEvent* event ) override
+    {
+        // Do not let a context click activate files in single-click mode.
+        if ( event->button () != Qt::RightButton )
+            return Base::mouseReleaseEvent ( event );
+        event->accept ();
+    }
+    void contextMenuEvent ( QContextMenuEvent* event ) override
+    {
+        if ( event->reason () == QContextMenuEvent::Keyboard )
+            keyboardMenu ();
+        else
+            emit this->customContextMenuRequested ( event->pos () );
+        event->accept ();
+    }
     void paintEvent ( QPaintEvent* event ) override
     {
         Base::paintEvent ( event );
@@ -117,6 +169,14 @@ protected:
     }
     void keyPressEvent ( QKeyEvent* event ) override
     {
+        if ( event->key () == Qt::Key_Menu
+             || ( event->key () == Qt::Key_F10 && event->modifiers () == Qt::ShiftModifier ) )
+        {
+            event->accept ();
+            if ( !event->isAutoRepeat () )
+                keyboardMenu ();
+            return;
+        }
         const auto before = this->currentIndex ();
         Base::keyPressEvent ( event );
         // On focus Qt gives the first item a cursor without selecting it. A move
@@ -460,7 +520,6 @@ Navigator::Navigator ( Options& settings )
         v->setSelectionMode ( QAbstractItemView::ExtendedSelection );
         v->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
         v->setVerticalScrollMode ( QAbstractItemView::ScrollPerPixel );
-        v->setContextMenuPolicy ( Qt::CustomContextMenu );
         v->setDragEnabled ( true );
         v->setDragDropMode ( QAbstractItemView::DragOnly );
         connect (
@@ -816,12 +875,31 @@ void Navigator::activateRow ( const QModelIndex& idx )
 }
 void Navigator::selectCurrentFolder ()
 {
-    activateRow ( view ()->currentIndex () );
+    auto* selection = view ()->selectionModel ();
+    auto  current   = view ()->currentIndex ();
+    if ( selection->hasSelection () && ( !selection->isSelected ( current ) || !listing->entry ( current.row () ) ) )
+    {
+        // Ctrl+arrows can move the cursor off the selected files. Skip the
+        // synthetic parent when selecting every member in a subfolder.
+        const auto ranges = selection->selection ();
+        for ( const auto& range : ranges )
+        {
+            const int row = listing->entry ( range.top () ) ? range.top () : range.top () + 1;
+            if ( row <= range.bottom () )
+            {
+                current = listing->index ( row, 0 );
+                break;
+            }
+        }
+    }
+    activateRow ( current );
 }
 void Navigator::up ()
 {
-    if ( !dir.isEmpty () )
-        selectPath ( dir );
+    // selectPath changes dir before it looks up the child to focus.
+    const auto previous = dir;
+    if ( !previous.isEmpty () )
+        selectPath ( previous );
 }
 QAbstractItemView* Navigator::view () const
 {

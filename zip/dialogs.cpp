@@ -2,6 +2,7 @@
 
 #include "jobs.h"
 
+#include <QAbstractTableModel>
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
@@ -13,6 +14,7 @@
 #include <QFileDialog>
 #include <QFileSystemModel>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHeaderView>
 #include <QImageReader>
 #include <QInputDialog>
@@ -30,11 +32,13 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QStyledItemDelegate>
+#include <QTableView>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -1455,6 +1459,213 @@ void PreviewDialog::wheelEvent ( QWheelEvent* e )
     scale = std::clamp ( scale * ( e->angleDelta ().y () > 0 ? 1.2 : .833333 ), .02, 12. );
     display ();
     e->accept ();
+}
+
+namespace
+{
+class MemberDigestModel final : public QAbstractTableModel
+{
+    const QStringList   columns{ "路径", "文件大小", "CRC32", "SHA-1", "SHA-256", "MD5" };
+    QList<MemberDigest> rows;
+
+public:
+    explicit MemberDigestModel ( QList<MemberDigest> values, QObject* parent )
+        : QAbstractTableModel ( parent )
+        , rows ( std::move ( values ) )
+    {
+    }
+    int rowCount ( const QModelIndex& parent = {} ) const override
+    {
+        return parent.isValid () ? 0 : int ( rows.size () );
+    }
+    int columnCount ( const QModelIndex& parent = {} ) const override
+    {
+        return parent.isValid () ? 0 : int ( columns.size () );
+    }
+    QVariant headerData ( int col, Qt::Orientation orientation, int role ) const override
+    {
+        if ( orientation == Qt::Horizontal && role == Qt::DisplayRole )
+            return columns.value ( col );
+        return {};
+    }
+    QVariant data ( const QModelIndex& item, int role ) const override
+    {
+        if ( !item.isValid () || ( role != Qt::DisplayRole && role != Qt::ToolTipRole ) )
+            return {};
+        const auto& row = rows.at ( item.row () );
+        if ( item.column () == 0 )
+            return native ( row.path );
+        if ( row.size < 0 )
+            return QStringLiteral ( "-" );
+        switch ( item.column () )
+        {
+        case 1:
+            return row.size;
+        case 2:
+            return row.values.crc32;
+        case 3:
+            return row.values.sha1;
+        case 4:
+            return row.values.sha256;
+        case 5:
+            return row.values.md5;
+        }
+        return {};
+    }
+};
+} // namespace
+
+void showMemberDigests (
+    QWidget*           parent,
+    Options&           prefs,
+    const Archive&     archive,
+    const QStringList& paths,
+    QString&           password
+)
+{
+    if ( paths.isEmpty () )
+        return;
+    auto                secret = password;
+    QList<MemberDigest> rows;
+    if ( !runJob (
+             parent,
+             prefs,
+             "校验和信息",
+             [ & ] ( Engine& engine )
+             {
+                 rows = engine.memberDigests ( archive, paths, secret );
+             },
+             &secret,
+             archive.nativeZip
+         ) )
+        return;
+    password = std::move ( secret );
+    QDialog dialog ( parent );
+    dialog.setObjectName ( "memberDigestDialog" );
+    dialog.setWindowTitle ( "校验和信息" );
+    dialog.setWindowFlag ( Qt::WindowMinMaxButtonsHint );
+    dialog.resize ( 850, 510 );
+    auto* layout = new QVBoxLayout ( &dialog );
+    layout->setContentsMargins ( 12, 12, 12, 12 );
+    layout->setSpacing ( 8 );
+
+    auto* table = new QTableView ( &dialog );
+    auto* proxy = new QSortFilterProxyModel ( table );
+    proxy->setSourceModel ( new MemberDigestModel ( std::move ( rows ), proxy ) );
+    proxy->setFilterCaseSensitivity ( Qt::CaseInsensitive );
+    proxy->setFilterKeyColumn ( -1 );
+    proxy->setSortCaseSensitivity ( Qt::CaseInsensitive );
+    proxy->sort ( 0 );
+    table->setModel ( proxy );
+    table->setObjectName ( "memberDigests" );
+    table->setStyleSheet ( "QTableView::item {padding-left:2px;} QHeaderView::section {padding:1px 4px;}" );
+    table->setShowGrid ( false );
+    table->setWordWrap ( false );
+    table->setSelectionBehavior ( QAbstractItemView::SelectRows );
+    table->setSelectionMode ( QAbstractItemView::SingleSelection );
+    table->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
+    table->setVerticalScrollMode ( QAbstractItemView::ScrollPerPixel );
+    table->horizontalHeader ()->setDefaultAlignment ( Qt::AlignLeft | Qt::AlignVCenter );
+    table->horizontalHeader ()->setDefaultSectionSize ( 100 );
+    table->setColumnWidth ( 0, 280 );
+    table->verticalHeader ()->hide ();
+    table->verticalHeader ()->setMinimumSectionSize ( 18 );
+    table->verticalHeader ()->setDefaultSectionSize ( 19 );
+    table->setContextMenuPolicy ( Qt::ActionsContextMenu );
+    auto* copy = table->addAction (
+        "复制当前单元格",
+        QKeySequence::Copy,
+        table,
+        [ table ]
+        {
+            if ( table->currentIndex ().isValid () )
+                QApplication::clipboard ()->setText ( table->currentIndex ().data ().toString () );
+        }
+    );
+    copy->setShortcutContext ( Qt::WidgetShortcut );
+
+    auto* options = new QGroupBox ( "选项" );
+    auto* fields  = new QHBoxLayout ( options );
+    fields->setContentsMargins ( 5, 3, 5, 3 );
+    for ( int i = 1; i < proxy->columnCount (); ++i )
+    {
+        auto* field = new QCheckBox ( proxy->headerData ( i, Qt::Horizontal ).toString () );
+        field->setChecked ( i != 1 );
+        table->setColumnHidden ( i, !field->isChecked () );
+        QObject::connect (
+            field,
+            &QCheckBox::toggled,
+            table,
+            [ table, i ] ( bool checked )
+            {
+                table->setColumnHidden ( i, !checked );
+            }
+        );
+        fields->addWidget ( field, i == 1 ? 3 : 2 );
+    }
+    auto* find = new QLineEdit;
+    find->setObjectName ( "digestFind" );
+    find->setPlaceholderText ( "搜索路径或校验值" );
+    find->setClearButtonEnabled ( true );
+    auto* search = find->addAction ( icon ( Glyph::Find, 16 ), QLineEdit::LeadingPosition );
+    search->setShortcut ( QKeySequence::Find );
+    search->setToolTip ( "搜索路径或校验值" );
+    fields->addSpacing ( 32 );
+    fields->addWidget ( find, 3 );
+    layout->addWidget ( options );
+    auto* progress = new QProgressBar;
+    progress->setTextVisible ( false );
+    progress->setValue ( 100 );
+    progress->setFixedHeight ( 22 );
+    layout->addWidget ( progress );
+    layout->addWidget ( table, 1 );
+
+    auto* bottom = new QHBoxLayout;
+    auto* open   = button ( "打开" );
+    auto* status = new QLabel ( "操作已完成。" );
+    auto* done   = button ( "确定", true );
+    open->setMinimumWidth ( 88 );
+    done->setMinimumWidth ( 88 );
+    done->setDefault ( true );
+    bottom->addWidget ( open );
+    bottom->addWidget ( status, 1 );
+    bottom->addWidget ( done );
+    layout->addLayout ( bottom );
+    QObject::connect (
+        open,
+        &QPushButton::clicked,
+        &dialog,
+        [ & ]
+        {
+            showDigest ( &dialog, prefs, {} );
+        }
+    );
+    QObject::connect ( done, &QPushButton::clicked, &dialog, &QDialog::accept );
+    QObject::connect (
+        search,
+        &QAction::triggered,
+        find,
+        [ find ]
+        {
+            find->setFocus ();
+            find->selectAll ();
+        }
+    );
+    QObject::connect (
+        find,
+        &QLineEdit::textChanged,
+        proxy,
+        [ proxy, status ] ( const QString& text )
+        {
+            proxy->setFilterFixedString ( text );
+            status->setText (
+                text.isEmpty () ? QStringLiteral ( "操作已完成。" )
+                                : QString ( "找到 %1 项" ).arg ( proxy->rowCount () )
+            );
+        }
+    );
+    find->setFocus ();
+    dialog.exec ();
 }
 
 void showDigest ( QWidget* parent, Options& prefs, QString file )

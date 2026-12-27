@@ -1242,11 +1242,16 @@ void Engine::edit ( const Archive& a, const Edit& op, const std::function<void (
 
 Digest Engine::hash ( const QString& file )
 {
+    return fileDigest ( file, false );
+}
+Digest Engine::fileDigest ( const QString& file, bool member )
+{
     QFile input ( file );
     if ( !input.open ( QIODevice::ReadOnly ) )
         throw Error{ "无法读取文件。", input.errorString () };
-    QCryptographicHash sha256 ( QCryptographicHash::Sha256 ), sha512 ( QCryptographicHash::Sha512 ),
-        md5 ( QCryptographicHash::Md5 );
+    // Keep the local file/CLI SHA-512 result. The member list displays SHA-1 instead.
+    QCryptographicHash sha256 ( QCryptographicHash::Sha256 ),
+        extra ( member ? QCryptographicHash::Sha1 : QCryptographicHash::Sha512 ), md5 ( QCryptographicHash::Md5 );
     quint32      crc = 0;
     QByteArray   bytes ( 1024 * 1024, Qt::Uninitialized );
     const qint64 size  = std::max ( qint64 ( 1 ), input.size () );
@@ -1260,7 +1265,7 @@ Digest Engine::hash ( const QString& file )
         auto buf = QByteArrayView ( bytes.data (), n );
         crc      = libdeflate_crc32 ( crc, buf.data (), size_t ( n ) );
         sha256.addData ( buf );
-        sha512.addData ( buf );
+        extra.addData ( buf );
         md5.addData ( buf );
         const int percent = int ( input.pos () * 100.0 / size );
         if ( percent != shown )
@@ -1272,8 +1277,9 @@ Digest Engine::hash ( const QString& file )
     return {
         QString::asprintf ( "%08X", unsigned ( crc ) ),
         QString::fromLatin1 ( sha256.result ().toHex () ),
-        QString::fromLatin1 ( sha512.result ().toHex () ),
-        QString::fromLatin1 ( md5.result ().toHex () )
+        member ? QString{} : QString::fromLatin1 ( extra.result ().toHex () ),
+        QString::fromLatin1 ( md5.result ().toHex () ),
+        member ? QString::fromLatin1 ( extra.result ().toHex () ) : QString{}
     };
 }
 

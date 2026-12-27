@@ -9,6 +9,7 @@
 #include <QCalendarWidget>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDateEdit>
 #include <QDesktopServices>
 #include <QFile>
@@ -20,6 +21,7 @@
 #include <QHoverEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
@@ -993,6 +995,215 @@ private slots:
         QTest::keyClick ( session.focusWidget (), Qt::Key_F6 );
         QTRY_VERIFY ( table->isVisible () );
         QCOMPARE ( session.focusWidget (), static_cast<QWidget*> ( table ) );
+    }
+    void archiveContextMenu ()
+    {
+        const auto file   = temp.filePath ( "Context.zip" );
+        const auto prefs  = temp.filePath ( "context.ini" );
+        const auto folder = temp.filePath ( "01 Files" );
+        const auto empty  = temp.filePath ( "02 Empty" );
+        const auto note   = temp.filePath ( "03 Note.txt" );
+        const auto second = temp.filePath ( "04 Second.txt" );
+        QVERIFY ( QDir ().mkpath ( folder ) && QDir ().mkpath ( empty ) );
+        auto write = [] ( QString path, QByteArray text )
+        {
+            QFile output ( path );
+            return output.open ( QIODevice::WriteOnly ) && output.write ( text ) == text.size ();
+        };
+        QVERIFY ( write ( folder + "/body.txt", "Inside folder\n" ) );
+        QVERIFY ( write ( note, "Plain text fixture only\n" ) );
+        QVERIFY ( write ( second, "More plain text\n" ) );
+        try
+        {
+            Pack child;
+            child.path   = temp.filePath ( "05 Child.zip" );
+            child.inputs = { fixture };
+            Pack plan;
+            plan.path   = file;
+            plan.inputs = { folder, empty, note, second, Engine ().create ( child ) };
+            Engine ().create ( plan );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        Options options ( prefs );
+        options.set ( "oneClick", true );
+        QVERIFY ( options.sync () );
+        Window session ( prefs );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        session.launch ( { "--browse", file } );
+        auto* nav   = session.findChild<Navigator*> ();
+        auto* table = session.findChild<QTableView*> ( "fileTable" );
+        auto* icons = session.findChild<QListView*> ( "fileIcons" );
+        QVERIFY ( nav && table && icons && table->isVisible () );
+        QCOMPARE ( nav->rowCount (), 5 );
+
+        QList<bool> enabled;
+        int         mode = -1;
+        QStringList captions;
+        auto        menu = [ & ] ( QAbstractItemView* view, int row, int action, const QString& shotName = {} )
+        {
+            mode = -1;
+            enabled.clear ();
+            captions.clear ();
+            QTimer watch;
+            connect (
+                &watch,
+                &QTimer::timeout,
+                &session,
+                [ & ]
+                {
+                    auto* popup = qobject_cast<QMenu*> ( QApplication::activePopupWidget () );
+                    if ( !popup || !popup->isVisible () )
+                        return;
+                    watch.stop ();
+                    const auto actions = popup->actions ();
+                    for ( auto* item : actions )
+                    {
+                        if ( item->isChecked () )
+                            mode = int ( enabled.size () ) - 20;
+                        enabled.append ( item->isEnabled () );
+                        captions.append ( item->text () );
+                    }
+                    if ( !shotName.isEmpty () )
+                    {
+                        shot ( &session, shotName + "-selection" );
+                        shot ( popup, shotName );
+                    }
+                    if ( action >= 0 && action < actions.size () && actions.at ( action )->isEnabled () )
+                        QTest::mouseClick (
+                            popup,
+                            Qt::LeftButton,
+                            {},
+                            popup->actionGeometry ( actions.at ( action ) ).center ()
+                        );
+                    if ( popup->isVisible () )
+                        popup->close ();
+                }
+            );
+            watch.start ( 5 );
+            if ( row == -2 )
+                QTest::keyClick ( view, Qt::Key_F10, Qt::ShiftModifier );
+            else if ( row == -3 )
+                QTest::keyClick ( view, Qt::Key_Menu );
+            else
+            {
+                auto*      viewport = view->viewport ();
+                const auto point    = row < 0 ? QPoint ( 30, viewport->height () - 8 )
+                                              : view->visualRect ( view->model ()->index ( row, 0 ) ).center ();
+                QTest::mouseClick ( viewport, Qt::RightButton, {}, point );
+                if ( watch.isActive () )
+                {
+                    // QTest's synthetic mouse events do not go through the native window procedure.
+                    QContextMenuEvent context ( QContextMenuEvent::Mouse, point, viewport->mapToGlobal ( point ) );
+                    QApplication::sendEvent ( viewport, &context );
+                }
+            }
+            return enabled.size () == 24;
+        };
+        QVERIFY ( menu ( table, 2, -1, "context-file" ) );
+        QCOMPARE ( nav->selection (), QStringList{ "03 Note.txt" } );
+        QCOMPARE ( mode, 0 );
+        QCOMPARE ( captions.at ( 0 ), QString ( "解压全部文件...\tCtrl+E" ) );
+        QCOMPARE ( captions.at ( 3 ), QString ( "校验和信息..." ) );
+        QCOMPARE ( captions.at ( 6 ), QString ( "编辑\tF3" ) );
+        QVERIFY ( enabled.at ( 6 ) && enabled.at ( 7 ) && !enabled.at ( 13 ) );
+        const auto fileMenu = captions;
+        bool       opened   = false;
+        auto       editor   = onModal (
+            [ & ]
+            {
+                auto* widget = modal ( "previewDialog" );
+                QVERIFY ( widget );
+                auto* text = widget->findChild<QPlainTextEdit*> ( "previewText" );
+                QVERIFY ( text && !text->isReadOnly () && text->toPlainText ().contains ( "Plain text fixture only" ) );
+                opened = true;
+                shot ( widget, "context-edit" );
+            }
+        );
+        QVERIFY ( menu ( table, -3, 6 ) );
+        QVERIFY ( opened );
+        QVERIFY ( menu ( table, -2, 12 ) ); // Shift+F10, Select All
+        QCOMPARE ( nav->selection ().size (), 5 );
+        QVERIFY ( menu ( table, 2, -1, "context-group" ) );
+        QCOMPARE ( table->currentIndex ().row (), 2 );
+        QCOMPARE ( nav->selection ().size (), 5 );
+        QCOMPARE ( captions, fileMenu );
+        QVERIFY (
+            enabled.at ( 1 ) && enabled.at ( 5 ) && enabled.at ( 10 ) && !enabled.at ( 6 ) && !enabled.at ( 7 )
+            && !enabled.at ( 11 )
+        );
+        bool digest = false;
+        auto dialog = onModal (
+            [ & ]
+            {
+                auto* widget = modal ( "memberDigestDialog" );
+                QVERIFY ( widget );
+                auto* results = widget->findChild<QTableView*> ( "memberDigests" );
+                auto* search  = widget->findChild<QLineEdit*> ( "digestFind" );
+                QVERIFY ( results && search );
+                auto* model = results->model ();
+                QCOMPARE ( model->rowCount (), 6 );
+                QCOMPARE (
+                    model->index ( 1, 0 ).data ().toString (),
+                    QDir::toNativeSeparators ( "01 Files/body.txt" )
+                );
+                QCOMPARE ( model->index ( 2, 3 ).data ().toString (), QString ( "-" ) );
+                QCOMPARE ( model->index ( 3, 2 ).data ().toString (), QString ( "7c359b57" ) );
+                QCOMPARE ( model->index ( 3, 4 ).data ().toString ().size (), 64 );
+                QVERIFY ( results->isColumnHidden ( 1 ) );
+                shot ( widget, "context-digests" );
+                for ( auto* field : widget->findChildren<QCheckBox*> () )
+                    if ( field->text () == "文件大小" )
+                        field->click ();
+                QVERIFY ( !results->isColumnHidden ( 1 ) );
+                results->setFocus ();
+                QTest::keyClick ( results, Qt::Key_F, Qt::ControlModifier );
+                QTRY_COMPARE ( widget->focusWidget (), static_cast<QWidget*> ( search ) );
+                QTest::keyClicks ( search, "7C359B57" );
+                QCOMPARE ( model->rowCount (), 1 );
+                QCOMPARE ( model->index ( 0, 0 ).data ().toString (), QString ( "03 Note.txt" ) );
+                QCOMPARE ( model->index ( 0, 1 ).data ().toLongLong (), 24 );
+                search->setText ( "body" );
+                QCOMPARE ( model->rowCount (), 1 );
+                QCOMPARE ( model->index ( 0, 2 ).data ().toString (), QString ( "cf009b7f" ) );
+                digest = true;
+            }
+        );
+        QVERIFY ( menu ( table, -3, 3 ) );
+        QVERIFY ( digest );
+        QVERIFY ( menu ( table, -1, -1, "context-blank" ) );
+        QVERIFY ( nav->selection ().isEmpty () );
+        QCOMPARE ( table->currentIndex ().row (), 2 );
+        QCOMPARE ( captions, fileMenu );
+        for ( int i : { 1, 3, 5, 6, 7, 10, 11, 13, 16, 18 } )
+            QVERIFY ( !enabled.at ( i ) );
+        QVERIFY ( menu ( table, -3, -1 ) );
+        QVERIFY ( nav->selection ().isEmpty () && !enabled.at ( 5 ) );
+        QVERIFY ( menu ( table, 0, 5, "context-folder" ) );
+        QCOMPARE ( nav->directory (), QString ( "01 Files" ) );
+        QVERIFY ( menu ( table, 0, 13, "context-parent" ) );
+        QVERIFY ( enabled.at ( 13 ) && !enabled.at ( 5 ) && !enabled.at ( 10 ) );
+        QVERIFY ( nav->directory ().isEmpty () );
+        QCOMPARE ( nav->selection (), QStringList{ "01 Files" } );
+        QVERIFY ( menu ( table, 4, 7 ) );
+        QVERIFY ( !session.current ().path.isEmpty () && session.current ().path != file );
+        QVERIFY ( menu ( table, -3, 13 ) );
+        QVERIFY ( enabled.at ( 13 ) && !enabled.at ( 9 ) && !enabled.at ( 14 ) );
+        QCOMPARE ( session.current ().path, file );
+        QVERIFY ( menu ( table, 2, 21 ) );
+        for ( int i : { 1, 2, 3 } )
+        {
+            QTRY_VERIFY ( icons->isVisible () );
+            QTRY_VERIFY ( icons->visualRect ( icons->model ()->index ( 3, 0 ) ).isValid () );
+            QVERIFY ( menu ( icons, 3, i == 3 ? 20 : 21 + i ) );
+            QCOMPARE ( mode, i );
+            QCOMPARE ( nav->selection (), QStringList{ "04 Second.txt" } );
+        }
+        QVERIFY ( table->isVisible () );
     }
     void keyboardBoundaries ()
     {

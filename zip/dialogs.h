@@ -130,6 +130,13 @@ FindResult findEntries (
     const std::function<void ( QWidget*, const Entry& )>& preview
 );
 void showDigest ( QWidget* parent, Options& prefs, QString file );
+void showMemberDigests (
+    QWidget*           parent,
+    Options&           prefs,
+    const Archive&     archive,
+    const QStringList& paths,
+    QString&           password
+);
 void showInfo ( QWidget* parent, const QString& title, const QString& content );
 void showGuide ( QWidget* parent );
 void showSummary (

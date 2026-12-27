@@ -26,16 +26,19 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QScreen>
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QStyleOptionMenuItem>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -44,6 +47,60 @@ namespace az
 {
 namespace
 {
+// Keep QMenu's keyboard navigation, hit testing and platform popup behaviour.
+// Qt's stylesheet style left-aligns the shortcut column. Lay out the full
+// labels as usual, then paint the hints against the trailing edge.
+class ArchiveMenu final : public QMenu
+{
+    const QIcon tick     = az::icon ( Glyph::Check, 14 );
+    bool        painting = false;
+    void        initStyleOption ( QStyleOptionMenuItem* option, const QAction* action ) const override
+    {
+        QMenu::initStyleOption ( option, action );
+        if ( painting )
+        {
+            const auto tab = option->text.indexOf ( '\t' );
+            if ( tab >= 0 )
+                option->text.truncate ( tab );
+            option->checked = false;
+        }
+    }
+    void paintEvent ( QPaintEvent* event ) override
+    {
+        {
+            QScopedValueRollback guard ( painting, true );
+            QMenu::paintEvent ( event );
+        }
+        QPainter p ( this );
+        for ( auto* action : actions () )
+        {
+            const auto area = actionGeometry ( action );
+            if ( !area.isValid () || action->isSeparator () )
+                continue;
+            if ( action->isChecked () )
+                tick.paint ( &p, area.left () + 5, area.center ().y () - 7, 14, 14 );
+            QStyleOptionMenuItem item;
+            QMenu::initStyleOption ( &item, action );
+            const auto tab = item.text.indexOf ( '\t' );
+            if ( tab < 0 )
+                continue;
+            p.setFont ( item.font );
+            p.setPen (
+                action->isEnabled () ? colors ().text : palette ().color ( QPalette::Disabled, QPalette::Text )
+            );
+            p.drawText ( area.adjusted ( 0, 0, -17, 0 ), Qt::AlignRight | Qt::AlignVCenter, item.text.mid ( tab + 1 ) );
+        }
+    }
+
+public:
+    explicit ArchiveMenu ( QWidget* parent )
+        : QMenu ( parent )
+    {
+        setObjectName ( "archiveContextMenu" );
+        setStyleSheet ( "QMenu {padding:1px 5px;} QMenu::item {padding:4px 42px 4px 17px; border-radius:5px;}" );
+    }
+};
+
 QString native ( const QString& path )
 {
     return QDir::toNativeSeparators ( path );
@@ -419,7 +476,7 @@ void Window::buildUi ()
         {
             const auto list = nav->selection ();
             if ( list.size () == 1 )
-                activate ( list.first (), false, true );
+                activate ( list.first (), OpenMode::External );
         }
     );
     command (
@@ -854,16 +911,7 @@ void Window::shortcuts ()
     {
         connect ( new QShortcut ( shortcut, this ), &QShortcut::activated, this, fn );
     };
-    key (
-        Qt::Key_Backspace,
-        [ this ]
-        {
-            if ( ready () && nav->directory ().isEmpty () && !back.isEmpty () )
-                closeArchive ();
-            else if ( ready () )
-                nav->up ();
-        }
-    );
+    key ( Qt::Key_Backspace, &Window::goUp );
     for ( auto k : { Qt::Key_Return, Qt::Key_Enter } )
         key (
             k,
@@ -966,7 +1014,7 @@ void Window::updateState ()
     commands[ "rename" ]->setEnabled ( edit && one );
     commands[ "remove" ]->setEnabled ( edit && !selected.isEmpty () );
     commands[ "commentEdit" ]->setEnabled ( edit && archive.format == "zip" );
-    commands[ "preview" ]->setEnabled ( file );
+    commands[ "preview" ]->setEnabled ( one );
     commands[ "external" ]->setEnabled ( file && canOpenExternally ( selected.front () ) );
     commands[ "copy" ]->setEnabled ( !selected.isEmpty () && prefs.enabled ( "clipboard", true ) );
     commands[ "copyNames" ]->setEnabled ( !selected.isEmpty () );
@@ -1265,24 +1313,29 @@ bool Window::openFile ( const QString& path, int codepage, QString secret, QStri
     start ( false );
     return true;
 }
+void Window::goUp ()
+{
+    if ( !ready () )
+        return;
+    if ( nav->directory ().isEmpty () && !back.isEmpty () )
+        closeArchive ();
+    else
+        nav->up ();
+}
 void Window::fileMenu ( QPoint pt )
 {
-    QMenu      menu ( this );
-    const auto names = nav->selection ();
-    if ( names.size () == 1 )
+    if ( !ready () )
+        return;
+    ArchiveMenu menu ( this );
+    const auto  names    = nav->selection ();
+    const bool  selected = !names.isEmpty ();
+    // Keep the menu stable across files, folders, multi-select and blank space.
+    // Reuse the command state without registering a second keyboard shortcut.
+    auto command = [ & ] ( const QString& key, const QString& title )
     {
-        menu.addAction (
-            "打开\tEnter",
-            this,
-            [ this, names ]
-            {
-                activate ( names.first () );
-            }
-        );
-        menu.addAction ( commands[ "external" ] );
-        menu.addAction ( commands[ "preview" ] );
-        menu.addSeparator ();
-    }
+        auto* action = commands.value ( key );
+        menu.addAction ( title, action, &QAction::trigger )->setEnabled ( action->isEnabled () );
+    };
     menu.addAction (
         "解压全部文件...\tCtrl+E",
         this,
@@ -1291,23 +1344,48 @@ void Window::fileMenu ( QPoint pt )
             extractDialog ( {}, true );
         }
     );
-    if ( !names.isEmpty () )
-        menu.addAction (
-            "解压选定的文件...",
+    menu.addAction (
+            "解压选定的文件",
             this,
             [ this, names ]
             {
                 extractDialog ( names );
             }
-        );
-    menu.addAction ( commands[ "smart" ] );
-    menu.addAction ( commands[ "here" ] );
+    )->setEnabled ( selected );
+    command ( "here", "解压全部文件到此处" );
+    menu.addAction (
+            "校验和信息...",
+            this,
+            [ this, names ]
+            {
+                showMemberDigests ( this, prefs, archive, names, password );
+            }
+    )->setEnabled ( selected );
     menu.addSeparator ();
-    for ( auto* key : { "folder", "add", "remove", "rename", "select" } )
-        menu.addAction ( commands[ key ] );
+    menu.addAction ( "打开\tEnter", nav, &Navigator::selectCurrentFolder )->setEnabled ( selected );
+    command ( "preview", "编辑\tF3" );
+    menu.addAction (
+            "使用 AstraZip 打开(&B)",
+            this,
+            [ this, names ]
+            {
+                activate ( names.first (), OpenMode::Internal );
+            }
+    )->setEnabled ( names.size () == 1 );
     menu.addSeparator ();
-    for ( auto* key : { "copy", "paste", "copyNames" } )
-        menu.addAction ( commands[ key ] );
+    command ( "add", "添加文件\tIns" );
+    command ( "remove", "删除文件\tDel" );
+    command ( "rename", "重命名文件" );
+    menu.addAction ( commands[ "select" ] );
+    menu.addAction ( "转到上一级文件夹\tBackspace", this, &Window::goUp )
+        ->setEnabled ( !nav->directory ().isEmpty () || !back.isEmpty () );
+    command ( "folder", "新建文件夹" );
+    menu.addSeparator ();
+    menu.addAction ( commands[ "copy" ] );
+    menu.addAction ( commands[ "paste" ] );
+    command ( "copyNames", "将完整路径复制到剪贴板中" );
+    menu.addSeparator ();
+    menu.addActions ( displayMenu->actions () );
     menu.exec ( pt );
 }
 
@@ -1705,8 +1783,10 @@ QStringList Window::materialize ( const QStringList& paths )
     scratch.append ( temp );
     return result;
 }
-void Window::activate ( const QString& path, bool edit, bool external )
+void Window::activate ( const QString& path, OpenMode mode )
 {
+    const bool edit     = mode == OpenMode::Edit;
+    const bool external = mode == OpenMode::External;
     if ( !archive.index.contains ( path ) )
         return;
     const auto entry = archive.entry ( path );
@@ -1728,7 +1808,7 @@ void Window::activate ( const QString& path, bool edit, bool external )
         editDocument ( entry );
         return;
     }
-    if ( external || ( !edit && viewer ) )
+    if ( external || ( mode == OpenMode::Normal && viewer ) )
     {
         if ( !canOpenExternally ( path ) )
         {
@@ -1796,7 +1876,7 @@ void Window::previewSelection ()
 {
     const auto names = nav->selection ();
     if ( names.size () == 1 )
-        activate ( names.first (), true );
+        activate ( names.first (), OpenMode::Edit );
 }
 void Window::copyFiles ( bool drag )
 {

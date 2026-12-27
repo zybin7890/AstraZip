@@ -63,9 +63,17 @@ class Window final : public QMainWindow
         QString        dir      = {},
         bool           nested   = false
     );
-    void        runArchiveCommand ( QString mode );
-    void        fileMenu ( QPoint point );
-    void        activate ( const QString& path, bool edit = false, bool external = false );
+    void runArchiveCommand ( QString mode );
+    void fileMenu ( QPoint point );
+    void goUp ();
+    enum class OpenMode
+    {
+        Normal,
+        Edit,
+        External,
+        Internal
+    };
+    void        activate ( const QString& path, OpenMode mode = OpenMode::Normal );
     void        editDocument ( const Entry& entry );
     void        showSettings ( int page = 0 );
     void        customize ();

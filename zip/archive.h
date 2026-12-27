@@ -134,7 +134,13 @@ struct RepairReport
 };
 struct Digest
 {
-    QString crc32, sha256, sha512, md5;
+    QString crc32, sha256, sha512, md5, sha1;
+};
+struct MemberDigest
+{
+    QString path;
+    qint64  size = -1; // directories
+    Digest  values;
 };
 
 bool        validPath ( const QString& path );
@@ -165,12 +171,18 @@ public:
         const Edit&                                   change,
         const std::function<void ( const Archive& )>& beforeCommit = {}
     );
-    Digest                  hash ( const QString& file );
+    Digest              hash ( const QString& file );
+    QList<MemberDigest> memberDigests (
+        const Archive&     archive,
+        const QStringList& selection,
+        const QString&     password = {}
+    );
     RepairReport            repair ( const QString& source, const QString& destination );
     QString                 scan ( const Archive& archive, const QString& password = {} );
     static constexpr qint64 previewLimit = 32 * 1024 * 1024;
 
 private:
+    Digest      fileDigest ( const QString& file, bool member );
     void        check () const;
     void        notify ( QString message, int percent = -1 );
     QByteArray  command ( QStringList args, const QString& password = {}, const QString& cwd = {}, qint64 limit = 0 );

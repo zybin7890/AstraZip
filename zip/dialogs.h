@@ -21,6 +21,7 @@ class QStackedWidget;
 namespace az
 {
 QStringList getInputs ( QWidget* parent );
+bool        askName ( QWidget* parent, bool folder, QString& name );
 QStringList codePageNames ();
 QList<int>  codePages ();
 

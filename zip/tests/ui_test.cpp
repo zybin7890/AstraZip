@@ -1995,8 +1995,10 @@ private slots:
                     {
                         auto* d = qobject_cast<QInputDialog*> ( QApplication::activeModalWidget () );
                         QVERIFY ( d );
+                        QCOMPARE ( d->okButtonText (), key == "folder" ? QString ( "新建" ) : QString ( "重命名" ) );
+                        QCOMPARE ( d->cancelButtonText (), QString ( "取消" ) );
                         d->setTextValue ( name );
-                        d->accept ();
+                        QTest::keyClick ( d, Qt::Key_Return );
                     }
                 );
                 act ( key )->trigger ();

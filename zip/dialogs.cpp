@@ -124,6 +124,23 @@ QStringList getInputs ( QWidget* parent )
     return {};
 }
 
+bool askName ( QWidget* parent, bool folder, QString& name )
+{
+    QInputDialog dialog ( parent );
+    dialog.setWindowTitle ( folder ? "新建文件夹" : "重命名文件" );
+    dialog.setWindowFlag ( Qt::WindowContextHelpButtonHint, false );
+    dialog.setLabelText ( folder ? "文件夹名称" : "名称" );
+    dialog.setTextValue ( name );
+    dialog.setOkButtonText ( folder ? "新建" : "重命名" );
+    dialog.setCancelButtonText ( "取消" );
+    dialog.setMinimumWidth ( 360 );
+    compact ( &dialog );
+    if ( dialog.exec () != QDialog::Accepted )
+        return false;
+    name = dialog.textValue ();
+    return true;
+}
+
 QStringList codePageNames ()
 {
     return {
@@ -1107,10 +1124,8 @@ ExtractDialog::ExtractDialog (
         this,
         [ this ]
         {
-            bool ok = false;
-            auto name =
-                QInputDialog::getText ( this, "新建文件夹", "文件夹名称", QLineEdit::Normal, archive.stem (), &ok );
-            if ( !ok || name.isEmpty () )
+            auto name = archive.stem ();
+            if ( !askName ( this, true, name ) || name.isEmpty () )
                 return;
             if ( !validPath ( name ) || name.contains ( '/' ) )
             {

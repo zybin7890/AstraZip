@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QHoverEvent>
 #include <QKeyEvent>
+#include <QLibraryInfo>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
@@ -22,6 +23,7 @@
 #include <QStyle>
 #include <QStyleFactory>
 #include <QStyleOption>
+#include <QTranslator>
 #include <QWindow>
 #ifdef Q_OS_WIN
 // clang-format off
@@ -789,6 +791,19 @@ void SpinBox::paintEvent ( QPaintEvent* event )
 }
 void installStyle ()
 {
+    auto* language = new QTranslator ( qApp );
+    for (
+        const auto& path :
+        { QCoreApplication::applicationDirPath () + "/translations",
+            QLibraryInfo::path ( QLibraryInfo::TranslationsPath ) }
+    )
+    {
+        if ( language->load ( "qtbase_zh_CN", path ) )
+        {
+            qApp->installTranslator ( language );
+            break;
+        }
+    }
     qApp->setStyle ( new FluentStyle );
 #ifdef Q_OS_WIN
     qApp->setFont ( QFont ( "Microsoft YaHei UI", 9 ) );

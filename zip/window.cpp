@@ -19,7 +19,6 @@
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -1566,10 +1565,8 @@ void Window::rename ( bool folder )
         return;
     const auto base    = folder ? nav->directory () : archive.entry ( selected.first () ).parent ();
     const auto initial = folder ? QString ( "新建文件夹" ) : archive.entry ( selected.first () ).name ();
-    bool       ok      = false;
-    auto       name =
-        QInputDialog::getText ( this, folder ? "新建文件夹" : "重命名文件", "名称", QLineEdit::Normal, initial, &ok );
-    if ( !ok || ( !folder && name == initial ) )
+    auto       name    = initial;
+    if ( !askName ( this, folder, name ) || ( !folder && name == initial ) )
         return;
     if ( !validPath ( name ) || name.contains ( '/' ) )
     {

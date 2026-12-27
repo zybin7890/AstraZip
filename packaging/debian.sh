@@ -110,7 +110,7 @@ Architecture: $arch
 Maintainer: AstraZip contributors
 Installed-Size: $size
 Depends: $deps, 7zip, qt6-qpa-plugins
-Recommends: fonts-noto-cjk, qt6-image-formats-plugins, qt6-wayland
+Recommends: fonts-noto-cjk, qt6-image-formats-plugins, qt6-translations-l10n, qt6-wayland
 Suggests: clamav, 7zip-rar
 Description: AstraZip desktop archive manager
  Browse, preview, create, test and extract compressed files using a Qt

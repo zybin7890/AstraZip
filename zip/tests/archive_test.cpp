@@ -2,12 +2,14 @@
 #include "zipx_fixture.h"
 #include "zipx_parts.h"
 
+#include <atomic>
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDirIterator>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRandomGenerator>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QTest>
@@ -970,7 +972,9 @@ private slots:
         external.forceExternal = true;
         try
         {
-            auto a = external.open ( f ( "roundtrip.zip" ) );
+            QString encoder;
+            auto a = external.open ( external.create ( pack ( "forced.zip" ), &encoder ) );
+            QCOMPARE ( encoder, QString ( "7z" ) );
             QVERIFY ( !a.nativeZip );
             QCOMPARE ( external.extract ( a, { f ( "forced" ), { source } } ).written, 1 );
             QCOMPARE ( bytes ( f ( "forced/" + source ) ), data );
@@ -1849,6 +1853,56 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void solidLzma2Blocks ()
+    {
+        try
+        {
+            // The first file ends inside a block. The next spans that boundary,
+            // a whole incompressible block and a short, compressible tail.
+            constexpr int MiB = 1024 * 1024;
+            const QByteArray first ( 5 * MiB - 127, 'A' );
+            QByteArray second ( 4 * MiB + 227, 'B' );
+            QRandomGenerator random ( 20261228 );
+            for ( int i = MiB; i < 3 * MiB + 256; ++i )
+                second[ i ] = char ( random.generate () );
+            auto p    = pack ( "solid-blocks.7z" );
+            p.inputs  = { f ( "block-a.bin" ), f ( "block-b.bin" ) };
+            p.method  = "LZMA2:c=2m";
+            p.level   = 3;
+            p.threads = 2;
+            write ( p.inputs[ 0 ], first );
+            write ( p.inputs[ 1 ], second );
+            const auto a = engine.open ( engine.create ( p ) );
+            QVERIFY ( a.solid && a.method.startsWith ( "LZMA2" ) );
+            engine.test ( a );
+            const auto out   = f ( "restored-blocks" );
+            const auto stats = engine.extract ( a, { out, {} } );
+            QCOMPARE ( stats.written, 2 );
+            // Single-core hosts and builds without the optional decoder can use 7-Zip directly.
+            QVERIFY ( stats.lzma2Blocks == 0 || stats.lzma2Blocks >= 2 );
+            QCOMPARE ( bytes ( out + "/block-a.bin" ), first );
+            QCOMPARE ( bytes ( out + "/block-b.bin" ), second );
+
+            // Flip literal data in a stored LZMA2 chunk, leaving both headers,
+            // all block lengths and the original per-file CRCs intact.
+            auto packed       = bytes ( a.path );
+            const auto marker = packed.indexOf ( second.mid ( 2 * MiB, 64 ) );
+            QVERIFY ( marker >= 32 );
+            packed[ marker ] = char ( uchar ( packed[ marker ] ) ^ 1 );
+            write ( f ( "bad-block.7z" ), packed );
+            const auto broken = engine.open ( f ( "bad-block.7z" ) );
+            QVERIFY ( fails ( [ & ] { engine.test ( broken ); } ) );
+            const auto dest = f ( "blocks-rollback" );
+            write ( dest + "/block-a.bin", "existing" );
+            QVERIFY ( fails ( [ & ] { engine.extract ( broken, { dest, {}, Conflict::Replace } ); } ) );
+            QCOMPARE ( bytes ( dest + "/block-a.bin" ), QByteArray ( "existing" ) );
+            QVERIFY ( !QFileInfo::exists ( dest + "/block-b.bin" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void mixedSizeZip ()
     {
         try
@@ -1906,15 +1960,17 @@ private slots:
         {
             Engine low;
             low.memoryMiB     = 1;
-            const auto source = f ( "stream.bin" );
+            const auto large  = f ( "stream.bin" );
             auto       raw    = QByteArray ( "按块解压 ABC3214 xyz " ).repeated ( 180000 );
-            write ( source, raw );
+            write ( large, raw );
             for ( int level : { 0, 3 } )
             {
                 auto p   = pack ( QString ( "stream-%1.zip" ).arg ( level ) );
-                p.inputs = { source };
+                p.inputs = { large, input };
                 p.level  = level;
-                auto a   = low.open ( engine.create ( p ) );
+                QString encoder;
+                auto a = low.open ( engine.create ( p, &encoder ) );
+                QCOMPARE ( encoder, QString ( "astrazip" ) );
                 QVERIFY ( a.nativeZip );
                 QCOMPARE ( a.entry ( "stream.bin" ).deflated, level != 0 );
                 QCOMPARE ( low.test ( a ), level ? 1 : 0 );
@@ -1922,6 +1978,20 @@ private slots:
                 auto       stats = low.extract ( a, { out, {} } );
                 QCOMPARE ( stats.streamedDeflate, level ? 1 : 0 );
                 QCOMPARE ( bytes ( out + "/stream.bin" ), raw );
+                // Verify the concatenated Deflate blocks and the neighbouring
+                // Store, UTF-8 and empty entries with an independent decoder.
+                Engine external;
+                external.forceExternal = true;
+                const auto original    = external.open ( p.path );
+                const auto cross       = out + "-7z";
+                QVERIFY ( !original.nativeZip );
+                QCOMPARE ( external.extract ( original, { cross, {} } ).written, 4 );
+                QCOMPARE ( bytes ( cross + "/stream.bin" ), raw );
+                QCOMPARE ( bytes ( cross + '/' + source ), data );
+                QCOMPARE ( bytes ( cross + '/' + other ), QByteArray ( "abc" ) );
+                QVERIFY ( QFileInfo ( cross + "/项目/空目录" ).isDir () );
+                const QFileInfo empty ( cross + "/项目/空文件" );
+                QVERIFY ( empty.isFile () && !empty.size () );
                 // A CRC mismatch must prevent a partly written file being published.
                 auto corrupt = a;
                 corrupt.entries[ corrupt.index.value ( "stream.bin" ) ].dataCrc ^= 1;
@@ -1932,7 +2002,7 @@ private slots:
                     }
                 ) );
                 QVERIFY ( !QFileInfo::exists ( out + "-crc" ) );
-                bool stop    = false;
+                std::atomic_bool stop{ false };
                 low.progress = [ & ] ( int value, const QString& path )
                 {
                     if ( path == "stream.bin" && value > 0 && value < 100 )
@@ -1940,7 +2010,7 @@ private slots:
                 };
                 low.cancelled = [ & ]
                 {
-                    return stop;
+                    return stop.load ();
                 };
                 QVERIFY ( fails (
                     [ & ]

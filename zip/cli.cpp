@@ -156,8 +156,9 @@ int commandLine ( const QStringList& args )
             for ( const auto& fmt : packFormats () )
                 if ( fmt.size () > pack.format.size () && pack.path.endsWith ( "." + fmt, Qt::CaseInsensitive ) )
                     pack.format = fmt;
-            out[ "path" ]   = engine.create ( pack );
-            out[ "engine" ] = pack.format == "zpaq" ? "libzpaq" : "7z";
+            QString codec;
+            out[ "path" ]   = engine.create ( pack, &codec );
+            out[ "engine" ] = codec;
         }
         else if ( op == "--repair-to" && rest.size () == 2 )
         {
@@ -211,6 +212,11 @@ int commandLine ( const QStringList& args )
                 options.selection = rest;
                 const auto info   = engine.extract ( a, options, password );
                 reportStreams ( info.streamedDeflate, info.written + info.skipped );
+                if ( info.lzma2Blocks )
+                {
+                    out[ "engine" ] = "7z-sdk";
+                    out[ "lzma2Blocks" ] = info.lzma2Blocks;
+                }
                 out[ "files" ]   = info.written;
                 out[ "skipped" ] = info.skipped;
                 out[ "renamed" ] = info.renamed;
@@ -223,7 +229,15 @@ int commandLine ( const QStringList& args )
                 }
             }
             else if ( op == "--test" )
-                reportStreams ( engine.test ( a, password ), a.files );
+            {
+                int blocks = 0;
+                reportStreams ( engine.test ( a, password, &blocks ), a.files );
+                if ( blocks )
+                {
+                    out[ "engine" ] = "7z-sdk";
+                    out[ "lzma2Blocks" ] = blocks;
+                }
+            }
             else
             {
                 QJsonArray entries;

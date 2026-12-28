@@ -10,6 +10,7 @@
 #include <mutex>
 #include <QFile>
 #include <QSet>
+#include <QStringDecoder>
 #include <QThread>
 #include <QTimeZone>
 #include <thread>
@@ -17,6 +18,7 @@
 #include <zlib.h>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <io.h>
 #endif
 
 namespace az::detail
@@ -52,14 +54,14 @@ QString winName ( const QString& path )
         name = name.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + name.mid ( 2 ) : "\\\\?\\" + name;
     return name;
 }
-void stamp ( HANDLE f, const Entry& item )
+bool stamp ( HANDLE f, const Entry& item )
 {
     if ( !item.modifiedMs )
-        return;
+        return true;
     ULARGE_INTEGER ft;
     ft.QuadPart = ( quint64 ( item.modifiedMs ) + 11644473600000ULL ) * 10000ULL;
     FILETIME time{ ft.LowPart, ft.HighPart };
-    SetFileTime ( f, nullptr, nullptr, &time );
+    return SetFileTime ( f, nullptr, nullptr, &time );
 }
 
 // Large entries can be decoded directly into the temporary destination,
@@ -141,6 +143,15 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
     QFile      out ( path );
     if ( !verify && !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
+#ifdef Q_OS_WIN
+    if ( !verify && item.size >= 64 * chunk )
+    {
+        FILE_ALLOCATION_INFO hint{};
+        hint.AllocationSize.QuadPart = item.size;
+        SetFileInformationByHandle ( reinterpret_cast<HANDLE> ( _get_osfhandle ( out.handle () ) ),
+                                     FileAllocationInfo, &hint, sizeof ( hint ) );
+    }
+#endif
     qint64  left  = item.size;
     quint32 crc   = 0;
     auto    write = [ & ] ( const uchar* src, qint64 n )
@@ -231,6 +242,8 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
         throw Error{ "写入文件失败。", path };
 }
 
+} // namespace
+
 void writeData ( const QString& path, const void* p, const Entry& item )
 {
 #ifdef Q_OS_WIN
@@ -248,7 +261,7 @@ void writeData ( const QString& path, const void* p, const Entry& item )
         throw Error{ "无法创建文件", path + "  (Win32 " + QString::number ( GetLastError () ) + ")" };
     DWORD bytes = 0;
     bool  ok    = !item.size || ( WriteFile ( f, p, DWORD ( item.size ), &bytes, nullptr ) && bytes == item.size );
-    stamp ( f, item );
+    ok = stamp ( f, item ) && ok;
     ok = CloseHandle ( f ) && ok;
     if ( !ok )
         throw Error{ "写入文件失败，请检查可用空间。", path };
@@ -267,7 +280,6 @@ void writeData ( const QString& path, const void* p, const Entry& item )
         throw Error{ "写入文件失败", path };
 #endif
 }
-} // namespace
 
 bool readZip ( Archive& a, const Engine& engine )
 {
@@ -325,7 +337,8 @@ bool readZip ( Archive& a, const Engine& engine )
         if ( !name.isValidUtf8 () )
             return false;
         Entry e;
-        e.path   = QString::fromUtf8 ( name ).replace ( '\\', '/' );
+        e.path = QStringDecoder ( QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom )( name );
+        e.path.replace ( '\\', '/' );
         e.folder = e.path.endsWith ( '/' ) || ( r.attributes & 16 ) || ( r.attributes >> 28 ) == 4;
         e.link   = ( r.attributes >> 28 ) == 10 || ( r.attributes & 0x400 );
         if ( e.folder && e.path.endsWith ( '/' ) )
@@ -386,14 +399,6 @@ bool readZip ( Archive& a, const Engine& engine )
     for ( size_t i = 1; i < ranges.size (); ++i )
         if ( ranges[ i ].first < ranges[ i - 1 ].second )
             throw Error{ "ZIP 条目数据重叠，无法安全解压。" };
-#ifdef Q_OS_LINUX
-    // Retain the faster system decoder for a single large file on Debian.
-    // Standalone and memory-limited runs still have the native stream path.
-    if ( items.size () == 1 && items.front ().size > 256 * chunk && !items.front ().link
-         && validPath ( items.front ().path ) && !engine.threads && qint64 ( engine.memoryMiB ) * chunk >= workerMemory
-         && !Engine::executable ().isEmpty () )
-        return false;
-#endif
     a.entries   = std::move ( items );
     a.format    = "zip";
     a.nativeZip = true;
@@ -518,14 +523,29 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     // buffer for one member when the staged file can be written in chunks.
     const auto memberLimit = std::min ( memory, ( verify ? 64 : 192 ) * chunk );
 #else
-    const auto memberLimit = verify ? std::min ( memory, 64 * chunk ) : memory;
+    auto memberLimit = verify ? std::min ( memory, 64 * chunk ) : memory;
+#ifdef Q_OS_WIN
+    // File-backed pages are reclaimable. Limit the direct view to a single
+    // large output on machines with ample physical memory and default settings.
+    if ( !verify && jobs == 1 && memory == workerMemory && sizeof ( void* ) == 8 )
+    {
+        const auto& only = a.entries.at ( indices.first () );
+        if ( only.deflated && only.size > memory && only.size <= 1536 * chunk )
+        {
+            MEMORYSTATUSEX status{};
+            status.dwLength = sizeof ( status );
+            if ( GlobalMemoryStatusEx ( &status ) && status.ullAvailPhys >= quint64 ( only.size ) * 4 )
+                memberLimit = only.size;
+        }
+    }
+#endif
 #endif
     auto needed = [ & ] ( int i )
     {
         const auto& e = a.entries.at ( i );
         if ( e.size > memberLimit )
             return chunk;
-        return e.deflated ? std::max<qint64> ( 1, e.size ) : qint64 ( 0 );
+        return e.deflated ? std::clamp<qint64> ( e.size, 1, memory ) : qint64 ( 0 );
     };
     qint64 bytes = 0, largest = 1;
     int    streamed = 0;
@@ -674,7 +694,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     std::atomic_bool     failed{ false };
     std::mutex           lock;
     std::exception_ptr   failure;
-    int                  previous = -1;
+    std::atomic<int>     previous{ -1 };
     auto                 advance  = [ & ] ( quint64 add, const QString& name )
     {
         if ( !engine.progress )
@@ -683,6 +703,8 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
         const auto total   = quint64 ( bytes ) + quint64 ( files.size () );
         const int  percent =
             current == total ? 100 : std::min ( 99, int ( 100.0 * double ( current ) / double ( total ) ) );
+        if ( percent <= previous.load ( std::memory_order_relaxed ) )
+            return;
         std::lock_guard guard ( lock );
         if ( percent > previous )
         {

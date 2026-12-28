@@ -1,0 +1,778 @@
+#include "zip_writer.h"
+#include "archive.h"
+
+#include <algorithm>
+#include <exception>
+#include <limits>
+#include <libdeflate.h>
+#include <QDir>
+#include <QFile>
+#include <QScopeGuard>
+#include <QSemaphore>
+#include <QSet>
+#include <QStringDecoder>
+#include <QThread>
+#include <QThreadPool>
+#include <QtEndian>
+#include <vector>
+#include <zlib.h>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#else
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace az::detail
+{
+namespace
+{
+constexpr int MiB = 1024 * 1024;
+constexpr int dictionaryBytes = 32768;
+
+QString decodeName ( QByteArrayView bytes )
+{
+    // UTF-8 file names have no signature. A leading U+FEFF is file data.
+    return QStringDecoder ( QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom )( bytes );
+}
+
+void checkpoint ( const Engine& engine )
+{
+    if ( engine.cancelled && engine.cancelled () )
+        throw Error{ "已取消", {}, Error::Cancelled };
+}
+
+struct Member
+{
+    QString path;
+    QByteArray name;
+    quint64 size = 0, modified = 0, accessed = 0, created = 0;
+    quint32 attributes = 0, dosTime = 0;
+    bool directory = false;
+#ifndef Q_OS_WIN
+    dev_t device{};
+    ino_t inode{};
+    timespec changed{};
+#endif
+    quint64 start = 0, packed = 0;
+    quint32 crc = 0;
+    bool deflate = false, wide = false;
+};
+
+#ifdef Q_OS_WIN
+QString native ( const QString& path )
+{
+    auto name = QDir::toNativeSeparators ( path );
+    if ( !name.startsWith ( "\\\\?\\" ) )
+        name = name.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + name.mid ( 2 ) : "\\\\?\\" + name;
+    return name;
+}
+quint64 ticks ( FILETIME value )
+{
+    return quint64 ( value.dwHighDateTime ) << 32 | value.dwLowDateTime;
+}
+template <typename Info>
+void identify ( Member& m, const Info& info )
+{
+    m.attributes = info.dwFileAttributes;
+    if ( m.attributes & ( FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE ) )
+        throw Error{ "源文件夹含有链接或特殊项目。", m.path };
+    m.directory = m.attributes & FILE_ATTRIBUTE_DIRECTORY;
+    if ( !m.directory )
+        m.size = quint64 ( info.nFileSizeHigh ) << 32 | info.nFileSizeLow;
+    m.modified = ticks ( info.ftLastWriteTime );
+    m.accessed = ticks ( info.ftLastAccessTime );
+    m.created = ticks ( info.ftCreationTime );
+    FILETIME local{};
+    WORD date = 0, time = 0;
+    if ( FileTimeToLocalFileTime ( &info.ftLastWriteTime, &local ) && FileTimeToDosDateTime ( &local, &date, &time ) )
+        m.dosTime = quint32 ( date ) << 16 | time;
+}
+#else
+quint64 ticks ( const timespec& ts )
+{
+    return 116444736000000000ULL + quint64 ( ts.tv_sec ) * 10000000 + ts.tv_nsec / 100;
+}
+void identify ( Member& m )
+{
+    struct stat st{};
+    if ( lstat ( QFile::encodeName ( m.path ).constData (), &st ) || ( !S_ISDIR ( st.st_mode ) && !S_ISREG ( st.st_mode ) ) )
+        throw Error{ "无法读取源文件或目录，或项目是链接。", m.path };
+    m.directory = S_ISDIR ( st.st_mode );
+    m.size = m.directory ? 0 : st.st_size;
+    m.device = st.st_dev;
+    m.inode = st.st_ino;
+    m.changed = st.st_ctim;
+    m.attributes = quint32 ( st.st_mode ) << 16 | ( m.directory ? 0x10 : 0x20 );
+    if ( !( st.st_mode & ( S_IWUSR | S_IWGRP | S_IWOTH ) ) )
+        m.attributes |= 1;
+    m.modified = ticks ( st.st_mtim );
+    m.accessed = ticks ( st.st_atim );
+    const auto dt = QDateTime::fromSecsSinceEpoch ( st.st_mtim.tv_sec );
+    const auto date = dt.date ();
+    const auto time = dt.time ();
+    if ( dt.isValid () && date.year () >= 1980 && date.year () <= 2107 )
+        m.dosTime = quint32 ( ( date.year () - 1980 ) << 9 | date.month () << 5 | date.day () ) << 16 |
+                    quint32 ( time.hour () << 11 | time.minute () << 5 | time.second () / 2 );
+}
+#endif
+
+// Complete the walk before creating any output. Keep the Win32 enumeration
+// records, including 100 ns timestamps, instead of stat'ing every child again.
+bool collect ( std::vector<Member>& list, const QStringList& inputs, const Engine& engine )
+{
+    QSet<QString> names;
+    std::vector<size_t> pending;
+    auto append = [&] ( Member m, const QString& relative ) {
+        checkpoint ( engine );
+        if ( !relative.isValidUtf16 () || !validPath ( relative ) )
+            throw Error{ "文件名不适合跨平台压缩。", relative };
+        m.name = relative.toUtf8 ();
+        if ( m.directory )
+            m.name += '/';
+        if ( !m.dosTime || m.name.size () > UINT16_MAX || m.size > quint64 ( INT64_MAX ) )
+            return false;
+#ifdef Q_OS_WIN
+        if ( m.attributes & FILE_ATTRIBUTE_ENCRYPTED )
+            return false;
+#endif
+        const auto key = relative.normalized ( QString::NormalizationForm_C ).toCaseFolded ();
+        if ( names.contains ( key ) )
+            throw Error{ "要打包的项目重名，请先改名。", relative };
+        names.insert ( key );
+        if ( m.directory )
+            pending.push_back ( list.size () );
+        list.push_back ( std::move ( m ) );
+        return true;
+    };
+    for ( const auto& path : inputs )
+    {
+        Member m;
+        m.path = path;
+#ifdef Q_OS_WIN
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        const auto file = native ( path );
+        if ( !GetFileAttributesExW ( reinterpret_cast<LPCWSTR> ( file.utf16 () ), GetFileExInfoStandard, &info ) )
+            throw Error{ "无法读取源文件属性。", path };
+        identify ( m, info );
+#else
+        identify ( m );
+#endif
+        if ( !append ( std::move ( m ), QFileInfo ( path ).fileName () ) )
+            return false;
+    }
+    while ( !pending.empty () )
+    {
+        const auto index = pending.back ();
+        pending.pop_back ();
+        const QString base = list[index].path + '/';
+        const QString prefix = decodeName ( list[index].name );
+#ifdef Q_OS_WIN
+        const auto pattern = native ( base + '*' );
+        WIN32_FIND_DATAW record{};
+        HANDLE h = FindFirstFileExW ( reinterpret_cast<LPCWSTR> ( pattern.utf16 () ), FindExInfoBasic, &record,
+                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH );
+        if ( h == INVALID_HANDLE_VALUE && GetLastError () == ERROR_INVALID_PARAMETER )
+            h = FindFirstFileW ( reinterpret_cast<LPCWSTR> ( pattern.utf16 () ), &record );
+        if ( h == INVALID_HANDLE_VALUE )
+        {
+            if ( GetLastError () == ERROR_FILE_NOT_FOUND )
+                continue;
+            throw Error{ "无法读取源目录。", base };
+        }
+        const auto cleanup = qScopeGuard ( [h] { FindClose ( h ); } );
+        do
+        {
+            const auto name = QString::fromWCharArray ( record.cFileName );
+            if ( name == "." || name == ".." )
+                continue;
+            Member m;
+            m.path = base + name;
+            identify ( m, record );
+            if ( !append ( std::move ( m ), prefix + name ) )
+                return false;
+        } while ( FindNextFileW ( h, &record ) );
+        if ( GetLastError () != ERROR_NO_MORE_FILES )
+            throw Error{ "未完整读取源目录。", base };
+#else
+        const int fd = ::open ( QFile::encodeName ( list[index].path ).constData (), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+        if ( fd < 0 )
+            throw Error{ "无法读取源目录。", base };
+        DIR* dir = fdopendir ( fd );
+        if ( !dir )
+        {
+            ::close ( fd );
+            throw Error{ "无法读取源目录。", base };
+        }
+        const auto cleanup = qScopeGuard ( [dir] { closedir ( dir ); } );
+        for ( ;; )
+        {
+            errno = 0;
+            auto* item = readdir ( dir );
+            if ( !item )
+            {
+                if ( errno )
+                    throw Error{ "未完整读取源目录。", base };
+                break;
+            }
+            const auto name = decodeName ( static_cast<const char*> ( item->d_name ) );
+            if ( name == "." || name == ".." )
+                continue;
+            if ( QFile::encodeName ( name ) != item->d_name )
+                throw Error{ "源文件名无法无损转换为 UTF-8。", base };
+            Member m;
+            m.path = base + name;
+            identify ( m );
+            if ( !append ( std::move ( m ), prefix + name ) )
+                return false;
+        }
+#endif
+    }
+    return !list.empty ();
+}
+
+// A QByteArray resize may round up to the next power of two, even when a
+// block already occupies 2 MiB. Bound each reusable allocation in the ring.
+void resizeBuffer ( QByteArray& data, qsizetype amount )
+{
+    constexpr qsizetype unit = 16 * 1024;
+    if ( amount > data.capacity () && amount >= unit )
+        data.reserve ( ( amount + unit - 1 ) / unit * unit );
+    data.resize ( amount );
+}
+
+class Input
+{
+    const Member& item;
+#ifdef Q_OS_WIN
+    HANDLE file;
+#else
+    int file;
+#endif
+public:
+    explicit Input ( const Member& m ) : item ( m )
+    {
+#ifdef Q_OS_WIN
+        const auto path = native ( m.path );
+        file = CreateFileW ( reinterpret_cast<LPCWSTR> ( path.utf16 () ), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr );
+        if ( file == INVALID_HANDLE_VALUE )
+            throw Error{ "无法读取源文件。", m.path };
+#else
+        file = ::open ( QFile::encodeName ( m.path ).constData (), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK );
+        if ( file < 0 )
+            throw Error{ "无法读取源文件。", m.path };
+#endif
+    }
+    Input ( const Input& ) = delete;
+    ~Input ()
+    {
+#ifdef Q_OS_WIN
+        CloseHandle ( file );
+#else
+        ::close ( file );
+#endif
+    }
+    void check () const
+    {
+#ifdef Q_OS_WIN
+        BY_HANDLE_FILE_INFORMATION info{};
+        if ( !GetFileInformationByHandle ( file, &info ) ||
+             ( info.dwFileAttributes & ( FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY ) ) ||
+             ( quint64 ( info.nFileSizeHigh ) << 32 | info.nFileSizeLow ) != item.size ||
+             ticks ( info.ftLastWriteTime ) != item.modified || ticks ( info.ftCreationTime ) != item.created )
+#else
+        struct stat info{};
+        if ( fstat ( file, &info ) || !S_ISREG ( info.st_mode ) || quint64 ( info.st_size ) != item.size ||
+             info.st_dev != item.device || info.st_ino != item.inode ||
+             info.st_ctim.tv_sec != item.changed.tv_sec || info.st_ctim.tv_nsec != item.changed.tv_nsec ||
+             ticks ( info.st_mtim ) != item.modified )
+#endif
+            throw Error{ "源文件已更改，已停止压缩。", item.path };
+    }
+    void read ( QByteArray& data, int amount ) const
+    {
+        resizeBuffer ( data, amount );
+        if ( !amount )
+            return;
+#ifdef Q_OS_WIN
+        DWORD got = 0;
+        if ( !ReadFile ( file, data.data (), DWORD ( amount ), &got, nullptr ) || got != DWORD ( amount ) )
+            throw Error{ "无法完整读取源文件。", item.path };
+#else
+        for ( int at = 0; at < amount; )
+        {
+            const auto n = ::read ( file, data.data () + at, size_t ( amount - at ) );
+            if ( n < 0 && errno == EINTR )
+                continue;
+            if ( n <= 0 )
+                throw Error{ "无法完整读取源文件。", item.path };
+            at += int ( n );
+        }
+#endif
+    }
+    void finish () const
+    {
+#ifndef Q_OS_WIN
+        // Win32 denies simultaneous writers for the lifetime of the handle.
+        check ();
+#endif
+    }
+};
+
+class Bytes : public QByteArray
+{
+    template<typename T>
+    void le ( T value )
+    {
+        const auto word = qToLittleEndian ( value );
+        append ( reinterpret_cast<const char*> ( &word ), sizeof ( word ) );
+    }
+public:
+    void u16 ( quint16 value ) { le ( value ); }
+    void u32 ( quint32 value ) { le ( value ); }
+    void u64 ( quint64 value ) { le ( value ); }
+};
+
+#ifdef Q_OS_WIN
+constexpr quint16 madeBy = 63; // Windows / FAT attributes
+#else
+constexpr quint16 madeBy = (3 << 8) | 63; // Unix mode occupies the high word
+#endif
+
+// ZIP64 values are present in the order of their corresponding sentinel fields.
+// Local headers always reserve both sizes or neither; the offset is central only.
+void header ( Bytes& data, const Member& item, bool central, bool ntfs )
+{
+    const bool offset = central && item.start >= UINT32_MAX;
+    const int wideBytes = (item.wide ? 16 : 0) + (offset ? 8 : 0);
+    const bool times = central && ntfs;
+    data.resize ( 0 );
+    data.u32 ( central ? 0x02014b50u : 0x04034b50u );
+    if ( central )
+        data.u16 ( madeBy );
+    data.u16 ( item.wide || item.start >= UINT32_MAX ? 45 : 20 );
+    data.u16 ( 0x0800 ); // UTF-8, sizes and CRC are in the local header
+    data.u16 ( item.deflate ? 8 : 0 );
+    data.u32 ( item.dosTime );
+    data.u32 ( item.crc );
+    data.u32 ( item.wide ? UINT32_MAX : quint32 ( item.packed ) );
+    data.u32 ( item.wide ? UINT32_MAX : quint32 ( item.size ) );
+    data.u16 ( quint16 ( item.name.size () ) );
+    data.u16 ( ( wideBytes ? 4 + wideBytes : 0 ) + ( times ? 36 : 0 ) );
+    if ( central )
+    {
+        data.u16 ( 0 ); // comment length
+        data.u16 ( 0 ); // disk
+        data.u16 ( 0 ); // internal attributes
+        data.u32 ( item.attributes );
+        data.u32 ( offset ? UINT32_MAX : quint32 ( item.start ) );
+    }
+    data += item.name;
+    if ( wideBytes )
+    {
+        data.u16 ( 1 );
+        data.u16 ( wideBytes );
+        if ( item.wide )
+        {
+            data.u64 ( item.size );
+            data.u64 ( item.packed );
+        }
+        if ( offset )
+            data.u64 ( item.start );
+    }
+    if ( times )
+    {
+        data.u16 ( 10 );
+        data.u16 ( 32 );
+        data.u32 ( 0 );
+        data.u16 ( 1 );
+        data.u16 ( 24 );
+        data.u64 ( item.modified );
+        data.u64 ( item.accessed );
+        data.u64 ( item.created );
+    }
+}
+
+void endRecords ( Bytes& data, quint64 count, quint64 begin, quint64 end, bool wide )
+{
+    data.resize ( 0 );
+    const quint64 length = end - begin;
+    if ( wide || count >= UINT16_MAX || begin >= UINT32_MAX || length >= UINT32_MAX )
+    {
+        data.u32 ( 0x06064b50u );
+        data.u64 ( 44 );
+        data.u16 ( madeBy );
+        data.u16 ( 45 );
+        data.u32 ( 0 );
+        data.u32 ( 0 );
+        data.u64 ( count );
+        data.u64 ( count );
+        data.u64 ( length );
+        data.u64 ( begin );
+        data.u32 ( 0x07064b50u );
+        data.u32 ( 0 );
+        data.u64 ( end );
+        data.u32 ( 1 );
+    }
+    data.u32 ( 0x06054b50u );
+    data.u32 ( 0 );
+    data.u16 ( quint16 ( std::min<quint64> ( count, UINT16_MAX ) ) );
+    data.u16 ( quint16 ( std::min<quint64> ( count, UINT16_MAX ) ) );
+    data.u32 ( quint32 ( std::min<quint64> ( length, UINT32_MAX ) ) );
+    data.u32 ( quint32 ( std::min<quint64> ( begin, UINT32_MAX ) ) );
+    data.u16 ( 0 );
+}
+
+// One raw stream per worker, reset between independent files or blocks. A
+// nonfinal block ends on a byte boundary without BFINAL. Its last 32 KiB
+// becomes the next worker's dictionary, not extra bytes in the ZIP member.
+class Encoder
+{
+    z_stream stream{};
+    int level = 0;
+public:
+    ~Encoder ()
+    {
+        if ( stream.state )
+            deflateEnd ( &stream );
+    }
+    void run ( int requested, const QByteArray& input, const QByteArray& dictionary, bool last, QByteArray& output )
+    {
+        if ( level != requested )
+        {
+            if ( stream.state )
+                deflateEnd ( &stream );
+            stream = {};
+            level = 0;
+            if ( deflateInit2 ( &stream, requested, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY ) != Z_OK )
+                throw Error{ "无法初始化 Deflate 编码器。" };
+            level = requested;
+        }
+        else if ( deflateReset ( &stream ) != Z_OK )
+            throw Error{ "无法重置 Deflate 编码器。" };
+        if ( !dictionary.isEmpty () &&
+             deflateSetDictionary ( &stream, reinterpret_cast<const Bytef*> ( dictionary.constData () ), uInt ( dictionary.size () ) ) != Z_OK )
+            throw Error{ "无法设置 Deflate 字典。" };
+        resizeBuffer ( output, deflateBound ( &stream, uLong ( input.size () ) ) + 32 );
+        stream.next_in = reinterpret_cast<Bytef*> ( const_cast<char*> ( input.constData () ) );
+        stream.avail_in = uInt ( input.size () );
+        stream.next_out = reinterpret_cast<Bytef*> ( output.data () );
+        stream.avail_out = uInt ( output.size () );
+        const auto status = deflate ( &stream, last ? Z_FINISH : Z_SYNC_FLUSH );
+        if ( status != ( last ? Z_STREAM_END : Z_OK ) || stream.avail_in || !stream.avail_out )
+            throw Error{ "Deflate 编码未完整结束。" };
+        output.resize ( output.size () - stream.avail_out );
+    }
+};
+
+// Independent entries need no continuation dictionary. Reuse one libdeflate
+// compressor per thread; automatic mode can store the file when it won't fit
+// in a buffer one byte smaller than its input.
+class WholeEncoder
+{
+    std::unique_ptr<libdeflate_compressor, decltype ( &libdeflate_free_compressor )>
+        codec{ nullptr, libdeflate_free_compressor };
+    int level = 0;
+public:
+    bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic )
+    {
+        if ( automatic && input.size () <= 2 )
+            return false;
+        if ( level != requested )
+        {
+            codec.reset ( libdeflate_alloc_compressor ( requested ) );
+            if ( !codec )
+            {
+                level = 0;
+                throw Error{ "无法初始化 Deflate 编码器。" };
+            }
+            level = requested;
+        }
+        const auto size = size_t ( input.size () );
+        const auto bound = automatic ? size - 1 : libdeflate_deflate_compress_bound ( codec.get (), size );
+        resizeBuffer ( output, qsizetype ( bound ) );
+        const auto used = libdeflate_deflate_compress ( codec.get (), input.constData (), size, output.data (), bound );
+        if ( !used && !automatic )
+            throw Error{ "Deflate 编码未完整结束。" };
+        output.resize ( qsizetype ( used ) );
+        return used != 0;
+    }
+};
+
+struct Job
+{
+    Member* item = nullptr;
+    bool first = true, last = true, deflated = false;
+    quint32 crc = 0;
+    QByteArray input, dictionary, output;
+    QSemaphore ready;
+    std::exception_ptr error;
+
+    void process ( int level, bool automatic, bool whole )
+    {
+        try
+        {
+            if ( first && last )
+            {
+                if ( item->directory )
+                    input.resize ( 0 );
+                else
+                {
+                    Input file ( *item );
+                    file.check ();
+                    file.read ( input, int ( item->size ) );
+                    file.finish ();
+                }
+            }
+            crc = libdeflate_crc32 ( 0, input.constData (), size_t ( input.size () ) );
+            deflated = level > 0 && !item->directory && ( !automatic || !input.isEmpty () );
+            if ( deflated && first && last && whole )
+            {
+                thread_local WholeEncoder encoder;
+                deflated = encoder.run ( level, input, output, automatic );
+            }
+            else if ( deflated )
+            {
+                thread_local Encoder encoder;
+                encoder.run ( level, input, dictionary, last, output );
+                if ( automatic && first && last && output.size () >= input.size () )
+                    deflated = false;
+            }
+        }
+        catch ( ... )
+        {
+            error = std::current_exception ();
+        }
+        ready.release ();
+    }
+};
+
+// Only the caller writes the archive. Blocks finish out of order but leave the
+// fixed-size ring in submission order. Small members need no header seeks.
+class Writer
+{
+    QFile& archive;
+    const Engine& engine;
+    const Pack& settings;
+    const int level;
+    int threads, block, capacity, head = 0, queued = 0;
+    bool wide = false, whole = false;
+    quint64 total, done = 0;
+    int percent = -1;
+    Bytes record;
+    std::unique_ptr<Job[]> ring;
+    QThreadPool pool;
+
+    void write ( const QByteArray& data )
+    {
+        if ( !data.isEmpty () && archive.write ( data ) != data.size () )
+            throw Error{ "写入 ZIP 失败。", archive.errorString () };
+    }
+    void seek ( qint64 position )
+    {
+        if ( !archive.seek ( position ) )
+            throw Error{ "无法更新 ZIP 文件头。", archive.errorString () };
+    }
+    void receive ()
+    {
+        auto& job = ring[head];
+        job.ready.acquire ();
+        if ( job.error )
+            std::rethrow_exception ( job.error );
+        checkpoint ( engine );
+        auto& item = *job.item;
+        const auto& data = job.deflated ? job.output : job.input;
+        if ( job.first )
+        {
+            item.crc = job.crc;
+            item.deflate = job.deflated;
+            item.start = quint64 ( archive.pos () );
+            item.packed = quint64 ( data.size () );
+            header ( record, item, false, false );
+            write ( record );
+        }
+        else
+        {
+            item.crc = quint32 ( crc32_combine ( item.crc, job.crc, z_off_t ( job.input.size () ) ) );
+            item.packed += quint64 ( data.size () );
+        }
+        write ( data );
+        if ( job.last && !job.first )
+        {
+            if ( !item.wide && item.packed >= UINT32_MAX )
+                throw Error{ "ZIP 文件长度超出预留范围。", item.path };
+            const auto end = archive.pos ();
+            seek ( qint64 ( item.start ) );
+            header ( record, item, false, false );
+            write ( record );
+            seek ( end );
+        }
+        head = ( head + 1 ) % capacity;
+        --queued;
+        if ( engine.progress )
+        {
+            done += quint64 ( job.input.size () ) + job.last;
+            const int now = std::min ( 99, int ( double ( done ) * 100 / double ( total ) ) );
+            if ( now > percent )
+                engine.progress ( percent = now, item.path );
+        }
+    }
+    Job& next ( Member& item )
+    {
+        checkpoint ( engine );
+        if ( queued == capacity )
+            receive ();
+        auto& job = ring[(head + queued) % capacity];
+        job.item = &item;
+        job.first = job.last = true;
+        job.dictionary.resize ( 0 );
+        return job;
+    }
+    void submit ( Job& job )
+    {
+        ++queued;
+        if ( threads == 1 )
+            job.process ( level, settings.method.isEmpty (), whole );
+        else
+            pool.start ( [p = &job, compression = level, automatic = settings.method.isEmpty (), allowWhole = whole] {
+                p->process ( compression, automatic, allowWhole );
+            } );
+    }
+    void schedule ( Member& item )
+    {
+        if ( item.size <= quint64 ( block ) )
+        {
+            submit ( next ( item ) );
+            return;
+        }
+        Input file ( item );
+        file.check ();
+        // Reserve a wide local header early when the worst-case deflate
+        // expansion could cross the classic size limit.
+        const quint64 blocks = ( item.size + block - 1 ) / block;
+        item.wide = item.size >= UINT32_MAX ||
+                    ( level && blocks * ( compressBound ( uLong ( block ) ) + 32 ) >= UINT32_MAX );
+        wide |= item.wide;
+        QByteArray dictionary;
+        for ( quint64 pos = 0; pos < item.size; )
+        {
+            auto& job = next ( item );
+            job.first = pos == 0;
+            job.dictionary = std::move ( dictionary );
+            const int amount = int ( std::min<quint64> ( item.size - pos, block ) );
+            file.read ( job.input, amount );
+            pos += amount;
+            job.last = pos == item.size;
+            if ( level && !job.last )
+                dictionary = QByteArray ( job.input.constData () + amount - dictionaryBytes, dictionaryBytes );
+            submit ( job );
+        }
+        file.finish ();
+    }
+
+public:
+    Writer ( QFile& file, const Engine& owner, const Pack& s, int compression, quint64 amount,
+             quint64 tasks, quint64 largest, int medium )
+        : archive ( file ), engine ( owner ), settings ( s ), level ( compression ), total ( amount )
+    {
+        const int budget = std::clamp ( owner.memoryMiB, 1, 384 );
+        const int limit = s.threads > 0 ? s.threads : owner.threads > 0 ? owner.threads : 16;
+        threads = std::max ( 1, std::min ( { QThread::idealThreadCount (), limit, 32, budget / 2,
+                                             int ( std::min<quint64> ( tasks, 32 ) ) } ) );
+        // Two buffers per slot and two slots per worker. Leave room for
+        // dictionaries, zlib state and the small ZIP header scratch space.
+        block = std::min ( 2 * MiB, budget * MiB / ( 6 * threads ) );
+        // Keep independent medium files intact when multiple such jobs fit.
+        // Reserve two input/output pairs and 2 MiB for the worker's codecs.
+        if ( medium >= 4 && largest > 2 * MiB && largest <= 8 * MiB )
+        {
+            const int fit = budget * MiB / ( 4 * int ( largest ) + 2 * MiB );
+            if ( fit >= 4 )
+            {
+                threads = std::min ( { threads, medium, fit } );
+                block = int ( largest );
+            }
+        }
+        whole = budget / threads >= 6;
+        capacity = threads == 1 ? 1 : 2 * threads;
+        ring = std::make_unique<Job[]> ( capacity );
+        pool.setMaxThreadCount ( threads );
+    }
+    ~Writer ()
+    {
+        pool.clear ();
+        pool.waitForDone ();
+    }
+    void run ( std::vector<Member>& items )
+    {
+        for ( auto& item : items )
+            schedule ( item );
+        while ( queued )
+            receive ();
+        const auto begin = quint64 ( archive.pos () );
+        for ( const auto& item : items )
+        {
+            checkpoint ( engine );
+            header ( record, item, true, settings.preserveNtfs );
+            write ( record );
+        }
+        endRecords ( record, items.size (), begin, quint64 ( archive.pos () ), wide );
+        write ( record );
+    }
+};
+} // namespace
+
+bool writeFastZip ( const QString& part, const QStringList& inputs, const Pack& s, const Engine& engine )
+{
+    if ( engine.forceExternal || s.format != "zip" || !s.password.isEmpty () || s.volumeMiB || !s.utf8 ||
+         s.skipThumbs || s.level < 0 || s.level > 9 || inputs.isEmpty () )
+        return false;
+    int level = s.level;
+    if ( s.method.compare ( "Copy", Qt::CaseInsensitive ) == 0 || s.method.compare ( "Store", Qt::CaseInsensitive ) == 0 )
+        level = 0;
+    else if ( !s.method.isEmpty () && ( !level || s.method.compare ( "Deflate", Qt::CaseInsensitive ) != 0 ) )
+        return false;
+
+    std::vector<Member> items;
+    if ( !collect ( items, inputs, engine ) )
+        return false;
+    quint64 total = items.size (), tasks = 0, largest = 0;
+    int medium = 0;
+    for ( const auto& item : items )
+    {
+        if ( item.size > quint64 ( INT64_MAX ) - total )
+            return false;
+        total += item.size;
+        if ( !item.directory )
+        {
+            tasks += 1 + item.size / ( 2 * MiB );
+            largest = std::max ( largest, item.size );
+            medium += item.size > 2 * MiB;
+        }
+    }
+    checkpoint ( engine );
+    QFile file ( part );
+    if ( !file.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) )
+        throw Error{ "无法创建临时 ZIP。", file.errorString () };
+    auto cleanup = qScopeGuard ( [&] {
+        file.close ();
+        file.remove ();
+    } );
+    {
+        Writer writer ( file, engine, s, level, total, tasks, largest, medium );
+        writer.run ( items );
+    }
+    if ( !file.flush () )
+        throw Error{ "无法完成 ZIP 写入。", file.errorString () };
+    file.close ();
+    if ( file.error () != QFileDevice::NoError )
+        throw Error{ "无法关闭 ZIP。", file.errorString () };
+    checkpoint ( engine );
+    cleanup.dismiss ();
+    return true;
+}
+} // namespace az::detail

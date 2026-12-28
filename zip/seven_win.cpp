@@ -1,4 +1,6 @@
-// AstraZip | Solid, 7-Zip format handlers. No SDK code or codec is embedded.
+// AstraZip | 7-Zip handlers and the bounded LZMA2 block decoder.
+#include "seven_blocks.h"
+#include <QSet>
 #include "archive.h"
 
 #include <libdeflate.h>
@@ -6,6 +8,7 @@
 #include <QFile>
 #include <QSemaphore>
 #include <QThreadPool>
+#include <QThread>
 #ifdef Q_OS_WIN
 // clang-format off
 #include <windows.h>
@@ -15,8 +18,6 @@
 // clang-format on
 #else
 #include "seven_linux.h"
-
-#include <QThread>
 #endif
 #include <array>
 #include <atomic>
@@ -485,18 +486,29 @@ struct Extractor final : Local<Callback, 6, 0x20>
     const Archive& archive;
     const QString& stage;
     Sink           sink;
+    QSet<QString>  created;
+    void directory ( const QString& path )
+    {
+        if ( created.contains ( path ) )
+            return;
+        // The extraction stage is private. Only this callback creates its directories.
+        ensureDirectory ( path );
+        created.insert ( path );
+    }
     UINT           next    = 0;
     int            percent = -1;
-    // Only queue verified items. Reuse four bounded buffers so the decoder
+    // Only queue verified items. Reuse bounded buffers so the decoder
     // can fill one while the other files are being written.
     struct Buffer
     {
         QSemaphore available{ 1 };
         QByteArray data;
+        QList<const Entry*> items;
     };
-    std::array<Buffer, 4> buffers;
+    std::array<Buffer, 16> buffers;
     size_t                cursor  = 0;
     Buffer*               pending = nullptr;
+    Buffer*               batch = nullptr;
     std::atomic_bool      failed{ false };
     QThreadPool           writers;
 #ifdef Q_OS_LINUX
@@ -511,7 +523,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
         , stage ( dir )
         , sink ( e )
     {
-        writers.setMaxThreadCount ( 4 );
+        writers.setMaxThreadCount ( std::clamp ( e.threads > 0 ? e.threads : QThread::idealThreadCount (), 1, 8 ) );
     }
     static bool createFile ( QFile& file, const Entry& item )
     {
@@ -538,19 +550,33 @@ struct Extractor final : Local<Callback, 6, 0x20>
         file.close ();
         return file.error () == QFileDevice::NoError;
     }
-    void submit ( const Entry& item )
+    void flushBatch ()
     {
+        if ( !batch )
+            return;
         writers.start (
-            [ this, buffer = pending, entry = &item ]
+            [ this, buffer = batch ]
             {
                 QSemaphoreReleaser release ( buffer->available );
                 const auto&        data = buffer->data;
                 try
                 {
-                    QFile file ( stage + '/' + entry->path );
-                    if ( !createFile ( file, *entry ) || file.write ( data ) != data.size ()
-                         || !finish ( file, *entry ) )
-                        failed = true;
+                    qsizetype offset = 0;
+                    for ( const Entry* entry : std::as_const ( buffer->items ) )
+                    {
+                        if ( failed )
+                            return;
+                        const auto p = data.constData () + offset;
+#ifdef Q_OS_WIN
+                        writeData ( stage + '/' + entry->path, p, *entry );
+#else
+                        QFile file ( stage + '/' + entry->path );
+                        if ( !createFile ( file, *entry ) || file.write ( p, entry->size ) != entry->size
+                             || !finish ( file, *entry ) )
+                            failed = true;
+#endif
+                        offset += entry->size;
+                    }
                 }
                 catch ( ... )
                 {
@@ -558,8 +584,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
                 }
             }
         );
-        pending    = nullptr;
-        sink.cache = nullptr;
+        batch = nullptr;
     }
     HRESULT WINAPI SetTotal ( UINT64 ) override
     {
@@ -598,22 +623,30 @@ struct Extractor final : Local<Callback, 6, 0x20>
             const QString path = stage + '/' + item.path;
             if ( item.folder )
             {
-                ensureDirectory ( path );
+                directory ( path );
                 return S_OK;
             }
             if ( !sink.cache )
             {
                 if ( item.path.contains ( '/' ) )
-                    ensureDirectory ( QFileInfo ( path ).absolutePath () );
-                if ( queueWrites && archive.files >= 16 && sink.engine.memoryMiB >= 96 && item.size >= 0
-                     && item.size <= 8 * 1024 * 1024 )
+                    directory ( path.left ( path.lastIndexOf ( '/' ) ) );
+                if ( queueWrites && archive.files >= 16 && sink.engine.threads != 1 && sink.engine.memoryMiB >= 96
+                     && item.size >= 0 && item.size <= 2 * 1024 * 1024 )
                 {
-                    pending = &buffers[ cursor++ % buffers.size () ];
-                    pending->available.acquire ();
-                    pending->data.resize ( 0 );
-                    pending->data.reserve ( item.size );
-                    sink.cache      = &pending->data;
-                    sink.cacheLimit = item.size;
+                    if ( batch && batch->data.size () + item.size > 2 * 1024 * 1024 )
+                        flushBatch ();
+                    if ( !batch )
+                    {
+                        batch = &buffers[ cursor++ % buffers.size () ];
+                        batch->available.acquire ();
+                        batch->data.resize ( 0 );
+                        batch->items.clear ();
+                    }
+                    pending = batch;
+                    sink.cache = &pending->data;
+                    sink.cacheLimit = pending->data.size () + item.size;
+                    if ( item.size >= 64 * 1024 )
+                        pending->data.reserve ( sink.cacheLimit );
                 }
                 else
                 {
@@ -647,7 +680,17 @@ struct Extractor final : Local<Callback, 6, 0x20>
             if ( !item.folder && sink.left > 0 )
                 return E_FAIL;
             if ( pending )
-                submit ( item );
+            {
+                if ( pending->data.size () != sink.cacheLimit )
+                    return E_FAIL;
+                pending->items.append ( &item );
+                pending = nullptr;
+                sink.cache = nullptr;
+                // Adjacent tiny files usually share a directory. Dispatch them
+                // together so independent writers work in different directories.
+                if ( batch->items.size () >= 32 || batch->data.size () >= 256 * 1024 )
+                    flushBatch ();
+            }
             else if ( !item.folder && !sink.cache && !finish ( sink.file, item ) )
                 return E_FAIL;
             ++next;
@@ -760,7 +803,7 @@ bool readTarMemory ( const Archive& a, Archive& inner, const Engine& engine )
     return true;
 }
 
-bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine )
+bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine, int& blocks )
 {
     Archive current;
     current.path = a.path;
@@ -787,7 +830,35 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine 
         engine.progress ( 0, "正在解压 " + a.format );
     QByteArray inflated;
     HRESULT    status = S_OK;
-    if ( count == 1 && decodeGzip ( a, session, engine, inflated ) )
+    seven::Output* output = nullptr;
+    bool opened = false;
+    blocks = decodeSevenBlocks ( a, engine, [ & ] ( int i, const char* data, size_t n, bool last )
+    {
+        if ( !opened )
+        {
+            if ( callback.GetStream ( UINT ( i ), &output, 0 ) != S_OK )
+                throw Error{ "无法创建解压项目。", a.entries.at ( i ).path };
+            opened = true;
+        }
+        if ( n && ( !output || output->Write ( data, UINT ( n ), nullptr ) != S_OK ) )
+        {
+            if ( engine.cancelled && engine.cancelled () )
+                throw Error{ "已取消", {}, Error::Cancelled };
+            throw Error{ "写入文件失败。", a.entries.at ( i ).path };
+        }
+        if ( last )
+        {
+            if ( output )
+                output->Release ();
+            output = nullptr;
+            opened = false;
+            if ( callback.SetOperationResult ( 0 ) != S_OK )
+                throw Error{ "写入文件失败。", a.entries.at ( i ).path };
+        }
+    } );
+    if ( blocks )
+        status = S_OK;
+    else if ( count == 1 && decodeGzip ( a, session, engine, inflated ) )
     {
         seven::Output* out = nullptr;
         status             = callback.GetStream ( 0, &out, 0 );
@@ -801,6 +872,8 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine 
     }
     else
         status = session.reader->Extract ( nullptr, UINT_MAX, 0, &callback );
+    if ( status == S_OK )
+        callback.flushBatch ();
     callback.writers.waitForDone ();
     if ( status == E_ABORT || ( engine.cancelled && engine.cancelled () ) )
         throw Error{ "已取消", {}, Error::Cancelled };

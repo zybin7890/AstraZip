@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <QBitArray>
 #include <QDirIterator>
 #include <QSet>
 #include <QStorageInfo>
 #ifdef Q_OS_WIN
+#include <QScopeGuard>
 #include <windows.h>
 #endif
 
@@ -57,11 +59,118 @@ QList<int> selectedItems ( const Archive& a, const QStringList& names )
     return indices;
 }
 
+#ifdef Q_OS_WIN
+QString nativePath ( const QString& path )
+{
+    auto name = QDir::toNativeSeparators ( path );
+    if ( !name.startsWith ( "\\\\?\\" ) )
+        name = name.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + name.mid ( 2 ) : "\\\\?\\" + name;
+    return name;
+}
+
+DWORD attributes ( const QString& path )
+{
+    const auto name  = nativePath ( path );
+    const auto flags = GetFileAttributesW ( reinterpret_cast<LPCWSTR> ( name.utf16 () ) );
+    if ( flags == INVALID_FILE_ATTRIBUTES )
+    {
+        const auto error = GetLastError ();
+        if ( error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND )
+            throw Error{ "无法检查路径。", path };
+    }
+    return flags;
+}
+#endif
+
+bool moveNew ( const QString& src, const QString& dst )
+{
+#ifdef Q_OS_WIN
+    // Staging and undo directories are on the destination volume. Do not
+    // replace a late arrival or fall back to copying during a failed move.
+    const auto from = nativePath ( src ), to = nativePath ( dst );
+    return MoveFileExW ( reinterpret_cast<LPCWSTR> ( from.utf16 () ), reinterpret_cast<LPCWSTR> ( to.utf16 () ), 0 );
+#else
+    return QDir ().rename ( src, dst );
+#endif
+}
+
 void verifyTree ( const Archive& a, const QList<int>& indices, const QString& root, const Engine& engine )
 {
     // The external codec writes into an empty private directory. Only publish a
     // verified set of ordinary files and directories with the expected sizes.
-    QSet<int>    required ( indices.cbegin (), indices.cend () );
+    QBitArray required ( a.entries.size () );
+    for ( int i : indices )
+        required.setBit ( i );
+    auto verify = [ & ] ( const QString& path, bool directory, quint64 size )
+    {
+        const int id = a.index.value ( path, -1 );
+        if ( id < 0 )
+            throw Error{ "解压结果含有未预期的路径或链接。", path };
+        const auto& e = a.entries.at ( id );
+        if ( directory != e.folder || ( !directory && e.size >= 0 && size != quint64 ( e.size ) ) )
+            throw Error{ "解压结果和压缩目录不符。", path };
+        if ( !required.testBit ( id ) && !directory )
+            throw Error{ "解压结果超出选定范围。", path };
+        required.clearBit ( id );
+        return id;
+    };
+#ifdef Q_OS_WIN
+    // A single directory enumeration already carries the name, full size and
+    // reparse information. Do not reopen each file for these same attributes.
+    QList<int> pending{ -1 };
+    while ( !pending.isEmpty () )
+    {
+        const int  parent    = pending.takeLast ();
+        const auto prefix    = parent < 0 ? QString () : a.entries.at ( parent ).path + '/';
+        const auto directory = parent < 0 ? root : root + '/' + a.entries.at ( parent ).path;
+        const auto flags     = attributes ( directory );
+        if ( !( flags & FILE_ATTRIBUTE_DIRECTORY ) || ( flags & FILE_ATTRIBUTE_REPARSE_POINT ) )
+            throw Error{ "无法安全检查解压目录。", directory };
+        const auto       pattern = nativePath ( directory + "/*" );
+        WIN32_FIND_DATAW record;
+        HANDLE           handle = FindFirstFileExW (
+            reinterpret_cast<LPCWSTR> ( pattern.utf16 () ),
+            FindExInfoBasic,
+            &record,
+            FindExSearchNameMatch,
+            nullptr,
+            FIND_FIRST_EX_LARGE_FETCH
+        );
+        if ( handle == INVALID_HANDLE_VALUE && GetLastError () == ERROR_INVALID_PARAMETER )
+            handle = FindFirstFileW ( reinterpret_cast<LPCWSTR> ( pattern.utf16 () ), &record );
+        if ( handle == INVALID_HANDLE_VALUE )
+        {
+            if ( GetLastError () == ERROR_FILE_NOT_FOUND )
+                continue;
+            throw Error{ "无法读取解压目录。", directory };
+        }
+        const auto close = qScopeGuard (
+            [ handle ]
+            {
+                FindClose ( handle );
+            }
+        );
+        do
+        {
+            if ( engine.cancelled && engine.cancelled () )
+                throw Error{ "已取消", {}, Error::Cancelled };
+            const QStringView name ( static_cast<const wchar_t*> ( record.cFileName ) );
+            if ( name == u"." || name == u".." )
+                continue;
+            QString path = prefix;
+            path.append ( name );
+            if ( record.dwFileAttributes & ( FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE ) )
+                throw Error{ "解压结果含有未预期的路径或链接。", path };
+            const bool folder = record.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            const int  id     = verify ( path, folder, quint64 ( record.nFileSizeHigh ) << 32 | record.nFileSizeLow );
+            if ( folder )
+                pending.append ( id );
+        }
+        while ( FindNextFileW ( handle, &record ) );
+        if ( GetLastError () != ERROR_NO_MORE_FILES )
+            throw Error{ "未完整读取解压目录。", directory };
+    }
+#else
     QDirIterator it (
         root,
         QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden | QDir::System,
@@ -73,17 +182,14 @@ void verifyTree ( const Archive& a, const QList<int>& indices, const QString& ro
             throw Error{ "已取消", {}, Error::Cancelled };
         const QFileInfo file = it.nextFileInfo ();
         const auto      path = file.filePath ().mid ( root.size () + 1 );
-        const auto      id   = a.index.value ( path, -1 );
-        if ( id < 0 || detail::linked ( file ) || ( !file.isDir () && !file.isFile () ) )
+        if ( detail::linked ( file ) || ( !file.isDir () && !file.isFile () ) )
             throw Error{ "解压结果含有未预期的路径或链接。", path };
-        const auto& e = a.entries.at ( id );
-        if ( file.isDir () != e.folder || ( !e.folder && e.size >= 0 && file.size () != e.size ) )
-            throw Error{ "解压结果和压缩目录不符。", path };
-        if ( !required.remove ( id ) && !file.isDir () )
-            throw Error{ "解压结果超出选定范围。", path };
+        verify ( path, file.isDir (), file.isDir () ? 0 : quint64 ( file.size () ) );
     }
-    if ( !required.isEmpty () )
-        throw Error{ "未能解出所选内容。", a.entries.at ( *required.cbegin () ).path };
+#endif
+    for ( int i : indices )
+        if ( required.testBit ( i ) )
+            throw Error{ "未能解出所选内容。", a.entries.at ( i ).path };
 }
 
 struct Move
@@ -102,8 +208,13 @@ QString nextName ( const QString& path, const QString& dir, const Archive& a, QS
         const auto candidate = stem + " (" + QString::number ( n ) + ")" + ext;
         const auto key       = candidate.toCaseFolded ();
         const auto rel       = candidate.mid ( dir.size () + ( dir.endsWith ( '/' ) ? 0 : 1 ) );
-        if ( !QFileInfo::exists ( candidate ) && !detail::linked ( QFileInfo ( candidate ) )
-             && !a.index.contains ( rel ) && !reserved.contains ( key ) )
+        if ( a.index.contains ( rel ) || reserved.contains ( key ) )
+            continue;
+#ifdef Q_OS_WIN
+        if ( attributes ( candidate ) == INVALID_FILE_ATTRIBUTES )
+#else
+        if ( !QFileInfo::exists ( candidate ) && !detail::linked ( QFileInfo ( candidate ) ) )
+#endif
         {
             reserved.insert ( key );
             return candidate;
@@ -124,19 +235,30 @@ Unpacked merge (
 {
     Unpacked result;
     result.written = files;
+    result.roots.reserve ( roots.size () );
+    const QDir output ( target );
+#ifdef Q_OS_WIN
+    const auto flags = attributes ( target );
+    if ( flags != INVALID_FILE_ATTRIBUTES
+         && ( !( flags & FILE_ATTRIBUTE_DIRECTORY ) || ( flags & FILE_ATTRIBUTE_REPARSE_POINT ) ) )
+        throw Error{ "请选择普通文件夹作为目标。", target };
+    if ( flags == INVALID_FILE_ATTRIBUTES )
+#else
     if ( !QFileInfo::exists ( target ) )
+#endif
     {
-        if ( !QDir ().rename ( stage.path (), target ) )
+        if ( !moveNew ( stage.path (), target ) )
             throw Error{ "无法将临时目录移至目标位置。", target };
         stage.setAutoRemove ( false );
         for ( const auto& root : roots )
-            result.roots.append ( QDir ( target ).filePath ( root ) );
+            result.roots.append ( output.filePath ( root ) );
         return result;
     }
 
     // Plan the complete merge before moving anything. New subtrees are moved
     // as a unit, with no second pass over the file contents.
-    QList<Move>   plan;
+    QList<Move> plan;
+    plan.reserve ( roots.size () );
     QSet<QString> reserved;
     auto          check = [ & ]
     {
@@ -147,6 +269,18 @@ Unpacked merge (
     auto                           visit = [ & ] ( auto&& self, const QString& src, QString dst, bool root ) -> void
     {
         check ();
+#ifdef Q_OS_WIN
+        const auto attributesAtTarget = attributes ( dst );
+        if ( attributesAtTarget == INVALID_FILE_ATTRIBUTES )
+        {
+            if ( root )
+                result.roots << dst;
+            plan.append ( { src, dst, {} } );
+            return;
+        }
+        if ( attributesAtTarget & ( FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE ) )
+            throw Error{ "目标中发现链接，已停止写入。", dst };
+#endif
         const QFileInfo existing ( dst );
         if ( detail::linked ( existing ) )
             throw Error{ "目标中发现链接，已停止写入。", dst };
@@ -199,7 +333,7 @@ Unpacked merge (
         plan.append ( { src, dst, old } );
     };
     for ( const auto& root : roots )
-        visit ( visit, stage.filePath ( root ), QDir ( target ).filePath ( root ), true );
+        visit ( visit, stage.filePath ( root ), output.filePath ( root ), true );
 
     qsizetype done     = 0;
     bool      oldMoved = false;
@@ -209,8 +343,8 @@ Unpacked merge (
         {
             check ();
             const auto& m = plan.at ( done );
-            oldMoved      = !m.backup.isEmpty () && QDir ().rename ( m.to, m.backup );
-            if ( ( !m.backup.isEmpty () && !oldMoved ) || !QDir ().rename ( m.from, m.to ) )
+            oldMoved      = !m.backup.isEmpty () && moveNew ( m.to, m.backup );
+            if ( ( !m.backup.isEmpty () && !oldMoved ) || !moveNew ( m.from, m.to ) )
                 throw Error{ "无法写入目标，正在撤销本次解压。", m.to };
             oldMoved = false;
         }
@@ -219,13 +353,13 @@ Unpacked merge (
     {
         bool restored = true;
         if ( oldMoved )
-            restored = QDir ().rename ( plan.at ( done ).backup, plan.at ( done ).to );
+            restored = moveNew ( plan.at ( done ).backup, plan.at ( done ).to );
         while ( done > 0 )
         {
             const auto& m = plan.at ( --done );
-            restored &= QDir ().rename ( m.to, m.from );
+            restored &= moveNew ( m.to, m.from );
             if ( !m.backup.isEmpty () )
-                restored &= QDir ().rename ( m.backup, m.to );
+                restored &= moveNew ( m.backup, m.to );
         }
         if ( !restored && backup )
         {
@@ -258,9 +392,25 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     const auto    indices  = selectedItems ( a, selected );
     if ( indices.isEmpty () )
         throw Error{ "压缩包中没有可解压的项目。" };
-    QSet<QString> roots;
-    qint64        bytes = 0;
-    int           files = 0;
+    QStringList roots;
+    if ( selected.isEmpty () )
+    {
+        // The index already contains each top-level item once, including
+        // synthesized directories. Avoid splitting every member path again.
+        const auto top = a.children.value ( QString () );
+        roots.reserve ( top.size () );
+        for ( int i : top )
+            roots.append ( a.entries.at ( i ).path );
+    }
+    else
+    {
+        QSet<QString> distinct;
+        for ( const auto& name : selected )
+            distinct.insert ( name.section ( '/', 0, 0 ) );
+        roots = distinct.values ();
+    }
+    qint64 bytes = 0;
+    int    files = 0;
     for ( int i : indices )
     {
         const Entry& entry = a.entries.at ( i );
@@ -271,7 +421,6 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
             bytes += std::max ( qint64 ( 0 ), entry.size );
             ++files;
         }
-        roots.insert ( entry.path.section ( '/', 0, 0 ) );
     }
     const QFileInfo info ( target );
     if ( detail::linked ( info ) || ( info.exists () && !info.isDir () ) )
@@ -282,7 +431,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     QTemporaryDir stage ( QDir ( parent ).filePath ( ".astrazip-XXXXXX" ) );
     if ( !stage.isValid () )
         throw Error{ "无法在目标磁盘创建临时目录。", stage.errorString () };
-    int streamed = 0;
+    int streamed = 0, blocks = 0;
     if ( a.nativeZip )
     {
         notify ( "正在并行解压 ZIP" );
@@ -306,7 +455,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     }
     else if (
         a.nativeSeven && !forceExternal && !threads && password.isEmpty () && selected.isEmpty ()
-        && detail::unpackSeven ( a, stage.path (), *this )
+        && detail::unpackSeven ( a, stage.path (), *this, blocks )
     )
     {
         notify ( "正在核对文件列表" );
@@ -342,8 +491,9 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         detail::markOrigin ( a, indices, stage.path () );
     detail::unchanged ( a );
     notify ( "正在保存到目标文件夹", 100 );
-    auto result            = merge ( a, opts, stage, target, roots.values (), files, *this );
+    auto result            = merge ( a, opts, stage, target, roots, files, *this );
     result.streamedDeflate = streamed;
+    result.lzma2Blocks = blocks;
     return result;
 }
 

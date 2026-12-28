@@ -1,7 +1,28 @@
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    find_program(JWASM_EXECUTABLE jwasm)
+    if(JWASM_EXECUTABLE)
+        set(LZ third_party/lzma)
+        add_library(az_lzma STATIC
+            ${LZ}/7zArcIn.c ${LZ}/7zDec.c ${LZ}/7zBuf.c ${LZ}/7zStream.c
+            ${LZ}/7zCrc.c ${LZ}/7zCrcOpt.c ${LZ}/CpuArch.c ${LZ}/Bcj2.c
+            ${LZ}/Lzma2Dec.c ${LZ}/LzmaDec.c)
+        set_target_properties(az_lzma PROPERTIES AUTOMOC OFF C_STANDARD 11 C_EXTENSIONS ON)
+        target_compile_definitions(az_lzma PRIVATE Z7_EXTRACT_ONLY Z7_NO_METHODS_FILTERS)
+        set(LZ_OPT "${CMAKE_CURRENT_BINARY_DIR}/LzmaDecOpt.obj")
+        add_custom_command(OUTPUT "${LZ_OPT}"
+            COMMAND "${JWASM_EXECUTABLE}" -q -win64 -Dx64=1 "-Fo${LZ_OPT}" LzmaDecOpt.asm
+            DEPENDS ${LZ}/LzmaDecOpt.asm ${LZ}/7zAsm.asm
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${LZ}" VERBATIM)
+        target_sources(az_lzma PRIVATE "${LZ_OPT}")
+        set(DECODER_SOURCE seven_blocks.cpp)
+        set(DECODER_LIBRARY az_lzma)
+        target_compile_definitions(az_lzma PRIVATE Z7_LZMA_DEC_OPT)
+    endif()
+endif()
 set(DF third_party/libdeflate)
 add_library(az_deflate STATIC
     ${DF}/lib/arm/cpu_features.c ${DF}/lib/x86/cpu_features.c
-    ${DF}/lib/deflate_decompress.c ${DF}/lib/crc32.c ${DF}/lib/utils.c)
+    ${DF}/lib/deflate_compress.c ${DF}/lib/deflate_decompress.c ${DF}/lib/crc32.c ${DF}/lib/utils.c)
 set_target_properties(az_deflate PROPERTIES AUTOMOC OFF C_STANDARD 11 C_EXTENSIONS ON)
 target_include_directories(az_deflate PUBLIC ${DF})
 add_library(az_zpaq STATIC third_party/libzpaq/libzpaq.cpp)
@@ -12,14 +33,18 @@ if(UNIX)
 elseif(WIN32)
   target_link_libraries(az_zpaq PRIVATE advapi32)
 endif()
-add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp alzip.cpp extra.cpp safety.c maintenance.cpp repair.cpp)
+add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp ${DECODER_SOURCE} zip_writer.cpp alzip.cpp extra.cpp safety.c maintenance.cpp repair.cpp)
 target_include_directories(astra_archive PUBLIC .)
+if(NOT TARGET az_lzma)
+    # The system 7-Zip handler already has its optimized LZMA2 loop.
+    target_compile_definitions(astra_archive PRIVATE ASTRA_SYSTEM_LZMA2)
+endif()
 target_sources(astra_archive PRIVATE volumes.cpp zpaq.cpp zipx_parts.cpp zipx_names.cpp)
 if(WIN32)
     set(ZLIB_USE_STATIC_LIBS ON)
 endif()
 find_package(ZLIB REQUIRED)
-target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE az_deflate az_zpaq ZLIB::ZLIB)
+target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE ${DECODER_LIBRARY} az_deflate az_zpaq ZLIB::ZLIB)
 
 add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp batch.cpp)
 target_sources(astra_zip_ui PRIVATE ../updates.cpp ../updates.h)

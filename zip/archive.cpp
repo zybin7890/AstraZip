@@ -1,4 +1,7 @@
 #include "archive.h"
+#include "seven_blocks.h"
+#include "zip_writer.h"
+#include <QThread>
 
 #include "safety.h"
 #include "zipx_names.h"
@@ -900,10 +903,19 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
     return a;
 }
 
-int Engine::test ( const Archive& a, const QString& password )
+int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
 {
     detail::unchanged ( a );
     notify ( "正在测试压缩包" );
+    const int blocks = password.isEmpty () ? detail::decodeSevenBlocks ( a, *this ) : 0;
+    if ( lzma2Blocks )
+        *lzma2Blocks = blocks;
+    if ( blocks )
+    {
+        check ();
+        detail::unchanged ( a );
+        return 0;
+    }
     if ( a.nativeZip && !forceExternal )
     {
         const int streamed = detail::testZip ( a, *this );
@@ -958,8 +970,16 @@ QByteArray Engine::preview ( const Archive& a, const QString& member, const QStr
     return data;
 }
 
-QStringList Engine::inputList ( const QStringList& inputs, const QString& output, QHash<QString, qint64>* added )
+QStringList Engine::inputList ( const QStringList& inputs, const QString& output,
+                                QHash<QString, qint64>* added, Sources* stats )
 {
+    auto account = [ stats ] ( const QFileInfo& item ) {
+        if ( stats && item.isFile () )
+        {
+            ++stats->files;
+            stats->bytes += std::min<qint64> ( item.size (), INT64_MAX - stats->bytes );
+        }
+    };
     if ( inputs.isEmpty () )
         throw Error{ "请先添加文件或文件夹。" };
     QSet<QString> names;
@@ -980,9 +1000,10 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
         if ( names.contains ( key ) )
             throw Error{ "要打包的项目重名，请先改名或分别压缩。", file };
         names.insert ( key );
+        account ( f );
         if ( added )
             added->insert ( f.fileName (), f.isDir () ? -1 : f.size () );
-        if ( f.isDir () )
+        if ( f.isDir () && !( stats && stats->topLevelOnly ) )
         {
             QDirIterator it (
                 src,
@@ -996,6 +1017,7 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
                 if ( detail::linked ( item ) || ( !item.isFile () && !item.isDir () )
                      || !validPath ( item.fileName () ) )
                     throw Error{ "源文件夹含有链接或不兼容的名称。", item.filePath () };
+                account ( item );
                 if ( added )
                     added->insert (
                         f.fileName () + '/' + QDir ( src ).relativeFilePath ( item.filePath () ),
@@ -1008,8 +1030,10 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
     return result;
 }
 
-QString Engine::create ( const Pack& s )
+QString Engine::create ( const Pack& s, QString* encoder )
 {
+    if ( encoder )
+        *encoder = s.format == "zpaq" ? "libzpaq" : "7z";
     if ( s.path.isEmpty () || !packFormats ().contains ( s.format ) || s.level < 0 || s.level > 9 )
         throw Error{ "请选择有效的压缩格式、文件名和压缩等级。" };
     const QString format = canonicalFormat ( s.format );
@@ -1048,7 +1072,11 @@ QString Engine::create ( const Pack& s )
     if ( detail::linked ( dst ) || ( dst.exists () && ( !s.replace || !dst.isFile () || split ) ) )
         throw Error{ "目标文件已存在，请更换文件名。", output };
     notify ( "正在检查源文件" );
-    auto inputs = inputList ( s.inputs, output );
+    // The ZIP writer validates and enumerates its own tree. Only walk it
+    // here when using a different encoder, including the fallback below.
+    Sources stats;
+    stats.topLevelOnly = !forceExternal && s.format == "zip" && !s.skipRoot;
+    auto inputs = inputList ( s.inputs, output, nullptr, &stats );
     if ( s.skipRoot && inputs.size () == 1 && QFileInfo ( inputs.first () ).isDir () )
     {
         const QDir root ( inputs.first () );
@@ -1077,7 +1105,6 @@ QString Engine::create ( const Pack& s )
         return output;
     }
     const QString listFile = temp.filePath ( "input.txt" );
-    detail::writeNames ( listFile, inputs );
     const auto  first = format.section ( '.', 0, 0 );
     const auto  part  = temp.filePath ( "archive." + ( selfExtracting ? s.format : first ) );
     QStringList args{
@@ -1086,6 +1113,35 @@ QString Engine::create ( const Pack& s )
         "-sse",
         s.threads > 0 ? "-mmt=" + QString::number ( s.threads ) : QString ( "-mmt=on" )
     };
+    // Keep the requested dictionary and solid layout. Only tune independent
+    // LZMA2 chunks on large automatic jobs, never on small sets of related files.
+    constexpr qint64 MiB = 1 << 20;
+    const bool autoSeven = !forceExternal && s.format == "7z" && s.solid && !s.threads && !threads
+                           && s.level == 5 && s.method.isEmpty () && !split && s.password.isEmpty ();
+    if ( autoSeven && stats.bytes >= 128 * MiB )
+    {
+        int workers = std::min ( QThread::idealThreadCount () / 2, 4 );
+#ifdef Q_OS_WIN
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof ( status );
+        if ( GlobalMemoryStatusEx ( &status ) )
+            workers = std::min ( workers, int ( status.ullAvailPhys / ( 1024 * MiB ) ) );
+#endif
+        if ( workers >= 2 )
+        {
+            const auto block = std::clamp<qint64> ( ( stats.bytes - 1 ) / ( workers * MiB ) + 1, 32, 128 );
+            if ( block < 128 )
+            {
+                args.last () = "-mmt=" + QString::number ( workers * 2 );
+                args << "-m0=LZMA2:c=" + QString::number ( block ) + "m";
+            }
+        }
+    }
+    else if ( autoSeven && stats.files >= 512 && stats.bytes / stats.files <= 64 * 1024 )
+    {
+        // Bound match-finder work but keep the dictionary across related files.
+        args << "-m0=LZMA2:mc=8";
+    }
     if ( selfExtracting )
     {
         const auto tool = executable ();
@@ -1125,7 +1181,16 @@ QString Engine::create ( const Pack& s )
         args << "-v" + QString::number ( s.volumeMiB ) + "m";
     args << part << "@" + listFile;
     notify ( "正在压缩 " + dst.fileName () );
-    command ( args, s.password );
+    const bool native = detail::writeFastZip ( part, inputs, s, *this );
+    if ( !native )
+    {
+        if ( stats.topLevelOnly )
+            inputList ( s.inputs, output );
+        detail::writeNames ( listFile, inputs );
+        command ( args, s.password );
+    }
+    else if ( encoder )
+        *encoder = "astrazip";
     const QString complete = selfExtracting ? part : temp.filePath ( "archive." + format );
     if ( !s.comment.isEmpty () && first == "zip" && !split )
         detail::setComment ( complete, s.comment );
@@ -1187,7 +1252,15 @@ QString Engine::create ( const Pack& s )
     if ( s.verify )
     {
         notify ( "正在验证新压缩包" );
-        command ( { "t", "-mmt=on", "--", complete + ( split ? ".001" : "" ) }, s.password );
+        if ( native )
+        {
+            auto verifier = *this;
+            if ( s.threads > 0 )
+                verifier.threads = s.threads;
+            verifier.test ( verifier.open ( complete ) );
+        }
+        else
+            command ( { "t", "-mmt=on", "--", complete + ( split ? ".001" : "" ) }, s.password );
     }
     notify ( "正在保存压缩包", 100 );
     if ( !split )

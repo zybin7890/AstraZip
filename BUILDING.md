@@ -4,6 +4,8 @@
 
 发行构建采用 CMake、Ninja、WinLibs GCC 16.2 和 Qt 6.9.2 MinGW x64。自有代码采用 C23 和 C++26。请使用匹配架构的 GCC 和 Qt，将 CMake、Ninja、GCC 放进 PATH。还需静态 zlib，设置 `ZLIB_ROOT` 指向含 include 和 lib 的安装前缀。需要 7-Zip 26.06 x64，默认从标准安装目录读取 7z.exe、7z.dll、7z.sfx 和许可。
 
+发行版还使用 PATH 中的 JWasm 汇编 7-Zip LZMA SDK 的 x64 解码循环。CMake 未找到 `jwasm.exe` 时，LZMA2 流交给 7-Zip 动态库或命令行处理。SDK 源码随仓库提供，无需另行下载。
+
 在 PowerShell 7 中设置 `QT_ROOT` 为 Qt 前缀目录，其中包含 bin、lib、plugins 和 translations。安装包需要 Inno Setup 6，压缩便携包需要 7-Zip。把 ISCC.exe 加入 PATH 或显式传入 `-Iscc`。
 
 ```powershell
@@ -31,7 +33,7 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.14.1_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_1.15.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```

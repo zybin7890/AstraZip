@@ -112,6 +112,7 @@ struct Unpacked
     int         written = 0, skipped = 0, renamed = 0;
     QStringList roots;
     int         streamedDeflate = 0;
+    int         lzma2Blocks = 0;
 };
 struct Pack
 {
@@ -178,10 +179,10 @@ public:
     static QString                              executable ();
     Archive    open ( const QString& path, const QString& password = {}, int codepage = 0 );
     // Returns the number of ZIP members verified with streaming Deflate.
-    int        test ( const Archive& archive, const QString& password = {} );
+    int        test ( const Archive& archive, const QString& password = {}, int* lzma2Blocks = nullptr );
     QByteArray preview ( const Archive& archive, const QString& member, const QString& password = {} );
     Unpacked   extract ( const Archive& archive, const Unpack& opts, const QString& password = {} );
-    QString    create ( const Pack& opts );
+    QString    create ( const Pack& opts, QString* encoder = nullptr );
     QString    convert ( const Archive& archive, Pack opts, const QString& password = {} );
     void       edit (
         const Archive&                                archive,
@@ -207,7 +208,14 @@ private:
     void        copyFile ( const QString& src, const QString& dst );
     Archive     list ( const QString& file, const QString& password, int codepage );
     QString     scanFiles ( const QString& directory, const Archive& archive, const QList<int>& indices );
-    QStringList inputList ( const QStringList& inputs, const QString& output, QHash<QString, qint64>* added = nullptr );
+    struct Sources
+    {
+        qint64 bytes = 0;
+        qsizetype files = 0;
+        bool topLevelOnly = false;
+    };
+    QStringList inputList ( const QStringList& inputs, const QString& output,
+                            QHash<QString, qint64>* added = nullptr, Sources* stats = nullptr );
     QString     label;
 };
 
@@ -224,7 +232,7 @@ bool        linked ( const QFileInfo& file );
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
 bool readTarMemory ( const Archive& outer, Archive& inner, const Engine& engine );
 bool readSeven ( Archive& archive, const Engine& engine );
-bool unpackSeven ( const Archive& archive, const QString& stage, const Engine& engine );
+bool unpackSeven ( const Archive& archive, const QString& stage, const Engine& engine, int& blocks );
 #endif
 void verifyZipPayload (
     QByteArrayView payload,
@@ -259,6 +267,7 @@ QByteArray processExtra (
     const QString&    stage     = {},
     bool              preview   = false
 );
+void       writeData ( const QString& path, const void* data, const Entry& item );
 bool       readZip ( Archive& archive, const Engine& engine );
 int        testZip ( const Archive& archive, const Engine& engine );
 QByteArray readMember ( const Archive& archive, const Entry& entry );

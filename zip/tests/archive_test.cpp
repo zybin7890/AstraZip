@@ -1853,6 +1853,108 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void adaptiveCompression ()
+    {
+        try
+        {
+            // Repeat a fixed 8 KiB log page across many independently encoded segments.
+            QByteArray page;
+            for ( int i = 0; i < 64; ++i )
+                page += ( QByteArray ( "event=" ) + QByteArray::number ( i ) + " category=archive group="
+                          + QByteArray::number ( i % 8 ) ).leftJustified ( 127, ' ' ) + '\n';
+            const auto    raw  = page.repeated ( 4096 );
+            const QString name = "合成日志 归档.txt";
+            QCOMPARE ( raw.size (), 32 * 1024 * 1024 );
+            write ( f ( name ), raw );
+            for ( const auto& format : QStringList{ "zip", "7z" } )
+            {
+                auto p       = pack ( "adaptive." + format );
+                p.inputs     = { f ( name ) };
+                const auto a = engine.open ( engine.create ( p ) );
+                QVERIFY ( a.adaptive );
+                QCOMPARE ( a.path, p.path );
+                QCOMPARE ( a.size, QFileInfo ( p.path ).size () );
+                QCOMPARE ( a.format, format );
+                QCOMPARE ( a.files, 1 );
+                QCOMPARE ( a.entry ( name ).size, raw.size () );
+                engine.test ( a );
+                const auto dest = f ( "adaptive-out-" + format );
+                QCOMPARE ( engine.extract ( a, { dest, {} } ).written, 1 );
+                const auto visible = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
+                QCOMPARE ( QDir ( dest ).entryList ( visible ), QStringList{ name } );
+                QCOMPARE ( bytes ( dest + '/' + name ), raw );
+            }
+
+            // The desktop preset skips Thumbs.db. It must still use native ZIP
+            // and retain the original directory structure through both layers.
+            const auto dir = f ( "照片" );
+            QVERIFY ( QDir ().mkpath ( dir ) );
+            write ( dir + "/" + name, raw );
+            write ( dir + "/Thumbs.db", "skip" );
+            auto desktop = pack ( "desktop.zip" );
+            desktop.inputs = { dir };
+            desktop.level = 9;
+            desktop.skipThumbs = true;
+            const auto tree = engine.open ( engine.create ( desktop ) );
+            QVERIFY ( tree.adaptive && tree.nativeZip );
+            QCOMPARE ( tree.files, 1 );
+            QCOMPARE ( tree.entry ( "照片/" + name ).size, raw.size () );
+            QCOMPARE ( engine.preview ( tree, "照片/" + name ), raw );
+
+            // Bind the corruption to the physical outer ZIP, never the unpacked view.
+            Archive outer;
+            outer.path = f ( "adaptive.zip" );
+            outer.size = QFileInfo ( outer.path ).size ();
+            QVERIFY ( detail::readZip ( outer, engine ) );
+            const Entry* payload = nullptr;
+            for ( const auto& item : std::as_const ( outer.entries ) )
+                if ( !item.folder && item.packed > 0 && ( !payload || item.packed > payload->packed ) )
+                    payload = &item;
+            QVERIFY ( payload && payload->path != name );
+            auto damaged = bytes ( outer.path );
+            const auto at = qsizetype ( payload->dataOffset );
+            QVERIFY ( at >= 0 && at < damaged.size () );
+            damaged[ at ] = char ( uchar ( damaged[ at ] ) ^ 1 );
+            const auto bad  = f ( "adaptive-corrupt.zip" );
+            const auto dest = f ( "adaptive-rejected" );
+            write ( bad, damaged );
+            QVERIFY ( fails ( [ & ] { engine.test ( engine.open ( bad ) ); } ) );
+            QVERIFY ( fails ( [ & ] { engine.extract ( engine.open ( bad ), { dest, {} } ); } ) );
+            QVERIFY ( !QFileInfo::exists ( dest ) );
+
+            // A user-created ZIP containing another ZIP must preserve that member verbatim.
+            Engine external;
+            external.forceExternal = true;
+            auto tiny              = pack ( "tiny.zip" );
+            tiny.inputs            = { f ( other ) };
+            auto nested            = pack ( "ordinary.zip" );
+            nested.inputs          = { external.create ( tiny ) };
+            const auto manual      = engine.open ( external.create ( nested ) );
+            QVERIFY ( !manual.adaptive );
+            QCOMPARE ( manual.files, 1 );
+            const auto plain = f ( "ordinary-out" );
+            QCOMPARE ( engine.extract ( manual, { plain, {} } ).written, 1 );
+            QCOMPARE ( bytes ( plain + "/tiny.zip" ), bytes ( tiny.path ) );
+
+            for ( const auto& method : QStringList{ "Deflate", "Store" } )
+            {
+                auto p       = pack ( "explicit-" + method + ".zip" );
+                p.inputs     = { f ( name ) };
+                p.method     = method;
+                const auto a = engine.open ( engine.create ( p ) );
+                QVERIFY ( !a.adaptive );
+                QCOMPARE ( a.entry ( name ).method, method );
+            }
+            auto small   = pack ( "below-threshold.zip" );
+            small.inputs = { f ( "small-log.txt" ) };
+            write ( small.inputs.first (), raw.left ( 16 * 1024 * 1024 - 1 ) );
+            QVERIFY ( !engine.open ( engine.create ( small ) ).adaptive );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void solidLzma2Blocks ()
     {
         try

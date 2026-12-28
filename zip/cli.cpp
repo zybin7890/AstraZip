@@ -159,6 +159,8 @@ int commandLine ( const QStringList& args )
             QString codec;
             out[ "path" ]   = engine.create ( pack, &codec );
             out[ "engine" ] = codec;
+            if ( codec.startsWith ( "adaptive-" ) )
+                out[ "adaptive" ] = true;
         }
         else if ( op == "--repair-to" && rest.size () == 2 )
         {
@@ -191,6 +193,8 @@ int commandLine ( const QStringList& args )
                 out[ "codepage" ] = codepage;
             }
             const auto a    = engine.open ( rest.takeFirst (), password, codepage );
+            if ( a.adaptive )
+                out[ "adaptive" ] = true;
             out[ "engine" ] = a.zpaq                 ? "libzpaq"
                             : ( a.alzip || a.extra ) ? "AstraZip"
                             : a.nativeZip            ? "libdeflate"

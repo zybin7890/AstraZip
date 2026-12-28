@@ -33,7 +33,7 @@ if(UNIX)
 elseif(WIN32)
   target_link_libraries(az_zpaq PRIVATE advapi32)
 endif()
-add_library(astra_archive STATIC archive.cpp unpack.cpp zip_index.c native.cpp ${DECODER_SOURCE} zip_writer.cpp alzip.cpp extra.cpp safety.c maintenance.cpp repair.cpp)
+add_library(astra_archive STATIC archive.cpp adaptive.cpp unpack.cpp zip_index.c native.cpp ${DECODER_SOURCE} zip_writer.cpp alzip.cpp extra.cpp safety.c maintenance.cpp repair.cpp)
 target_include_directories(astra_archive PUBLIC .)
 if(NOT TARGET az_lzma)
     # The system 7-Zip handler already has its optimized LZMA2 loop.

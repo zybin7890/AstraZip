@@ -71,6 +71,10 @@ struct Archive
     // disk-relative .z01 sets and explicitly decoded names.
     std::shared_ptr<const detail::ZipxParts> zipxParts;
     std::shared_ptr<QTemporaryDir>           zipxView;
+    // For an adaptive package path/size identify the outer archive. The ZIP
+    // reader uses the verified private copy for member offsets.
+    bool                           adaptive = false;
+    qint64                         innerSize = 0;
     // Compressed tar uses the inner archive for browsing and extraction.
     std::shared_ptr<QTemporaryDir> cache;
     QString                        inner;
@@ -207,6 +211,9 @@ private:
     QByteArray  command ( QStringList args, const QString& password = {}, const QString& cwd = {}, qint64 limit = 0 );
     void        copyFile ( const QString& src, const QString& dst );
     Archive     list ( const QString& file, const QString& password, int codepage );
+    Archive     openAdaptive ( const Archive& outer );
+    QString     tryAdaptive ( const Pack& options, const QStringList& inputs, qint64 bytes,
+                              const QTemporaryDir& temp, const QString& first );
     QString     scanFiles ( const QString& directory, const Archive& archive, const QList<int>& indices );
     struct Sources
     {

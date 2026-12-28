@@ -311,6 +311,13 @@ int Listing::columnCount ( const QModelIndex& idx ) const
 }
 QVariant Listing::headerData ( int col, Qt::Orientation orient, int role ) const
 {
+    if ( orient == Qt::Horizontal && col == 1 && archive && archive->adaptive )
+    {
+        if ( role == Qt::DisplayRole )
+            return QStringLiteral ( "内层大小" );
+        if ( role == Qt::ToolTipRole )
+            return QStringLiteral ( "各文件在内层 ZIP 中的压缩大小，二次压缩后的整包大小见状态栏。" );
+    }
     if ( orient == Qt::Horizontal && role == Qt::DisplayRole )
         return fullPaths && col == 0 ? QStringLiteral ( "路径" ) : columns ().value ( col );
     if ( orient == Qt::Horizontal && role == Qt::TextAlignmentRole )

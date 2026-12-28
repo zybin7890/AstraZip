@@ -28,6 +28,11 @@ namespace
 constexpr qint64 workerMemory = 384 * 1024 * 1024;
 constexpr qint64 chunk        = 1024 * 1024;
 
+qint64 zipBytes ( const Archive& a )
+{
+    return a.adaptive ? a.innerSize : a.size;
+}
+
 class ZipMap
 {
     QFile file;
@@ -35,13 +40,14 @@ class ZipMap
 public:
     const uchar* data = nullptr;
     explicit ZipMap ( const Archive& a )
-        : file ( a.path )
+        : file ( a.source () )
     {
-        if ( a.size < 22 || quint64 ( a.size ) > PTRDIFF_MAX || !file.open ( QIODevice::ReadOnly ) )
+        const auto bytes = zipBytes ( a );
+        if ( bytes < 22 || quint64 ( bytes ) > PTRDIFF_MAX || !file.open ( QIODevice::ReadOnly ) )
             return;
-        if ( file.size () != a.size )
+        if ( file.size () != bytes )
             throw Error{ "压缩包已更改，请重新打开。" };
-        data = file.map ( 0, a.size );
+        data = file.map ( 0, bytes );
     }
     // QFile destroys its mappings when the file object goes out of scope.
 };
@@ -468,7 +474,7 @@ void setComment ( const QString& path, const QString& text )
 static void verifyIndex ( const Archive& a, const uchar* data, const Engine& engine )
 {
     az_directory directory{};
-    if ( az_directory_read ( data, size_t ( a.size ), &directory ) != AZ_OK
+    if ( az_directory_read ( data, size_t ( zipBytes ( a ) ), &directory ) != AZ_OK
          || directory.count > quint64 ( a.entries.size () ) )
         throw Error{ "ZIP 中央目录已更改或损坏。", a.path };
     Engine verifier;
@@ -669,7 +675,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
         }
         if ( packedCapacity >= chunk && packedCapacity <= memory / count - largest )
         {
-            const auto name = winName ( a.path );
+            const auto name = winName ( a.source () );
             HANDLE     f    = CreateFileW (
                 qUtf16Printable ( name ),
                 GENERIC_READ,
@@ -683,7 +689,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
             {
                 input.reset ( f );
                 LARGE_INTEGER size{};
-                if ( !GetFileSizeEx ( f, &size ) || size.QuadPart != a.size )
+                if ( !GetFileSizeEx ( f, &size ) || size.QuadPart != zipBytes ( a ) )
                     throw Error{ "压缩包已更改，请重新打开。", a.path };
             }
         }
@@ -755,7 +761,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                     capacity = 0;
                     streamFile (
                         verify ? QString () : base + e.path,
-                        a.path,
+                        a.source (),
                         src,
                         e,
                         [ & ] ( qint64 n )

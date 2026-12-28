@@ -1050,7 +1050,8 @@ void Window::updateSummary ()
     QString    message;
     if ( files.isEmpty () )
     {
-        message = QString ( "文件: %1, 文件夹: %2, 压缩文件大小: %3" )
+        message = ( archive.adaptive ? QStringLiteral ( "文件: %1, 文件夹: %2, 双层包大小: %3" )
+                                     : QStringLiteral ( "文件: %1, 文件夹: %2, 压缩文件大小: %3" ) )
                       .arg ( archive.files )
                       .arg ( archive.folders )
                       .arg ( formatSize ( archive.size ) );
@@ -1066,6 +1067,7 @@ void Window::updateSummary ()
     summary->setText ( message );
     summary->setToolTip (
         "格式  " + archive.format.toUpper () + "\n原始大小  " + formatSize ( archive.unpacked )
+        + ( archive.adaptive ? QStringLiteral ( "\n自动双层压缩，解压一次即可还原。" ) : QString{} )
         + ( archive.encrypted ? "\n已加密" : "" ) + "\n"
         + ( archive.zpaq                         ? "libzpaq"
             : ( archive.alzip || archive.extra ) ? "AstraZip"

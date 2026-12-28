@@ -1,5 +1,6 @@
 #include "zip_writer.h"
 #include "archive.h"
+#include "adaptive.h"
 #include "deflate_cpu.h"
 
 #include <algorithm>
@@ -123,7 +124,7 @@ void identify ( Member& m )
 
 // Complete the walk before creating any output. Keep the Win32 enumeration
 // records, including 100 ns timestamps, instead of stat'ing every child again.
-bool collect ( std::vector<Member>& list, const QStringList& inputs, const Engine& engine )
+bool collect ( std::vector<Member>& list, const QStringList& inputs, const Engine& engine, bool skipThumbs )
 {
     QSet<QString> names;
     std::vector<size_t> pending;
@@ -131,6 +132,8 @@ bool collect ( std::vector<Member>& list, const QStringList& inputs, const Engin
         checkpoint ( engine );
         if ( !relative.isValidUtf16 () || !validPath ( relative ) )
             throw Error{ "文件名不适合跨平台压缩。", relative };
+        if ( skipThumbs && !m.directory && ( relative == "Thumbs.db" || relative.endsWith ( "/Thumbs.db" ) ) )
+            return true;
         m.name = relative.toUtf8 ();
         if ( m.directory )
             m.name += '/';
@@ -634,13 +637,13 @@ class Writer
         job.dictionary.resize ( 0 );
         return job;
     }
-    void submit ( Job& job )
+    void submit ( Job& job, int compression )
     {
         ++queued;
         if ( threads == 1 )
-            job.process ( level, settings.method.isEmpty (), whole );
+            job.process ( compression, settings.method.isEmpty (), whole );
         else
-            pool.start ( [p = &job, compression = level, automatic = settings.method.isEmpty (), allowWhole = whole] {
+            pool.start ( [p = &job, compression, automatic = settings.method.isEmpty (), allowWhole = whole] {
                 p->process ( compression, automatic, allowWhole );
             } );
     }
@@ -648,16 +651,28 @@ class Writer
     {
         if ( item.size <= quint64 ( block ) )
         {
-            submit ( next ( item ) );
+            submit ( next ( item ), level );
             return;
         }
         Input file ( item );
         file.check ();
+        int compression = level;
+        int group = block;
+        if ( settings.method.isEmpty () && level && item.size >= 16 * MiB )
+        {
+            const int ratio = sampleRatio ( item.path, qint64 ( item.size ) );
+            if ( ratio >= 100 )
+                compression = 0;
+            else if ( ratio >= 0 && ratio <= 10 )
+                group = std::min ( block, MiB / 2 );
+            else if ( item.size < 128 * MiB )
+                group = std::min ( block, MiB );
+        }
         // Reserve a wide local header early when the worst-case deflate
         // expansion could cross the classic size limit.
-        const quint64 blocks = ( item.size + block - 1 ) / block;
+        const quint64 blocks = ( item.size + group - 1 ) / group;
         item.wide = item.size >= UINT32_MAX ||
-                    ( level && blocks * ( compressBound ( uLong ( block ) ) + 32 ) >= UINT32_MAX );
+                    ( compression && blocks * ( compressBound ( uLong ( group ) ) + 32 ) >= UINT32_MAX );
         wide |= item.wide;
         QByteArray dictionary;
         for ( quint64 pos = 0; pos < item.size; )
@@ -665,13 +680,13 @@ class Writer
             auto& job = next ( item );
             job.first = pos == 0;
             job.dictionary = std::move ( dictionary );
-            const int amount = int ( std::min<quint64> ( item.size - pos, block ) );
+            const int amount = int ( std::min<quint64> ( item.size - pos, group ) );
             file.read ( job.input, amount );
             pos += amount;
             job.last = pos == item.size;
-            if ( level && !job.last )
+            if ( compression && !job.last )
                 dictionary = QByteArray ( job.input.constData () + amount - dictionaryBytes, dictionaryBytes );
-            submit ( job );
+            submit ( job, compression );
         }
         file.finish ();
     }
@@ -728,10 +743,11 @@ public:
 };
 } // namespace
 
-bool writeFastZip ( const QString& part, const QStringList& inputs, const Pack& s, const Engine& engine )
+bool writeFastZip ( const QString& part, const QStringList& inputs, const Pack& s, const Engine& engine,
+                   qint64* inputBytes )
 {
     if ( engine.forceExternal || s.format != "zip" || !s.password.isEmpty () || s.volumeMiB || !s.utf8 ||
-         s.skipThumbs || s.level < 0 || s.level > 9 || inputs.isEmpty () )
+         s.level < 0 || s.level > 9 || inputs.isEmpty () )
         return false;
     int level = s.level;
     if ( s.method.compare ( "Copy", Qt::CaseInsensitive ) == 0 || s.method.compare ( "Store", Qt::CaseInsensitive ) == 0 )
@@ -740,7 +756,7 @@ bool writeFastZip ( const QString& part, const QStringList& inputs, const Pack& 
         return false;
 
     std::vector<Member> items;
-    if ( !collect ( items, inputs, engine ) )
+    if ( !collect ( items, inputs, engine, s.skipThumbs ) )
         return false;
     quint64 total = items.size (), tasks = 0, largest = 0;
     int medium = 0;
@@ -774,6 +790,8 @@ bool writeFastZip ( const QString& part, const QStringList& inputs, const Pack& 
     if ( file.error () != QFileDevice::NoError )
         throw Error{ "无法关闭 ZIP。", file.errorString () };
     checkpoint ( engine );
+    if ( inputBytes )
+        *inputBytes = qint64 ( total - items.size () );
     cleanup.dismiss ();
     return true;
 }

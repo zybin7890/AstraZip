@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "adaptive.h"
 #include "seven_blocks.h"
 #include "zip_writer.h"
 #include <QThread>
@@ -848,6 +849,9 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
 {
     notify ( "正在读取压缩目录" );
     auto                            a     = list ( file, password, codepage );
+    if ( ( a.format == "zip" || a.format == "7z" ) && a.volumes == 1 && !a.encrypted &&
+         a.entries.size () == 1 && detail::layerName ( a.entries.constFirst ().path ) )
+        return openAdaptive ( a );
     const auto                      lower = a.path.toLower ();
     static const QRegularExpression compressedTar ( R"(\.(tar\.(gz|bz2|xz|zst|lzma)|tgz|txz|tbz2?|tzst)$)" );
     if ( a.files == 1 && compressedTar.match ( lower ).hasMatch ()
@@ -1181,8 +1185,19 @@ QString Engine::create ( const Pack& s, QString* encoder )
         args << "-v" + QString::number ( s.volumeMiB ) + "m";
     args << part << "@" + listFile;
     notify ( "正在压缩 " + dst.fileName () );
-    const bool native = detail::writeFastZip ( part, inputs, s, *this );
-    if ( !native )
+    qint64 bytes = 0;
+    const bool native = detail::writeFastZip ( part, inputs, s, *this, &bytes );
+    QString adaptive;
+    if ( native )
+        adaptive = tryAdaptive ( s, inputs, bytes, temp, part );
+    else if ( s.format == "7z" )
+        adaptive = tryAdaptive ( s, inputs, stats.bytes, temp, temp.filePath ( "first.zip" ) );
+    if ( !adaptive.isEmpty () )
+    {
+        if ( encoder )
+            *encoder = "adaptive-" + s.format;
+    }
+    else if ( !native )
     {
         if ( stats.topLevelOnly )
             inputList ( s.inputs, output );
@@ -1191,7 +1206,8 @@ QString Engine::create ( const Pack& s, QString* encoder )
     }
     else if ( encoder )
         *encoder = "astrazip";
-    const QString complete = selfExtracting ? part : temp.filePath ( "archive." + format );
+    const QString complete = !adaptive.isEmpty () ? adaptive
+                           : selfExtracting ? part : temp.filePath ( "archive." + format );
     if ( !s.comment.isEmpty () && first == "zip" && !split )
         detail::setComment ( complete, s.comment );
     if ( first != format )
@@ -1252,12 +1268,15 @@ QString Engine::create ( const Pack& s, QString* encoder )
     if ( s.verify )
     {
         notify ( "正在验证新压缩包" );
-        if ( native )
+        if ( native || !adaptive.isEmpty () )
         {
             auto verifier = *this;
             if ( s.threads > 0 )
                 verifier.threads = s.threads;
-            verifier.test ( verifier.open ( complete ) );
+            const auto created = verifier.open ( complete );
+            if ( !adaptive.isEmpty () && !created.adaptive )
+                throw Error{ "未识别自适应压缩层。" };
+            verifier.test ( created );
         }
         else
             command ( { "t", "-mmt=on", "--", complete + ( split ? ".001" : "" ) }, s.password );

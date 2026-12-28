@@ -44,6 +44,7 @@ if(WIN32)
     set(ZLIB_USE_STATIC_LIBS ON)
 endif()
 find_package(ZLIB REQUIRED)
+include(deflate_cpu.cmake)
 target_link_libraries(astra_archive PUBLIC Qt6::Core PRIVATE ${DECODER_LIBRARY} az_deflate az_zpaq ZLIB::ZLIB)
 
 add_library(astra_zip_ui STATIC design.cpp navigator.cpp jobs.cpp dialogs.cpp settings.cpp window.cpp batch.cpp)

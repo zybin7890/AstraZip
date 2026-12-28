@@ -1,5 +1,6 @@
 #include "zip_writer.h"
 #include "archive.h"
+#include "deflate_cpu.h"
 
 #include <algorithm>
 #include <exception>
@@ -474,8 +475,9 @@ public:
 // in a buffer one byte smaller than its input.
 class WholeEncoder
 {
+    const DeflateApi& api = deflateApi ();
     std::unique_ptr<libdeflate_compressor, decltype ( &libdeflate_free_compressor )>
-        codec{ nullptr, libdeflate_free_compressor };
+        codec{ nullptr, api.release };
     int level = 0;
 public:
     bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic )
@@ -484,7 +486,7 @@ public:
             return false;
         if ( level != requested )
         {
-            codec.reset ( libdeflate_alloc_compressor ( requested ) );
+            codec.reset ( api.allocate ( requested ) );
             if ( !codec )
             {
                 level = 0;
@@ -493,9 +495,9 @@ public:
             level = requested;
         }
         const auto size = size_t ( input.size () );
-        const auto bound = automatic ? size - 1 : libdeflate_deflate_compress_bound ( codec.get (), size );
+        const auto bound = automatic ? size - 1 : api.bound ( codec.get (), size );
         resizeBuffer ( output, qsizetype ( bound ) );
-        const auto used = libdeflate_deflate_compress ( codec.get (), input.constData (), size, output.data (), bound );
+        const auto used = api.compress ( codec.get (), input.constData (), size, output.data (), bound );
         if ( !used && !automatic )
             throw Error{ "Deflate 编码未完整结束。" };
         output.resize ( qsizetype ( used ) );

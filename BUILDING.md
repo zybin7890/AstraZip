@@ -2,7 +2,16 @@
 
 ## Windows 11 x64
 
-发行构建采用 CMake、Ninja、WinLibs GCC 16.2 和 Qt 6.9.2 MinGW x64。自有代码采用 C23 和 C++26。请使用匹配架构的 GCC 和 Qt，将 CMake、Ninja、GCC 放进 PATH。还需静态 zlib，设置 `ZLIB_ROOT` 指向含 include 和 lib 的安装前缀。需要 7-Zip 26.06 x64，默认从标准安装目录读取 7z.exe、7z.dll、7z.sfx 和许可。
+发行构建采用 CMake、Ninja、WinLibs GCC 16.2 和 Qt 6.9.2 MinGW x64。自有代码采用 C23 和 C++26。请使用匹配架构的 GCC 和 Qt，将 CMake、Ninja、GCC 放进 PATH。Windows 发行版通过 zlib 兼容接口静态链接 zlib-ng 2.3.3。静态 zlib 也可以构建，设置 `ZLIB_ROOT` 指向相应前缀。需要 7-Zip 26.06 x64，默认从标准安装目录读取 7z.exe、7z.dll、7z.sfx 和许可。
+
+为复现 Windows 发行版，在工程外的依赖目录执行以下命令，保留运行时指令集检测，避免依赖构建机的特定指令集。对应 zlib-ng 提交为 `12731092979c6d07f42da27da673a9f6c7b13586`。切换 zlib 实现时请使用新的应用构建目录，避免沿用旧头文件和库缓存。
+
+```powershell
+git clone --depth 1 --branch 2.3.3 https://github.com/zlib-ng/zlib-ng.git
+$env:ZLIB_ROOT = Join-Path $PWD 'zstage'
+cmake -S zlib-ng -B zbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DZLIB_COMPAT=ON -DWITH_RUNTIME_CPU_DETECTION=ON -DWITH_NATIVE_INSTRUCTIONS=OFF "-DCMAKE_INSTALL_PREFIX=$env:ZLIB_ROOT"
+cmake --build zbuild --target install
+```
 
 发行版还使用 PATH 中的 JWasm 汇编 7-Zip LZMA SDK 的 x64 解码循环。CMake 未找到 `jwasm.exe` 时，LZMA2 流交给 7-Zip 动态库或命令行处理。SDK 源码随仓库提供，无需另行下载。
 
@@ -33,7 +42,7 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.15.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_1.15.1_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The application code is licensed under LicenseRef-MIT-NC-No-Rust. Each component below retains its own license. Windows releases carry license texts in the licenses directory. Debian packages use system libraries unless a component is identified as bundled.
+Original application code is covered by the [custom license](LICENSE). Each component below retains its own license. Windows releases carry license texts in the licenses directory. Debian packages use system libraries unless a component is identified as bundled.
 
 ## Desktop runtime
 

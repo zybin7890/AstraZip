@@ -97,7 +97,11 @@ sudo apt install ./astrazip_1.14.0_amd64.deb
 
 ## 许可
 
-[自有代码许可](LICENSE) 允许非商业使用和修改。商业用途、部分或完整的 Rust 改写需另获书面许可。[第三方组件](THIRD_PARTY.md) 各自沿用原许可。
+自有部分适用[自定义许可](LICENSE)，以 **AGPL-3.0-or-later** 为基础。**禁止商用，禁止用 Rust 改写或移植全部或部分内容。** 分发修改版须保留相同条款，分发二进制须按许可提供对应源码。通过网络提供修改版时，须向远程用户提供免费的对应源码下载。
+
+Claude 相关限制参照 [MITNC-1.0 第 2 节](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE#L23-L79)。Anthropic、其关联方及为其利益运行的 Claude 等系统不获授权。独立用户在遵守其余条款、用途与 Anthropic 无关时可自选工具。Anthropic 不因此获得留存、训练或评测权。
+
+组件清单见 [第三方声明](THIRD_PARTY.md)。第三方内容沿用各自许可。此前版本已经授予的权利不变。
 
 ## 版本通知
 

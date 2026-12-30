@@ -17,6 +17,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmapCache>
+#include <QPlainTextEdit>
 #include <QProxyStyle>
 #include <QPushButton>
 #include <QStandardPaths>
@@ -24,6 +25,8 @@
 #include <QStyleFactory>
 #include <QStyleOption>
 #include <QTranslator>
+#include <QTextEdit>
+#include <QVBoxLayout>
 #include <QWindow>
 #ifdef Q_OS_WIN
 // clang-format off
@@ -766,6 +769,73 @@ QString Options::defaultPath ()
         return local;
 #endif
     return QStandardPaths::writableLocation ( QStandardPaths::AppConfigLocation ) + "/AstraZip.ini";
+}
+CommentControl::CommentControl ( const Options& prefs, const QString& name, const QString& text, bool readOnly )
+    : name ( name ), readOnly ( readOnly )
+{
+    auto* row = new QVBoxLayout ( this );
+    row->setContentsMargins ( 0, 0, 0, 0 );
+    applyOptions ( prefs );
+    setPlainText ( text );
+}
+void CommentControl::applyOptions ( const Options& prefs )
+{
+    const bool simple = prefs.enabled ( "disableRichEdit" );
+    if ( simple ? plain != nullptr : rich != nullptr )
+        return;
+    const auto text = plain || rich ? toPlainText () : QString{};
+    delete plain;
+    delete rich;
+    plain = nullptr;
+    rich = nullptr;
+    auto setup = [this, &text] ( auto* editor ) {
+        editor->setObjectName ( name );
+        editor->setReadOnly ( readOnly );
+        editor->setPlaceholderText ( hint );
+        editor->setPlainText ( text );
+        layout ()->addWidget ( editor );
+        setFocusProxy ( editor );
+    };
+    if ( simple )
+    {
+        plain = new QPlainTextEdit;
+        setup ( plain );
+    }
+    else
+    {
+        rich = new QTextEdit;
+        // A ZIP comment has no markup. Never interpret it as HTML or insert
+        // rich clipboard objects whose contents cannot be saved in the file.
+        rich->setAcceptRichText ( false );
+        setup ( rich );
+    }
+}
+void CommentControl::setPlaceholderText ( const QString& text )
+{
+    hint = text;
+    if ( plain )
+        plain->setPlaceholderText ( text );
+    else
+        rich->setPlaceholderText ( text );
+}
+void CommentControl::setPlainText ( const QString& text )
+{
+    if ( plain )
+        plain->setPlainText ( text );
+    else
+        rich->setPlainText ( text );
+}
+QString CommentControl::toPlainText () const
+{
+    return plain ? plain->toPlainText () : rich->toPlainText ();
+}
+
+QString Options::temporaryRoot () const
+{
+    if ( !enabled ( "customTemp" ) )
+        return {};
+    const auto path = QDir::fromNativeSeparators ( get ( "temporaryRoot" ).toString ().trimmed () );
+    return QDir::isAbsolutePath ( path ) ? QDir::cleanPath ( path ) : QString{};
 }
 QStringList Options::recent () const
 {

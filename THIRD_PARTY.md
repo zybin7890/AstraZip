@@ -14,7 +14,7 @@ The Debian package ships two AstraZip executables. Both include the same archive
 
 ## Archives
 
-The embedded 7z container reader and LZMA2 decoder in `zip/third_party/lzma` use public-domain C and x86-64 assembly sources by Igor Pavlov from the [7-Zip LZMA SDK 26.06](https://www.7-zip.org/sdk.html). The [source archive](https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z) has SHA-256 `1d9da340870b12712e9068be178a4436fbad785486b62aed6e2aa88ea1e3bb65`. Builds without the optional Windows x64 assembler use the 7-Zip handler for LZMA2.
+The embedded 7z container reader and LZMA2 decoder in `zip/third_party/lzma` use public-domain C and x86-64 assembly sources by Igor Pavlov from the [7-Zip LZMA SDK 26.06](https://www.7-zip.org/sdk.html). The [source archive](https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z) has SHA-256 `1d9da340870b12712e9068be178a4436fbad785486b62aed6e2aa88ea1e3bb65`. AstraZip uses a fixed stack frame with Win64 unwind metadata in `LzmaDecOpt.asm` to handle mapped-file I/O failures. Builds without the optional Windows x64 assembler use the 7-Zip handler for LZMA2.
 
 The ALZ method 1 decoder in `zip/alzbzip.h` is part of AstraZip. It implements the bitstream described in the [ALZ format notes, section 5.1](https://github.com/alkegi/docs/blob/master/alz.md#51-alz-modified-bzip2). It adds no third-party runtime or library.
 

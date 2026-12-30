@@ -104,6 +104,7 @@ static enum az_result extras ( const uint8_t* p, size_t n, az_record* r, uint16_
             return AZ_UNSUPPORTED; /* AES */
         if ( type == 1 )
         {
+            r->metadata |= AZ_META_ZIP64;
             if ( found || s < required )
                 return AZ_INVALID;
             if ( !required || s != required )
@@ -133,13 +134,18 @@ static enum az_result extras ( const uint8_t* p, size_t n, az_record* r, uint16_
         {
             r->name     = p + 5;
             r->name_len = s - 5;
+            r->metadata |= AZ_META_UNICODE_PATH;
             r->flags |= 0x800;
         }
         if ( !local && type == 0x5455 && s >= 5 && ( p[ 0 ] & 1 ) )
+        {
+            r->metadata |= AZ_META_UNIX_TIME;
             r->mtime_ms = (int64_t) (int32_t) le32 ( p + 1 ) * 1000;
+        }
         if ( !local && type == 10 && s >= 32 && le16 ( p + 4 ) == 1 && le16 ( p + 6 ) == 24 )
         {
             const uint64_t t = le64 ( p + 8 );
+            r->metadata |= AZ_META_NTFS;
             if ( t != 0 )
                 r->mtime_ms = (int64_t) ( t / 10000 ) - 11644473600000LL;
         }
@@ -156,13 +162,14 @@ static bool descriptor ( const uint8_t* p, bool wide, const az_record* r )
                   : le32 ( p + 4 ) == r->packed && le32 ( p + 8 ) == r->size );
 }
 
-enum az_result az_record_read ( const uint8_t* data, const az_directory* dir, uint64_t pos, az_record* r )
+enum az_result az_central_read ( const uint8_t* data, const az_directory* dir, uint64_t pos, az_record* r )
 {
     if ( pos < dir->begin || pos > dir->end || dir->end - pos < 46 )
         return AZ_INVALID;
     const uint8_t* p = data + pos;
     if ( le32 ( p ) != 0x02014b50 )
         return AZ_INVALID;
+    r->host                = p[ 5 ];
     r->flags               = le16 ( p + 8 );
     r->method              = le16 ( p + 10 );
     r->time                = le16 ( p + 12 );
@@ -176,14 +183,24 @@ enum az_result az_record_read ( const uint8_t* data, const az_directory* dir, ui
     r->attributes          = le32 ( p + 38 );
     r->start               = le32 ( p + 42 );
     r->mtime_ms            = 0;
-    if ( ( r->flags & ~0x080e ) || ( r->method != 0 && r->method != 8 ) )
-        return AZ_UNSUPPORTED;
+    r->metadata            = ( r->flags & 0x800 ) ? AZ_META_UTF8 : 0;
     const size_t record_size = 46 + r->name_len + extra_len + r->comment_len;
     if ( !r->name_len || record_size > dir->end - pos )
         return AZ_INVALID;
     r->name                = p + 46;
     r->comment             = r->name + r->name_len + extra_len;
     r->next                = pos + record_size;
+    return AZ_OK;
+}
+
+enum az_result az_record_read ( const uint8_t* data, const az_directory* dir, uint64_t pos, az_record* r )
+{
+    if ( az_central_read ( data, dir, pos, r ) != AZ_OK )
+        return AZ_INVALID;
+    if ( ( r->flags & ~0x080e ) || ( r->method != 0 && r->method != 8 ) )
+        return AZ_UNSUPPORTED;
+    const uint8_t* p = data + pos;
+    const size_t extra_len = le16 ( p + 30 );
     const size_t   raw_len = r->name_len;
     const bool     wide    = r->size == UINT32_MAX || r->packed == UINT32_MAX;
     enum az_result state   = extras ( r->name + raw_len, extra_len, r, le16 ( p + 34 ), false );

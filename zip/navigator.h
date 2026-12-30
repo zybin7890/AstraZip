@@ -11,7 +11,6 @@
 
 class QLabel;
 class QListView;
-class QPlainTextEdit;
 class QSplitter;
 class QStackedWidget;
 class QTableView;
@@ -53,11 +52,13 @@ class Navigator final : public QWidget
     const Archive*                   a = nullptr;
     Options&                         prefs;
     QString                          dir;
+    QStringList                      folderHistory;
+    qsizetype                        folderIndex = -1;
     QTreeWidget*                     tree;
     QTableView*                      table;
     QListView*                       icons;
     QStackedWidget*                  pages;
-    QPlainTextEdit*                  comment;
+    CommentControl*                 comment;
     QLabel*                          image;
     QSplitter *                      split, *sidebar;
     Listing*                         listing;
@@ -83,6 +84,8 @@ public:
     void        display ( const Archive* archive, QString folder = {} );
     void        applyOptions ();
     void        changeDirectory ( QString path );
+    void        moveInHistory ( int delta );
+    void        stepView ( int delta );
     void        selectPath ( const QString& path );
     void        up ();
     void        setView ( int type );

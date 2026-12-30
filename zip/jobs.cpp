@@ -122,14 +122,39 @@ class Progress final : public QDialog
     QPushButton *           stop, *pause;
     QTimer                  timer;
     QElapsedTimer           elapsed;
+#ifdef Q_OS_WIN
+    bool priorityChanged = false;
+    void setLowPriority ( bool enabled )
+    {
+        // Do not override an existing idle, background or custom priority.
+        const auto process = GetCurrentProcess ();
+        const auto current = GetPriorityClass ( process );
+        if ( enabled && current == NORMAL_PRIORITY_CLASS )
+            priorityChanged = SetPriorityClass ( process, BELOW_NORMAL_PRIORITY_CLASS );
+        else if ( !enabled && priorityChanged )
+        {
+            if ( current == BELOW_NORMAL_PRIORITY_CLASS )
+                SetPriorityClass ( process, NORMAL_PRIORITY_CLASS );
+            priorityChanged = false;
+        }
+    }
+#endif
 
 public:
-    explicit Progress ( QWidget* p, const QString& title, bool allowPause )
+    ~Progress () override
+    {
+#ifdef Q_OS_WIN
+        setLowPriority ( false );
+#endif
+    }
+    explicit Progress ( QWidget* p, const QString& title, bool allowPause, Options& options )
         : QDialog ( p )
     {
+        const bool applicationModal = options.enabled ( "modalProgress" );
         setWindowTitle ( title );
         setObjectName ( "jobDialog" );
-        setWindowModality ( Qt::ApplicationModal );
+        // Only the window owning the archive snapshot needs to be blocked.
+        setWindowModality ( applicationModal ? Qt::ApplicationModal : Qt::WindowModal );
         setFixedWidth ( 460 );
         auto* layout = new QVBoxLayout ( this );
         layout->setContentsMargins ( 17, 18, 17, 14 );
@@ -151,6 +176,19 @@ public:
         auto* bottom = new QHBoxLayout;
         bottom->addWidget ( time );
         bottom->addStretch ();
+#ifdef Q_OS_WIN
+        auto* low = new QCheckBox ( "低优先级" );
+        low->setObjectName ( "jobLowPriority" );
+        low->setChecked ( options.enabled ( "lowProcessPriority" ) );
+        low->setToolTip ( "在操作期间降低 AstraZip 的进程优先级，结束后恢复。" );
+        if ( low->isChecked () )
+            setLowPriority ( true );
+        connect ( low, &QCheckBox::toggled, this, [this, &options] ( bool on ) {
+            options.set ( "lowProcessPriority", on );
+            setLowPriority ( on );
+        } );
+        bottom->addWidget ( low );
+#endif
         pause = button ( "暂停" );
         pause->setVisible ( allowPause );
         stop = button ( "停止" );
@@ -236,11 +274,21 @@ void configure ( Engine& engine, const Options& opts )
     engine.memoryMiB     = std::clamp ( opts.number ( "memory", 384 ), 32, 384 );
     engine.verifyChanges = opts.enabled ( "testEdit", true );
     engine.copyZone      = opts.enabled ( "copyZone", true );
+    engine.zipUnixUtf8   = opts.enabled ( "zipUnixUtf8" );
+    engine.tarUtf8       = opts.enabled ( "tarUtf8", true );
+    engine.sharedSources = opts.enabled ( "sharedSources", true );
+    engine.combineTar    = opts.enabled ( "combineTar", true );
+    engine.combineLargeTar = opts.enabled ( "combineLargeTar", true );
+    engine.utf8Comment   = opts.enabled ( "utf8Comment" );
+    engine.preallocate   = opts.enabled ( "preallocate", true );
+    engine.longPaths     = opts.enabled ( "longPaths", true );
+    engine.temporaryRoot = opts.temporaryRoot ();
+    engine.maxDictionaryGiB = std::clamp ( opts.number ( "maxDictionaryGiB", 12 ), 1, 64 );
 }
 
 bool runJob (
     QWidget*                               parent,
-    const Options&                         options,
+    Options&                               options,
     const QString&                         title,
     const std::function<void ( Engine& )>& task,
     QString*                               password,
@@ -249,7 +297,7 @@ bool runJob (
 {
     for ( ;; )
     {
-        Progress             dialog ( parent, title, canPause );
+        Progress             dialog ( parent, title, canPause, options );
         QEventLoop           loop;
         QFutureWatcher<void> watcher;
         std::optional<Error> error;

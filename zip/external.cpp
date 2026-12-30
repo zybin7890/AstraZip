@@ -14,12 +14,18 @@
 #include <QFormLayout>
 #include <QFutureWatcher>
 #include <QLabel>
+#include <QScopeGuard>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QTimer>
 #include <QVBoxLayout>
+#ifdef Q_OS_WIN
+#include <QWinEventNotifier>
+#include <qt_windows.h>
+#include <shellapi.h>
+#endif
 
 namespace az
 {
@@ -89,9 +95,46 @@ class DocumentDialog final : public QDialog
     QTimer                            delay;
     int                               revision = 0, checking = -1;
     bool                              busy = false, conflict = false;
+    bool                              childExited = false;
     QPushButton *                     update, *save, *cancel;
     QLabel *                          status, *note;
     static constexpr int              settleMs = 380;
+
+#ifdef Q_OS_WIN
+    bool launchTracked ( const QString& viewer )
+    {
+        const auto path = QDir::toNativeSeparators ( file );
+        const auto program = QDir::toNativeSeparators ( viewer.isEmpty () ? file : viewer );
+        const auto argument = '"' + path + '"';
+        SHELLEXECUTEINFOW request{};
+        request.cbSize = sizeof ( request );
+        request.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        request.hwnd = reinterpret_cast<HWND> ( winId () );
+        request.lpVerb = L"open";
+        request.lpFile = reinterpret_cast<LPCWSTR> ( program.utf16 () );
+        request.lpParameters = viewer.isEmpty () ? nullptr : reinterpret_cast<LPCWSTR> ( argument.utf16 () );
+        request.nShow = SW_SHOWNORMAL;
+        if ( !ShellExecuteExW ( &request ) )
+            return false;
+        // Associations may hand the file to an existing editor via DDE.
+        // Without a new process handle the manual close path remains active.
+        if ( !request.hProcess )
+            return true;
+        childRunning = true;
+        const auto child = std::shared_ptr<void> ( request.hProcess, [] ( void* h ) { CloseHandle ( h ); } );
+        auto* notifier = new QWinEventNotifier ( child.get (), this );
+        connect ( notifier, &QWinEventNotifier::activated, this, [ this, notifier, child ] {
+            notifier->setEnabled ( false );
+            notifier->deleteLater ();
+            childRunning = false;
+            childExited = true;
+            // Require a fresh, settled content check after the exit. Changes
+            // still need the user's explicit write-back or Save As decision.
+            changed ();
+        } );
+        return true;
+    }
+#endif
 
     void describe ( const QString& title, const QString& message, bool enabled = false )
     {
@@ -174,6 +217,11 @@ class DocumentDialog final : public QDialog
             previous = current = hash;
             save->setEnabled ( true );
             const bool modified = hash != original;
+            if ( childExited && !modified )
+            {
+                accept ();
+                return;
+            }
             cancel->setText ( modified ? "取消并保留副本" : "关闭" );
             const QFileInfo disk ( source.path );
             const bool      stale = conflict || disk.size () != source.size || disk.lastModified () != source.modified
@@ -227,13 +275,19 @@ class DocumentDialog final : public QDialog
         }
         busy = true;
         delay.stop ();
+        if ( replace && editing )
+            editing ( true );
+        const auto restoreLock = qScopeGuard ( [&] {
+            if ( replace && editing )
+                editing ( false );
+        } );
         const bool ok = runJob (
             this,
             prefs,
             replace ? "正在更新压缩包" : "正在另存文档",
             [ & ] ( Engine& engine )
             {
-                QTemporaryDir temp;
+                QTemporaryDir temp ( scratchTemplate ( engine.temporaryRoot ) );
                 if ( !temp.isValid () )
                     throw Error{ "无法创建编辑快照。", temp.errorString () };
                 const auto snapshot = temp.filePath ( item.name () );
@@ -316,7 +370,8 @@ class DocumentDialog final : public QDialog
     }
 
 public:
-    bool       updated = false, opened = false;
+    std::function<void ( bool )> editing;
+    bool       updated = false, opened = false, childRunning = false;
     QByteArray acceptedHash;
     QString    savedAs;
     DocumentDialog (
@@ -327,7 +382,8 @@ public:
         QString        path,
         QByteArray     initial,
         QByteArray     sourceHash,
-        QString&       sessionPassword
+        QString&       sessionPassword,
+        const QString& viewer
     )
         : QDialog ( parent )
         , prefs ( options )
@@ -424,10 +480,15 @@ public:
         QTimer::singleShot (
             0,
             this,
-            [ this ]
+            [ this, viewer ]
             {
                 watch.addPaths ( { file, QFileInfo ( file ).absolutePath () } );
-                opened = QDesktopServices::openUrl ( QUrl::fromLocalFile ( file ) );
+#ifdef Q_OS_WIN
+                if ( prefs.enabled ( "deleteTempOnExit" ) )
+                    opened = launchTracked ( viewer );
+                else
+#endif
+                    opened = QDesktopServices::openUrl ( QUrl::fromLocalFile ( file ) );
                 if ( !opened )
                 {
                     reject ();
@@ -446,21 +507,23 @@ public:
 
 } // namespace
 
-void Window::editDocument ( const Entry& entry )
+void Window::editDocument ( const Entry& entry, bool viewing, const QString& viewer )
 {
     const auto source = archive;
     const bool writable =
-        back.isEmpty () && source.canUpdateDocument ( entry ) && !detail::linked ( QFileInfo ( source.path ) );
+        !viewing && back.isEmpty () && source.canUpdateDocument ( entry ) && !detail::linked ( QFileInfo ( source.path ) );
     const QString prompt = writable ? "将提取临时副本并使用关联程序打开。保存后，你可以确认是否更新压缩包。"
                                     : "将提取临时副本并使用关联程序打开。此压缩包为只读，修改后可以另存文档。";
-    if ( !confirm (
+    // A media viewer has already passed the external-open confirmation.
+    if ( !viewing && !confirm (
              this,
              "打开外部文档",
              prompt + "\n\n" + entry.name () + "\n仅打开来自可信来源的文档。",
              "打开副本"
          ) )
         return;
-    QTemporaryDir work ( QDir::tempPath () + "/AstraZip-edit-XXXXXX" );
+    const auto scratch = QFileInfo ( scratchTemplate ( prefs.temporaryRoot () ) ).dir ();
+    QTemporaryDir work ( scratch.filePath ( "AstraZip-edit-XXXXXX" ) );
     if ( !work.isValid () )
     {
         report ( this, "打开文件", "无法创建临时目录。" );
@@ -493,11 +556,20 @@ void Window::editDocument ( const Entry& entry )
         return;
     password = std::move ( secret );
 
-    bool       updated = false;
+    bool       updated = false, childRunning = false;
     QByteArray accepted;
     QString    savedAs;
     {
-        DocumentDialog dialog ( this, prefs, source, entry, file, initial, sourceHash, password );
+        DocumentDialog dialog ( this, prefs, source, entry, file, initial, sourceHash, password,
+                                viewing ? viewer : documentEditor );
+        if ( viewing )
+            dialog.setWindowTitle ( "外部查看" );
+        dialog.editing = [this] ( bool writing ) {
+            if ( writing )
+                readLock.reset ();
+            else
+                refreshReadLock ();
+        };
         dialog.exec ();
         if ( !dialog.opened )
         {
@@ -505,6 +577,7 @@ void Window::editDocument ( const Entry& entry )
             return;
         }
         updated  = dialog.updated;
+        childRunning = dialog.childRunning;
         accepted = dialog.acceptedHash;
         savedAs  = dialog.savedAs;
     }
@@ -519,7 +592,7 @@ void Window::editDocument ( const Entry& entry )
         {
             try
             {
-                keep = fingerprint ( file, engine.cancelled ) != accepted;
+                keep = childRunning || fingerprint ( file, engine.cancelled ) != accepted;
             }
             catch ( const Error& e )
             {
@@ -536,7 +609,8 @@ void Window::editDocument ( const Entry& entry )
     if ( keep || !siblings.isEmpty () )
     {
         work.setAutoRemove ( false );
-        const QString reason   = siblings.isEmpty () ? "有未提交的修改，或无法确认最后一次保存。"
+        const QString reason   = childRunning ? "外部程序仍在使用该副本，已保留临时文件。"
+                              : siblings.isEmpty () ? "有未提交的修改，或无法确认最后一次保存。"
                                                      : "外部程序已在临时目录中创建其他文件，整个文件夹已保留。";
         const auto    location = siblings.isEmpty () && QFileInfo::exists ( file ) ? file : work.path ();
         showInfo (

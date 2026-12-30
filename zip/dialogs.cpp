@@ -30,9 +30,11 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QStandardItemModel>
@@ -40,6 +42,7 @@
 #include <QStyle>
 #include <QStyledItemDelegate>
 #include <QTableView>
+#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -76,14 +79,14 @@ QString qtPath ( const QString& path )
 }
 QString withoutFormat ( QString file )
 {
-    for ( auto ext : packFormats () )
-    {
-        if ( file.endsWith ( "." + ext, Qt::CaseInsensitive ) )
-        {
-            file.chop ( ext.size () + 1 );
-            break;
-        }
-    }
+    // The format menu places GZ ahead of TAR.GZ. Always remove the longest
+    // matching suffix, even when the displayed format order changes.
+    qsizetype longest = 0;
+    for ( const auto& ext : packFormats () )
+        if ( ext.size () > longest && file.endsWith ( "." + ext, Qt::CaseInsensitive ) )
+            longest = ext.size ();
+    if ( longest )
+        file.chop ( longest + 1 );
     return file;
 }
 QString sourceBase ( const QString& path )
@@ -93,10 +96,25 @@ QString sourceBase ( const QString& path )
         return f.fileName ();
     return f.completeBaseName ();
 }
-QString defaultDir ( const Options& prefs )
+QString packFolder ( const Options& prefs, bool split, bool encrypted )
 {
-    const auto option = prefs.get ( "packDirectory" ).toString ();
-    return option.isEmpty () ? QStandardPaths::writableLocation ( QStandardPaths::DesktopLocation ) : option;
+    if ( encrypted )
+    {
+        const auto folder = prefs.get ( "packEncryptedDirectory" ).toString ();
+        if ( !folder.isEmpty () )
+            return folder;
+    }
+    if ( split )
+    {
+        const auto folder = prefs.get ( "packSplitDirectory" ).toString ();
+        if ( !folder.isEmpty () )
+            return folder;
+    }
+    const auto fixed = prefs.get ( "packDirectory" ).toString ();
+    if ( !fixed.isEmpty () || !prefs.enabled ( "rememberPackFolder" ) )
+        return fixed;
+    const auto last = prefs.get ( "lastPackFolder" ).toString ();
+    return QFileInfo ( last ).isDir () ? last : QString{};
 }
 void compact ( QWidget* w )
 {
@@ -170,7 +188,7 @@ bool askName ( QWidget* parent, bool folder, QString& name )
 QStringList codePageNames ()
 {
     return {
-        "自动检测",
+        "默认（自动识别）",
         "简体中文 (GBK)",
         "繁体中文 (Big5)",
         "日语 (Shift-JIS)",
@@ -183,12 +201,15 @@ QStringList codePageNames ()
         "阿拉伯语",
         "波罗的语",
         "泰语",
-        "UTF-8"
+        "UTF-8",
+        "中欧语言 (Windows-1250)",
+        "希腊语 (DOS 737)"
     };
 }
 QList<int> codePages ()
 {
-    return { 0, 936, 950, 932, 949, 1252, 1251, 1253, 1254, 1255, 1256, 1257, 874, 65001 };
+    // Keep all existing preference indices stable.
+    return { 0, 936, 950, 932, 949, 1252, 1251, 1253, 1254, 1255, 1256, 1257, 874, 65001, 1250, 737 };
 }
 
 PackDialog::PackDialog (
@@ -211,8 +232,15 @@ PackDialog::PackDialog (
     setMinimumSize ( 650, 462 );
     setAcceptDrops ( !convert );
     compact ( this );
-    auto* layout = new QVBoxLayout ( this );
-    layout->setContentsMargins ( 11, 14, 11, 9 );
+    auto* outer = new QVBoxLayout ( this );
+    outer->setContentsMargins ( 11, 10, 11, 9 );
+    outer->setSpacing ( 9 );
+    auto* body = new QHBoxLayout;
+    body->setSpacing ( 10 );
+    outer->addLayout ( body, 1 );
+    auto* layout = new QVBoxLayout;
+    body->addLayout ( layout, 1 );
+    layout->setContentsMargins ( 0, 4, 0, 0 );
     layout->setSpacing ( 9 );
     layout->addWidget ( heading ( convert ? "转换压缩格式" : "添加文件到压缩文件" ) );
     sources = new QTreeWidget;
@@ -336,9 +364,16 @@ PackDialog::PackDialog (
     volumes->setEditable ( true );
     volumes->setObjectName ( "packVolume" );
     volumes->setMaxVisibleItems ( 10 );
-    volumes->addItems (
-        { "不分卷", "1 MB", "10 MB", "25 MB", "100 MB", "200 MB", "500 MB", "700 MB", "1024 MB", "2048 MB", "4096 MB" }
-    );
+    volumes->addItems ( { "不分卷", "1 MB", "3 MB", "4 MB", "5 MB", "10 MB", "20 MB", "25 MB (Gmail)",
+                          "100 MB", "200 MB", "300 MB", "500 MB", "650 MB (CD)", "700 MB (CD)", "1 GB",
+                          "2 GB", "2000 MB", "4000 MB", "4 GB (FAT32)", "4.7 GB (DVD)", "自定义大小" } );
+    connect ( volumes, &QComboBox::activated, this, [ this ] ( int index ) {
+        if ( index == volumes->count () - 1 )
+        {
+            volumes->lineEdit ()->selectAll ();
+            volumes->lineEdit ()->setFocus ();
+        }
+    } );
     volumes->setCurrentIndex ( 0 );
     auto* volLabel = new QLabel ( "分卷" );
     grid->addWidget ( volLabel, 2, 0 );
@@ -351,7 +386,9 @@ PackDialog::PackDialog (
     grid->addWidget ( levelLabel, 3, 0 );
     grid->addWidget ( levels, 3, 1 );
     advanced = button ( "高级设置 »" );
+    advanced->setObjectName ( "packAdvanced" );
     advanced->setFixedWidth ( 159 );
+    advanced->setCheckable ( true );
     grid->addWidget ( advanced, 3, 4, 1, 2, Qt::AlignRight );
     layout->addLayout ( grid );
     auto* checks   = new QWidget;
@@ -372,7 +409,7 @@ PackDialog::PackDialog (
     checkRow->addWidget ( each );
     checkRow->addStretch ();
     layout->addWidget ( checks );
-    layout->addWidget ( line () );
+    outer->addWidget ( line () );
     auto* bottom = new QHBoxLayout;
     bottom->setSpacing ( 12 );
     more = new QCheckBox ( "更多选项..." );
@@ -389,7 +426,7 @@ PackDialog::PackDialog (
         bottom->addWidget ( b );
     }
     bottom->addSpacing ( 9 );
-    layout->addLayout ( bottom );
+    outer->addLayout ( bottom );
     connect (
         more,
         &QCheckBox::toggled,
@@ -403,14 +440,37 @@ PackDialog::PackDialog (
                 // A destructive or per-input action must never remain hidden.
                 discard->setChecked ( false );
                 each->setChecked ( false );
+                advanced->setChecked ( false );
+            }
+            if ( advancedPane )
+            {
+                options.set ( "morePack", yes );
+                if ( !yes )
+                    options.set ( "packAdvancedVisible", false );
+                setMinimumHeight ( yes ? 462 : 360 );
+                this->layout ()->activate ();
+                resize ( width (), height () + ( yes ? 102 : -102 ) );
             }
         }
     );
     const bool expand = prefs.enabled ( "morePack", true );
     more->setChecked ( true );
     more->setChecked ( expand );
-    settings.threads      = prefs.number ( "threads" );
+    if ( !expand )
+    {
+        setMinimumHeight ( 360 );
+        resize ( width (), 463 );
+    }
+    loadCodec ();
+    settings.hideNames = prefs.enabled ( "packHideNames", true );
+    const int solidBlock  = prefs.number ( "solidBlockMiB", 512 );
+    settings.solid        = solidBlock != -1;
+    settings.solidMiB     = std::max ( 0, solidBlock );
+    if ( solidBlock < -1 || solidBlock > 4096 || ( solidBlock > 0 && ( solidBlock & ( solidBlock - 1 ) ) ) )
+        settings.solidMiB = 512;
+    settings.skipIncompressible = prefs.enabled ( "skipIncompressible", true );
     settings.utf8         = prefs.enabled ( "zipUtf8", true );
+    settings.unicodeExtra = prefs.enabled ( "zipUnicodeExtra" );
     settings.preserveNtfs = prefs.enabled ( "ntfsTime", true );
     settings.skipThumbs   = prefs.enabled ( "skipThumbs" );
     settings.skipRoot     = prefs.enabled ( "skipRoot" ) && !original;
@@ -429,7 +489,7 @@ PackDialog::PackDialog (
         this,
         [ this ]
         {
-            settings.method.clear ();
+            loadCodec ();
             updateName ( customName );
         }
     );
@@ -473,8 +533,14 @@ PackDialog::PackDialog (
                 return;
             settings.password = *secret;
             password->setText ( settings.password.isEmpty () ? "设置密码(&P)..." : "已设置密码(&P)..." );
+            if ( !customName )
+                updateName ( false );
         }
     );
+    connect ( volumes, &QComboBox::currentTextChanged, this, [ this ] {
+        if ( !customName )
+            updateName ( false );
+    } );
     connect (
         discard,
         &QCheckBox::toggled,
@@ -498,7 +564,12 @@ PackDialog::PackDialog (
                 output->setToolTip ( {} );
         }
     );
-    connect ( advanced, &QPushButton::clicked, this, &PackDialog::advancedSettings );
+    createAdvancedPane ();
+    body->addWidget ( advancedPane );
+    connect ( advanced, &QPushButton::toggled, this, &PackDialog::showAdvancedPane );
+    connect ( advanced, &QPushButton::clicked, this, [ this ] ( bool open ) {
+        options.set ( "packAdvancedVisible", open );
+    } );
     connect ( start, &QPushButton::clicked, this, &PackDialog::accept );
     connect ( cancel, &QPushButton::clicked, this, &QDialog::reject );
     if ( original )
@@ -506,6 +577,7 @@ PackDialog::PackDialog (
     else
         addFiles ( files );
     updateName ( false );
+    advanced->setChecked ( expand && prefs.enabled ( "packAdvancedVisible" ) );
     output->setFocus ();
     auto base = qtPath ( output->text () ).section ( '/', -1 );
     output->setSelection ( int ( output->text ().size () - base.size () ), int ( withoutFormat ( base ).size () ) );
@@ -566,7 +638,7 @@ void PackDialog::updateName ( bool keepStem )
                        : ""
     );
     levels->setEnabled ( fmt != "tar" );
-    advanced->setEnabled ( canPassword );
+    advanced->setEnabled ( canPassword || canonicalFormat ( fmt ).startsWith ( "tar" ) );
     if ( !canPassword )
     {
         settings.password.clear ();
@@ -576,12 +648,16 @@ void PackDialog::updateName ( bool keepStem )
     QString base = withoutFormat ( qtPath ( output->text () ) );
     if ( !keepStem || base.isEmpty () )
     {
-        base = QDir ( defaultDir ( options ) ).filePath ( "新建压缩" );
+        const auto volume = volumes->currentText ().trimmed ();
+        const bool split = volumes->isEnabled () && !volume.isEmpty () && volume != "不分卷";
+        const auto folder = packFolder ( options, split, !settings.password.isEmpty () );
+        const auto fallback = folder.isEmpty () ? QStandardPaths::writableLocation ( QStandardPaths::DesktopLocation )
+                                                : folder;
+        base = QDir ( fallback ).filePath ( "新建压缩" );
         if ( sources->topLevelItemCount () > 0 )
         {
             const auto      first = sources->topLevelItem ( 0 )->data ( 0, Qt::UserRole ).toString ();
             const QFileInfo f ( first );
-            const auto      folder = options.get ( "packDirectory" ).toString ();
             const QDir      dir (
                 !folder.isEmpty ()           ? folder
                 : preferredFolder.isEmpty () ? f.absolutePath ()
@@ -597,61 +673,200 @@ void PackDialog::updateName ( bool keepStem )
     }
     output->setText ( native ( base + "." + fmt ) );
 }
-void PackDialog::advancedSettings ()
+namespace
 {
-    QDialog    dialog ( this );
-    const bool zip = canonicalFormat ( format->currentData ().toString () ) == "zip";
-    dialog.setWindowTitle ( zip ? "ZIP 压缩设置" : "7Z 压缩设置" );
-    dialog.setMinimumWidth ( 400 );
-    auto* form = new QFormLayout ( &dialog );
-    form->setContentsMargins ( 16, 16, 16, 16 );
-    form->setSpacing ( 10 );
-    auto* method = new ComboBox;
-    method->addItem ( "自动", QString{} );
-    const auto choices = zip ? QStringList{ "Deflate", "Deflate64", "BZip2", "LZMA", "PPMd", "Copy" }
-                             : QStringList{ "LZMA2", "LZMA", "BZip2", "PPMd", "Copy" };
-    for ( const auto& item : choices )
-        method->addItem ( item, item );
-    method->setCurrentIndex ( std::max ( 0, method->findData ( settings.method ) ) );
-    form->addRow ( "压缩方法", method );
-    auto* threads = new SpinBox;
-    threads->setRange ( 0, 32 );
-    threads->setSpecialValueText ( "自动" );
-    threads->setValue ( settings.threads );
-    form->addRow ( "CPU 线程数", threads );
-    form->addRow ( "加密算法", new QLabel ( "AES-256" ) );
-    auto* hidden  = new QCheckBox ( "文件名加密" );
-    auto* solid   = new QCheckBox ( "固实压缩" );
-    auto* comment = new QPlainTextEdit ( settings.comment );
-    comment->setMaximumHeight ( 95 );
-    solid->setChecked ( settings.solid );
-    hidden->setChecked ( settings.hideNames );
-    form->addRow ( "", hidden );
-    form->setRowVisible ( hidden, !zip );
-    form->addRow ( "", solid );
-    form->setRowVisible ( solid, !zip );
-    form->addRow ( "文件说明", comment );
-    form->setRowVisible ( comment, zip );
-    const bool split = volumes->isEnabled () && volumes->currentText ().trimmed () != "不分卷"
-                    && !volumes->currentText ().trimmed ().isEmpty ();
-    comment->setEnabled ( !split || !settings.comment.isEmpty () );
-    if ( split )
-        comment->setPlaceholderText ( "分卷压缩不支持添加注释。" );
-    auto* buttons = new QHBoxLayout;
-    auto *ok = button ( "确定" ), *cancel = button ( "取消" );
-    buttons->addStretch ();
-    buttons->addWidget ( ok );
-    buttons->addWidget ( cancel );
-    form->addRow ( buttons );
-    connect ( ok, &QPushButton::clicked, &dialog, &QDialog::accept );
-    connect ( cancel, &QPushButton::clicked, &dialog, &QDialog::reject );
-    if ( dialog.exec () != QDialog::Accepted )
+QStringList methodsFor ( const QString& format )
+{
+    return canonicalFormat ( format ) == "zip"
+        ? QStringList{ "Deflate", "XZ", "Deflate64", "BZip2", "LZMA", "PPMd", "Copy" }
+        : QStringList{ "LZMA2", "LZMA", "BZip2", "PPMd", "Copy" };
+}
+}
+void PackDialog::loadCodec ()
+{
+    const auto suffix = format->currentData ().toString ();
+    const auto key = suffix == "exe" ? QStringLiteral ( "7z" ) : suffix;
+    const bool supported = key == "zip" || key == "zipx" || key == "7z";
+    settings.forceZip64 = key == "zip" && options.enabled ( "forceZip64" );
+    settings.threads = std::clamp ( options.number ( "threads" ), 0, 32 );
+    settings.independentThreads = false;
+    settings.method.clear ();
+    if ( !supported )
         return;
-    settings.method    = method->currentData ().toString ();
-    settings.threads   = threads->value ();
-    settings.hideNames = hidden->isChecked ();
-    settings.solid     = solid->isChecked ();
-    settings.comment   = comment->toPlainText ();
+    const auto changed = codecChanges.constFind ( key );
+    if ( changed != codecChanges.cend () )
+    {
+        settings.method = changed->first;
+        settings.threads = changed->second;
+        settings.independentThreads = true;
+        return;
+    }
+    const auto method = options.get ( "packMethod-" + key ).toString ();
+    if ( methodsFor ( suffix ).contains ( method ) )
+        settings.method = method;
+    const auto limit = options.get ( "packThreads-" + key );
+    if ( limit.isValid () )
+    {
+        settings.threads = std::clamp ( limit.toInt (), 0, 32 );
+        settings.independentThreads = true;
+    }
+}
+void PackDialog::createAdvancedPane ()
+{
+    advancedPane = new QFrame;
+    advancedPane->setObjectName ( "packAdvancedPane" );
+    advancedPane->setStyleSheet (
+        "QFrame#packAdvancedPane{border:1px solid " + colors ().line.name () + ";border-radius:6px;}"
+    );
+    advancedPane->setFixedWidth ( 390 );
+    advancedPane->hide ();
+    auto* pane = new QVBoxLayout ( advancedPane );
+    pane->setContentsMargins ( 11, 11, 11, 11 );
+    pane->setSpacing ( 10 );
+    auto* title = heading ( {} );
+    pane->addWidget ( title );
+    pane->addWidget ( line () );
+
+    auto* form = new QFormLayout;
+    form->setFieldGrowthPolicy ( QFormLayout::AllNonFixedFieldsGrow );
+    form->setHorizontalSpacing ( 12 );
+    form->setVerticalSpacing ( 6 );
+    auto* method = new ComboBox;
+    method->setObjectName ( "packMethod" );
+    form->addRow ( "压缩方法", method );
+    auto* encryption = new QLabel ( "AES-256" );
+    form->addRow ( "加密算法", encryption );
+    auto* solid = new ComboBox;
+    solid->setObjectName ( "solidBlockMiB" );
+    solid->addItem ( "非固实", -1 );
+    for ( int size = 1; size <= 4096; size *= 2 )
+        solid->addItem ( QString::number ( size ) + " MB", size );
+    solid->addItem ( "固实", 0 );
+    solid->setCurrentIndex ( solid->findData ( settings.solid ? settings.solidMiB : -1 ) );
+    form->addRow ( "固实数据大小", solid );
+    auto* threads = new ComboBox;
+    threads->setObjectName ( "packThreads" );
+    threads->addItem ( "自动", 0 );
+    for ( int n = 1; n <= std::clamp ( QThread::idealThreadCount (), 1, 32 ); ++n )
+        threads->addItem ( QString::number ( n ), n );
+    form->addRow ( "CPU 线程数", threads );
+    for ( auto* field : QList<QWidget*>{ method, encryption, solid, threads } )
+        form->labelForField ( field )->setMinimumWidth ( 156 );
+    pane->addLayout ( form );
+
+    auto* hidden = new QCheckBox ( "文件名加密" );
+    hidden->setObjectName ( "packHideNames" );
+    hidden->setChecked ( settings.hideNames );
+    pane->addWidget ( hidden );
+    tarLinks = new QCheckBox ( "保存硬链接" );
+    tarLinks->setObjectName ( "packTarHardLinks" );
+    tarLinks->setChecked ( options.enabled ( "tarHardLinks" ) );
+    pane->addWidget ( tarLinks );
+    useComment = new QCheckBox ( "文件说明" );
+    saveComment = new QCheckBox ( "下次使用此说明" );
+    useComment->setObjectName ( "packUseComment" );
+    saveComment->setObjectName ( "packSaveComment" );
+    useComment->setChecked ( options.enabled ( "useZipComment" ) );
+    saveComment->setChecked ( options.enabled ( "rememberZipComment" ) );
+    comment = new CommentControl ( options, "packComment",
+        saveComment->isChecked () ? options.get ( "savedZipComment" ).toString () : QString{} );
+    comment->setMinimumHeight ( 70 );
+    comment->setMaximumHeight ( 138 );
+    auto* commentRow = new QHBoxLayout;
+    commentRow->addWidget ( useComment );
+    commentRow->addStretch ();
+    commentRow->addWidget ( saveComment );
+    pane->addLayout ( commentRow );
+    pane->addWidget ( comment );
+    pane->addStretch ();
+
+    auto allowComment = [ this ] {
+        const auto text = volumes->currentText ().trimmed ();
+        const bool split = volumes->isEnabled () && !text.isEmpty () && text != "不分卷";
+        useComment->setEnabled ( !split || useComment->isChecked () );
+        comment->setEnabled ( !split && useComment->isChecked () );
+        saveComment->setEnabled ( !split && useComment->isChecked () );
+        comment->setPlaceholderText ( split ? "分卷压缩不支持添加说明。" : "" );
+    };
+    connect ( useComment, &QCheckBox::toggled, this, allowComment );
+    connect ( volumes, &QComboBox::currentTextChanged, this, allowComment );
+    connect ( hidden, &QCheckBox::toggled, this, [ this ] ( bool yes ) { settings.hideNames = yes; } );
+    connect ( solid, &QComboBox::currentIndexChanged, this, [ this, solid ] {
+        const int value = solid->currentData ().toInt ();
+        settings.solid = value != -1;
+        settings.solidMiB = std::max ( 0, value );
+    } );
+    auto changeCodec = [ this, method, threads ] {
+        const auto suffix = format->currentData ().toString ();
+        settings.method = method->currentData ().toString ();
+        settings.threads = threads->currentData ().toInt ();
+        settings.independentThreads = true;
+        codecChanges.insert ( suffix == "exe" ? QStringLiteral ( "7z" ) : suffix,
+                              qMakePair ( settings.method, settings.threads ) );
+    };
+    connect ( method, &QComboBox::currentIndexChanged, this, changeCodec );
+    connect ( threads, &QComboBox::currentIndexChanged, this, changeCodec );
+
+    auto displayFormat = [ =, this ] {
+        const auto suffix = format->currentData ().toString ();
+        const auto fmt = canonicalFormat ( suffix );
+        const bool zip = fmt == "zip", seven = fmt == "7z";
+        title->setText ( zip ? "ZIP/ZIPX 压缩设置" : seven ? "7Z 压缩设置" : "TAR 压缩设置" );
+        form->setRowVisible ( method, zip || seven );
+        form->setRowVisible ( encryption, zip );
+        form->setRowVisible ( solid, seven );
+        form->setRowVisible ( threads, zip || seven );
+        hidden->setVisible ( seven );
+        tarLinks->setVisible ( fmt.startsWith ( "tar" ) );
+        for ( auto* field : QList<QWidget*>{ useComment, saveComment, comment } )
+            field->setVisible ( zip );
+        const QSignalBlocker blockMethod ( method ), blockThreads ( threads );
+        if ( zip || seven )
+        {
+            method->clear ();
+            method->addItem ( suffix == "zipx" ? "自动（XZ）" : zip ? "自动（Deflate）" : "自动（LZMA2）", QString{} );
+            for ( const auto& item : methodsFor ( suffix ) )
+                method->addItem ( item, item );
+            method->setCurrentIndex ( std::max ( 0, method->findData ( settings.method ) ) );
+            // An explicit per-format limit may have been saved on another machine.
+            if ( threads->findData ( settings.threads ) < 0 )
+                threads->addItem ( QString::number ( settings.threads ), settings.threads );
+            threads->setCurrentIndex ( threads->findData ( settings.threads ) );
+        }
+        allowComment ();
+        showAdvancedPane ();
+    };
+    connect ( format, &QComboBox::currentIndexChanged, this, displayFormat );
+    displayFormat ();
+}
+
+void PackDialog::showAdvancedPane ()
+{
+    const bool show = more->isChecked () && advanced->isChecked () && advanced->isEnabled ();
+    advanced->setText ( show ? "« 高级设置" : "高级设置 »" );
+    if ( show == !advancedPane->isHidden () )
+        return;
+    const auto available = screen ()->availableGeometry ();
+    const int before = width ();
+    if ( show )
+    {
+        // Keep the file list at its current width when there is room.
+        const int room = available.width () - layout ()->minimumSize ().width () - 32;
+        advancedPane->setFixedWidth ( std::clamp ( room, 308, 390 ) );
+    }
+    advancedPane->setVisible ( show );
+    layout ()->activate ();
+    if ( show )
+    {
+        resize ( std::min ( available.width () - 20, before + advancedPane->width () + 10 ), height () );
+        // A small display may have room for only part of the extra width.
+        // Undo just that amount on close, preserving any manual resizing.
+        addedWidth = width () - before;
+    }
+    else
+        resize ( before - addedWidth, height () );
+    if ( show && isVisible () && frameGeometry ().right () > available.right () )
+        move ( std::max ( available.left (), available.right () - frameGeometry ().width () + 1 ), y () );
 }
 
 void PackDialog::accept ()
@@ -668,6 +883,26 @@ void PackDialog::accept ()
         return;
     }
     settings.format = format->currentData ().toString ();
+    settings.comment = canonicalFormat ( settings.format ) == "zip" && useComment->isChecked ()
+        ? comment->toPlainText () : QString{};
+    settings.storeHardLinks = canonicalFormat ( settings.format ).startsWith ( "tar" ) && tarLinks->isChecked ();
+    if ( options.enabled ( "excludeFiles" ) )
+    {
+        try
+        {
+            settings.excludedSuffixes = Pack::parseSuffixes ( options.get ( "excludedTypes" ).toString () );
+        }
+        catch ( const Error& error )
+        {
+            report ( this, "压缩设置", error.message, error.detail );
+            return;
+        }
+        if ( discard->isChecked () && !settings.excludedSuffixes.isEmpty () )
+        {
+            report ( this, windowTitle (), "已按扩展名排除文件。请取消压缩后删除，以保留未打包的源文件。" );
+            return;
+        }
+    }
     if ( !path.endsWith ( "." + settings.format, Qt::CaseInsensitive ) )
         path += "." + settings.format;
     if ( canonicalFormat ( settings.format ) == "zip"
@@ -687,11 +922,20 @@ void PackDialog::accept ()
     settings.level =
         settings.format == "zpaq" ? levels->currentIndex () : mx[ std::clamp ( levels->currentIndex (), 0, 3 ) ];
     settings.verify    = verify->isChecked ();
+    // Explicit user methods (including LZMA on existing profiles) take precedence.
+    if ( settings.format == "zipx" && settings.method.isEmpty () && settings.level > 0 )
+        settings.method = "XZ";
     settings.path      = QFileInfo ( path ).absoluteFilePath ();
     settings.volumeMiB = 0;
     auto text          = volumes->currentText ().trimmed ().toUpper ();
     if ( volumes->isEnabled () && !text.isEmpty () && text != "不分卷" )
     {
+        // Keep the editable field in MiB. Round the decimal DVD capacity down
+        // so a volume fits on a disc with 4,700,000,000 available bytes.
+        if ( text == "4.7 GB (DVD)" )
+            text = QString::number ( 4700000000LL / ( 1024 * 1024 ) ) + " MB";
+        else if ( volumes->findText ( volumes->currentText () ) >= 0 )
+            text = text.section ( " (", 0, 0 );
         const auto match = QRegularExpression ( R"(^(\d+)\s*(M|G)?I?B?$)" ).match ( text );
         qint64     n     = match.captured ( 1 ).toLongLong ();
         if ( !match.hasMatch () || n < 1 || n > 1048576 )
@@ -761,6 +1005,26 @@ void PackDialog::accept ()
     options.set ( "format", settings.format );
     options.set ( "level", levels->currentIndex () );
     options.set ( "verify", settings.verify );
+    for ( auto it = codecChanges.cbegin (); it != codecChanges.cend (); ++it )
+    {
+        options.set ( "packMethod-" + it.key (), it->first );
+        options.set ( "packThreads-" + it.key (), it->second );
+    }
+    if ( useComment->isChecked () != options.enabled ( "useZipComment" )
+         || saveComment->isChecked () != options.enabled ( "rememberZipComment" )
+         || ( saveComment->isChecked () && comment->toPlainText () != options.get ( "savedZipComment" ).toString () ) )
+    {
+        options.set ( "useZipComment", useComment->isChecked () );
+        options.set ( "rememberZipComment", saveComment->isChecked () );
+        options.set ( "savedZipComment", saveComment->isChecked () ? comment->toPlainText () : QString{} );
+    }
+    if ( canonicalFormat ( settings.format ).startsWith ( "tar" ) )
+        options.set ( "tarHardLinks", settings.storeHardLinks );
+    if ( canonicalFormat ( settings.format ) == "7z" )
+    {
+        options.set ( "packHideNames", settings.hideNames );
+        options.set ( "solidBlockMiB", settings.solid ? settings.solidMiB : -1 );
+    }
     QDialog::accept ();
 }
 void PackDialog::dragEnterEvent ( QDragEnterEvent* e )
@@ -1063,6 +1327,10 @@ ExtractDialog::ExtractDialog (
     remember->setChecked ( prefs.enabled ( "rememberExtract" ) );
     afterEnabled = new QCheckBox ( "解压成功后：" );
     afterEnabled->setObjectName ( "extractAfterEnabled" );
+    conflict = new ComboBox;
+    conflict->setObjectName ( "extractConflict" );
+    conflict->addItems ( { "自动重命名", "跳过", "逐个询问" } );
+    conflict->setCurrentIndex ( std::clamp ( prefs.number ( "conflict" ), 0, 2 ) );
     after = new ComboBox;
     after->setObjectName ( "extractAfter" );
     after->addItems ( { "删除压缩文件", "退出程序", "删除压缩文件并退出" } );
@@ -1106,6 +1374,8 @@ ExtractDialog::ExtractDialog (
     lower->setColumnStretch ( 1, 1 );
     lower->addWidget ( ok, 1, 2 );
     lower->addWidget ( cancel, 1, 3 );
+    lower->addWidget ( new QLabel ( "遇到同名文件" ), 2, 0 );
+    lower->addWidget ( conflict, 2, 1 );
     layout->addLayout ( lower );
     connect (
         paths->selectionModel (),
@@ -1228,7 +1498,10 @@ void ExtractDialog::accept ()
             report ( this, windowTitle (), "选定解压、嵌套压缩文件或分卷文件不能在解压后自动删除。" );
             return;
         }
-        if ( remove && !confirm ( this, windowTitle (), "解压全部文件成功后，将原压缩文件移至回收站。", "继续" ) )
+        const auto message = options.enabled ( "useTrashWhenDelete", true )
+            ? "解压全部文件成功后，将原压缩文件移至回收站。"
+            : "解压全部文件成功后，将再次询问是否永久删除原压缩文件。永久删除无法撤销。";
+        if ( remove && !confirm ( this, windowTitle (), message, "继续" ) )
             return;
     }
     recycle             = afterEnabled->isChecked () && after->currentIndex () != 1;
@@ -1237,6 +1510,9 @@ void ExtractDialog::accept ()
     if ( !selected->isChecked () )
         request.selection.clear ();
     options.set ( "rememberExtract", remember->isChecked () );
+    conflictPolicy = conflict->currentIndex ();
+    if ( remember->isChecked () )
+        options.set ( "conflict", conflictPolicy );
     options.set ( "named", remember->isChecked () ? named->isChecked () : true );
     if ( !nested && !selected->isChecked () && archive.volumes == 1 )
     {
@@ -1504,16 +1780,64 @@ void PreviewDialog::wheelEvent ( QWheelEvent* e )
 
 namespace
 {
+class DigestListDialog final : public QDialog
+{
+public:
+    using QDialog::QDialog;
+    std::function<bool ( const QStringList& )> load;
+protected:
+    void dragEnterEvent ( QDragEnterEvent* event ) override
+    {
+        if ( load && !localPaths ( event->mimeData () ).isEmpty () )
+            event->acceptProposedAction ();
+    }
+    void dropEvent ( QDropEvent* event ) override
+    {
+        if ( load && load ( localPaths ( event->mimeData () ) ) )
+            event->acceptProposedAction ();
+    }
+};
+
 class MemberDigestModel final : public QAbstractTableModel
 {
     const QStringList   columns{ "路径", "文件大小", "CRC32", "SHA-1", "SHA-256", "MD5" };
     QList<MemberDigest> rows;
+    bool uppercase = false;
 
 public:
     explicit MemberDigestModel ( QList<MemberDigest> values, QObject* parent )
         : QAbstractTableModel ( parent )
         , rows ( std::move ( values ) )
     {
+    }
+    void replace ( QList<MemberDigest> files )
+    {
+        beginResetModel ();
+        rows = std::move ( files );
+        endResetModel ();
+    }
+    void showArchive ( const MemberDigest& file, bool show )
+    {
+        if ( show )
+        {
+            beginInsertRows ( {}, 0, 0 );
+            rows.prepend ( file );
+            endInsertRows ();
+        }
+        else
+        {
+            beginRemoveRows ( {}, 0, 0 );
+            rows.removeFirst ();
+            endRemoveRows ();
+        }
+    }
+    void setUppercase ( bool enabled )
+    {
+        if ( uppercase == enabled )
+            return;
+        uppercase = enabled;
+        if ( !rows.isEmpty () )
+            emit dataChanged ( index ( 0, 2 ), index ( rowCount () - 1, columnCount () - 1 ) );
     }
     int rowCount ( const QModelIndex& parent = {} ) const override
     {
@@ -1538,33 +1862,38 @@ public:
             return native ( row.path );
         if ( row.size < 0 )
             return QStringLiteral ( "-" );
+        const auto show = [this] ( const QString& value ) { return uppercase ? value.toUpper () : value.toLower (); };
         switch ( item.column () )
         {
         case 1:
             return row.size;
         case 2:
-            return row.values.crc32;
+            return show ( row.values.crc32 );
         case 3:
-            return row.values.sha1;
+            return show ( row.values.sha1 );
         case 4:
-            return row.values.sha256;
+            return show ( row.values.sha256 );
         case 5:
-            return row.values.md5;
+            return show ( row.values.md5 );
         }
         return {};
     }
 };
 } // namespace
 
+static void showDigestTable ( QWidget* parent, Options& prefs, QList<MemberDigest> rows, bool local,
+                              const Archive* archive = nullptr );
+
 void showMemberDigests (
     QWidget*           parent,
     Options&           prefs,
     const Archive&     archive,
     const QStringList& paths,
-    QString&           password
+    QString&           password,
+    bool               all
 )
 {
-    if ( paths.isEmpty () )
+    if ( !all && paths.isEmpty () )
         return;
     auto                secret = password;
     QList<MemberDigest> rows;
@@ -1574,15 +1903,32 @@ void showMemberDigests (
              "校验和信息",
              [ & ] ( Engine& engine )
              {
-                 rows = engine.memberDigests ( archive, paths, secret );
+                 rows = engine.memberDigests ( archive, paths, secret, all );
              },
              &secret,
              archive.nativeZip
          ) )
         return;
     password = std::move ( secret );
-    QDialog dialog ( parent );
-    dialog.setObjectName ( "memberDigestDialog" );
+    showDigestTable ( parent, prefs, std::move ( rows ), false, all ? &archive : nullptr );
+}
+
+void showFileDigests ( QWidget* parent, Options& prefs, const QStringList& files )
+{
+    QList<MemberDigest> rows;
+    if ( !files.isEmpty () && !runJob ( parent, prefs, "校验和信息", [&] ( Engine& engine ) {
+             rows = engine.fileDigests ( files );
+         } ) )
+        return;
+    showDigestTable ( parent, prefs, std::move ( rows ), true );
+}
+
+static void showDigestTable ( QWidget* parent, Options& prefs, QList<MemberDigest> rows, bool local,
+                              const Archive* archive )
+{
+    DigestListDialog dialog ( parent );
+    dialog.setObjectName ( local ? "fileDigestDialog" : "memberDigestDialog" );
+    dialog.setAcceptDrops ( local );
     dialog.setWindowTitle ( "校验和信息" );
     dialog.setWindowFlag ( Qt::WindowMinMaxButtonsHint );
     dialog.resize ( 850, 510 );
@@ -1592,13 +1938,18 @@ void showMemberDigests (
 
     auto* table = new QTableView ( &dialog );
     auto* proxy = new QSortFilterProxyModel ( table );
-    proxy->setSourceModel ( new MemberDigestModel ( std::move ( rows ), proxy ) );
+    auto* digestModel = new MemberDigestModel ( std::move ( rows ), proxy );
+    digestModel->setUppercase ( prefs.enabled ( "digestUppercase" ) );
+    proxy->setSourceModel ( digestModel );
     proxy->setFilterCaseSensitivity ( Qt::CaseInsensitive );
     proxy->setFilterKeyColumn ( -1 );
     proxy->setSortCaseSensitivity ( Qt::CaseInsensitive );
-    proxy->sort ( 0 );
+    if ( !archive )
+        proxy->sort ( 0 );
     table->setModel ( proxy );
-    table->setObjectName ( "memberDigests" );
+    table->setObjectName ( local ? "fileDigests" : "memberDigests" );
+    table->setTextElideMode ( Qt::ElideMiddle );
+    table->horizontalHeader ()->setStretchLastSection ( true );
     table->setStyleSheet ( "QTableView::item {padding-left:2px;} QHeaderView::section {padding:1px 4px;}" );
     table->setShowGrid ( false );
     table->setWordWrap ( false );
@@ -1626,20 +1977,25 @@ void showMemberDigests (
     copy->setShortcutContext ( Qt::WidgetShortcut );
 
     auto* options = new QGroupBox ( "选项" );
-    auto* fields  = new QHBoxLayout ( options );
-    fields->setContentsMargins ( 5, 3, 5, 3 );
+    auto* lines   = new QVBoxLayout ( options );
+    lines->setContentsMargins ( 5, 3, 5, 3 );
+    auto* fields = new QHBoxLayout;
+    lines->addLayout ( fields );
     for ( int i = 1; i < proxy->columnCount (); ++i )
     {
         auto* field = new QCheckBox ( proxy->headerData ( i, Qt::Horizontal ).toString () );
-        field->setChecked ( i != 1 );
+        const auto key = i == 1 ? QStringLiteral ( "digestShowSize" ) : "digest-" + field->text ();
+        field->setObjectName ( key );
+        field->setChecked ( prefs.enabled ( key, i != 1 ) );
         table->setColumnHidden ( i, !field->isChecked () );
         QObject::connect (
             field,
             &QCheckBox::toggled,
             table,
-            [ table, i ] ( bool checked )
+            [ table, i, &prefs, key ] ( bool checked )
             {
                 table->setColumnHidden ( i, !checked );
+                prefs.set ( key, checked );
             }
         );
         fields->addWidget ( field, i == 1 ? 3 : 2 );
@@ -1656,29 +2012,101 @@ void showMemberDigests (
     layout->addWidget ( options );
     auto* progress = new QProgressBar;
     progress->setTextVisible ( false );
-    progress->setValue ( 100 );
+    progress->setValue ( !local || digestModel->rowCount () ? 100 : 0 );
     progress->setFixedHeight ( 22 );
     layout->addWidget ( progress );
     layout->addWidget ( table, 1 );
 
     auto* bottom = new QHBoxLayout;
     auto* open   = button ( "打开" );
-    auto* status = new QLabel ( "操作已完成。" );
+    const auto statusText = [digestModel, local] {
+        return !local || digestModel->rowCount () ? QStringLiteral ( "操作已完成。" )
+                                                 : QStringLiteral ( "拖入文件或点击“打开”选择一个或多个文件。" );
+    };
+    auto* status = new QLabel ( statusText () );
+    status->setObjectName ( "digestStatus" );
+    auto* upper = new QCheckBox ( "以大写显示" );
+    upper->setObjectName ( "digestUppercase" );
+    upper->setChecked ( prefs.enabled ( "digestUppercase" ) );
+    QObject::connect ( upper, &QCheckBox::toggled, digestModel, [digestModel, &prefs] ( bool state ) {
+        prefs.set ( "digestUppercase", state );
+        digestModel->setUppercase ( state );
+    } );
     auto* done   = button ( "确定", true );
     open->setMinimumWidth ( 88 );
     done->setMinimumWidth ( 88 );
     done->setDefault ( true );
     bottom->addWidget ( open );
+    bottom->addWidget ( upper );
     bottom->addWidget ( status, 1 );
     bottom->addWidget ( done );
     layout->addLayout ( bottom );
+    // The Tools command always lists stored entries. This switch adds a row for
+    // the archive on disk. It does not re-extract members or change selections.
+    std::optional<MemberDigest> current;
+    if ( archive )
+    {
+        auto* include = new QCheckBox ( "当前压缩文件的校验和信息" );
+        include->setObjectName ( "checksumArchiveFiles" );
+        lines->addWidget ( include, 0, Qt::AlignLeft );
+        const auto change = [&, include] ( bool show ) {
+            if ( !show && !current )
+                return;
+            if ( show && !current && !runJob ( dialog.isVisible () ? &dialog : parent, prefs, "校验和信息",
+                    [&] ( Engine& engine ) {
+                        const QFileInfo file ( archive->path );
+                        if ( file.lastModified () != archive->modified || file.size () != archive->size )
+                            throw Error{ "压缩文件已更改，请重新打开。", archive->path };
+                        current = engine.fileDigests ( { archive->path } ).constFirst ();
+                    } ) )
+            {
+                include->setChecked ( false );
+                return;
+            }
+            digestModel->showArchive ( *current, show );
+            prefs.set ( "checksumArchiveFiles", show );
+            if ( !find->text ().isEmpty () )
+                status->setText ( QString ( "找到 %1 项" ).arg ( proxy->rowCount () ) );
+        };
+        QObject::connect ( include, &QCheckBox::clicked, &dialog, change );
+        if ( prefs.enabled ( "checksumArchiveFiles" ) )
+        {
+            include->setChecked ( true );
+            change ( true );
+        }
+    }
+    if ( local )
+    {
+        dialog.load = [&] ( const QStringList& files ) {
+            QList<MemberDigest> fresh;
+            if ( files.isEmpty () || !runJob ( &dialog, prefs, "校验和信息", [&] ( Engine& engine ) {
+                     fresh = engine.fileDigests ( files );
+                 } ) )
+                return false;
+            digestModel->replace ( std::move ( fresh ) );
+            progress->setValue ( 100 );
+            find->clear ();
+            status->setText ( statusText () );
+            return true;
+        };
+        QObject::connect ( table, &QTableView::doubleClicked, &dialog, [&] ( const QModelIndex& index ) {
+            if ( index.isValid () )
+                showDigest ( &dialog, prefs, index.siblingAtColumn ( 0 ).data ().toString () );
+        } );
+    }
     QObject::connect (
         open,
         &QPushButton::clicked,
         &dialog,
         [ & ]
         {
-            showDigest ( &dialog, prefs, {} );
+            const auto files = QFileDialog::getOpenFileNames ( &dialog, "选择文件" );
+            if ( files.isEmpty () )
+                return;
+            if ( local )
+                dialog.load ( files );
+            else
+                showFileDigests ( &dialog, prefs, files );
         }
     );
     QObject::connect ( done, &QPushButton::clicked, &dialog, &QDialog::accept );
@@ -1696,11 +2124,11 @@ void showMemberDigests (
         find,
         &QLineEdit::textChanged,
         proxy,
-        [ proxy, status ] ( const QString& text )
+        [ proxy, status, statusText ] ( const QString& text )
         {
             proxy->setFilterFixedString ( text );
             status->setText (
-                text.isEmpty () ? QStringLiteral ( "操作已完成。" )
+                text.isEmpty () ? statusText ()
                                 : QString ( "找到 %1 项" ).arg ( proxy->rowCount () )
             );
         }
@@ -1735,14 +2163,17 @@ void showDigest ( QWidget* parent, Options& prefs, QString file )
     auto* path   = new QLineEdit ( native ( file ) );
     path->setReadOnly ( true );
     form->addRow ( "文件路径", path );
-    form->addRow ( "文件大小", new QLabel ( formatSize ( QFileInfo ( file ).size () ) ) );
+    auto* sizeLabel = new QLabel ( formatSize ( QFileInfo ( file ).size () ) );
+    sizeLabel->setObjectName ( "digestSizeLabel" );
+    form->addRow ( "文件大小", sizeLabel );
+    form->setRowVisible ( sizeLabel, prefs.enabled ( "digestShowSize" ) );
     QStringList       labels = { "CRC32", "MD5", "SHA-256", "SHA-512" };
     QStringList       values = { digest.crc32, digest.md5, digest.sha256, digest.sha512 };
     QList<QLineEdit*> results;
     for ( int i = 0; i < labels.size (); ++i )
     {
         auto* row  = new QHBoxLayout;
-        auto* line = new QLineEdit ( values[ i ] );
+        auto* line = new QLineEdit ( prefs.enabled ( "digestUppercase" ) ? values[ i ].toUpper () : values[ i ].toLower () );
         results << line;
         line->setObjectName ( "digest-" + labels.at ( i ) );
         line->setReadOnly ( true );
@@ -1799,6 +2230,16 @@ void showDigest ( QWidget* parent, Options& prefs, QString file )
     layout->addLayout ( form );
     auto* bottom = new QHBoxLayout;
     auto* upper  = new QCheckBox ( "以大写显示" );
+    upper->setObjectName ( "digestUppercase" );
+    upper->setChecked ( prefs.enabled ( "digestUppercase" ) );
+    auto* size = new QCheckBox ( "文件大小" );
+    size->setObjectName ( "digestShowSize" );
+    size->setChecked ( prefs.enabled ( "digestShowSize" ) );
+    QObject::connect ( size, &QCheckBox::toggled, &dialog, [form, sizeLabel, &prefs] ( bool enabled ) {
+        form->setRowVisible ( sizeLabel, enabled );
+        prefs.set ( "digestShowSize", enabled );
+    } );
+    bottom->addWidget ( size );
     auto *all = button ( "复制全部" ), *close = button ( "关闭" );
     bottom->addWidget ( upper );
     bottom->addStretch ();
@@ -1809,8 +2250,9 @@ void showDigest ( QWidget* parent, Options& prefs, QString file )
         upper,
         &QCheckBox::toggled,
         &dialog,
-        [ = ] ( bool on )
+        [ =, &prefs ] ( bool on )
         {
+            prefs.set ( "digestUppercase", on );
             for ( int i = 0; i < results.size (); ++i )
             {
                 results[ i ]->setText ( on ? values[ i ].toUpper () : values[ i ].toLower () );

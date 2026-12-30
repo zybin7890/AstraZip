@@ -6,6 +6,7 @@
 #include "navigator.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
@@ -32,6 +33,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QShortcut>
 #include <QStackedWidget>
@@ -39,9 +41,15 @@
 #include <QStatusBar>
 #include <QStyleOptionMenuItem>
 #include <QTimer>
+#include <QThread>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWindow>
+#ifdef Q_OS_WIN
+#include "drag_win.h"
+#include <qt_windows.h>
+#include <shellapi.h>
+#endif
 
 namespace az
 {
@@ -149,8 +157,12 @@ bool canOpenExternally ( const QString& file )
 }
 } // namespace
 
-Window::Window ( const QString& file )
+Window::Window ( const QString& file, const QString& editor, ArchiveRemoval remove )
     : prefs ( file )
+    , documentEditor ( editor )
+    , removeArchiveFile ( remove ? std::move ( remove ) : [] ( const QString& path, bool permanent ) {
+        return permanent ? QFile::remove ( path ) : QFile::moveToTrash ( path );
+    } )
 {
     setObjectName ( "astraZip" );
     applyTheme ( prefs );
@@ -271,6 +283,25 @@ void Window::buildUi ()
             newWindow ();
         }
     );
+#ifdef Q_OS_WIN
+    command (
+        file,
+        "adminWindow",
+        "新建管理员窗口...",
+        "",
+        [ this ]
+        {
+            if ( !confirm ( this, "新建管理员窗口", "以管理员身份打开一个新的 AstraZip 窗口？", "继续" ) )
+                return;
+            const auto exe = native ( QCoreApplication::applicationFilePath () ).toStdWString ();
+            const auto result = ShellExecuteW (
+                reinterpret_cast<HWND> ( winId () ), L"runas", exe.c_str (), nullptr, nullptr, SW_SHOWNORMAL
+            );
+            if ( reinterpret_cast<INT_PTR> ( result ) <= 32 && GetLastError () != ERROR_CANCELLED )
+                report ( this, "新建管理员窗口", "无法以管理员身份启动 AstraZip。" );
+        }
+    );
+#endif
     command (
         file,
         "saveAs",
@@ -288,7 +319,17 @@ void Window::buildUi ()
         "Ctrl+Del",
         [ this ]
         {
-            trashArchive ();
+            deleteArchive ( !prefs.enabled ( "useTrashWhenDelete", true ) );
+        }
+    );
+    command (
+        file,
+        "deletePermanent",
+        "永久删除压缩文件...",
+        "",
+        [ this ]
+        {
+            deleteArchive ( true );
         }
     );
     command (
@@ -668,10 +709,14 @@ void Window::buildUi ()
         "",
         [ this ] ( bool checked )
         {
+            prefs.set ( "alwaysOnTop", checked );
             toggleTop ( checked );
         }
     );
     top->setCheckable ( true );
+    top->setChecked ( prefs.enabled ( "alwaysOnTop" ) );
+    if ( top->isChecked () )
+        toggleTop ( true );
     command (
         view,
         "theme",
@@ -728,7 +773,10 @@ void Window::buildUi ()
         "",
         [ this ]
         {
-            showDigest ( this, prefs, ready () ? archive.path : QString{} );
+            if ( ready () )
+                showMemberDigests ( this, prefs, archive, {}, password, true );
+            else
+                showFileDigests ( this, prefs );
         }
     );
     command (
@@ -738,7 +786,7 @@ void Window::buildUi ()
         "",
         [ this ]
         {
-            showDigest ( this, prefs, {} );
+            showFileDigests ( this, prefs );
         }
     );
     command (
@@ -912,6 +960,25 @@ void Window::shortcuts ()
         connect ( new QShortcut ( shortcut, this ), &QShortcut::activated, this, fn );
     };
     key ( Qt::Key_Backspace, &Window::goUp );
+    for ( const int delta : { -1, 1 } )
+    {
+        key (
+            QKeyCombination ( Qt::AltModifier, delta < 0 ? Qt::Key_Left : Qt::Key_Right ),
+            [ this, delta ]
+            {
+                if ( ready () && prefs.enabled ( "bandizipShortcuts" ) )
+                    nav->moveInHistory ( delta );
+            }
+        );
+        key (
+            QKeyCombination ( Qt::ControlModifier | Qt::KeypadModifier, delta < 0 ? Qt::Key_Minus : Qt::Key_Plus ),
+            [ this, delta ]
+            {
+                if ( ready () && prefs.enabled ( "bandizipShortcuts" ) )
+                    nav->stepView ( delta );
+            }
+        );
+    }
     for ( auto k : { Qt::Key_Return, Qt::Key_Enter } )
         key (
             k,
@@ -950,6 +1017,7 @@ void Window::shortcuts ()
 }
 void Window::applyOptions ()
 {
+    refreshReadLock ();
     // Reuse the existing actions so their enablement and confirmation prompts stay intact.
     const bool bandizip = prefs.enabled ( "bandizipShortcuts" );
     auto bind = [ this, bandizip ] ( const QString& name, QList<QKeySequence> layout )
@@ -960,6 +1028,12 @@ void Window::applyOptions ()
         action->setShortcuts ( bandizip ? layout : action->property ( "standardKeys" ).value<QList<QKeySequence>> () );
     };
     bind ( "saveAs", {} );
+#ifdef Q_OS_WIN
+    bind ( "adminWindow", { QKeySequence ( "Ctrl+Alt+N" ) } );
+    commands[ "adminWindow" ]->setVisible ( bandizip );
+#endif
+    bind ( "deletePermanent", { QKeySequence ( "Ctrl+Shift+Del" ) } );
+    commands[ "deletePermanent" ]->setVisible ( bandizip );
     bind ( "top", { QKeySequence ( "Ctrl+Shift+A" ) } );
     bind ( "close", { QKeySequence ( "F4" ), QKeySequence ( "Ctrl+F4" ) } );
     bind ( "remove", { QKeySequence ( "Del" ), QKeySequence ( "Ctrl+D" ) } );
@@ -1027,6 +1101,7 @@ void Window::updateState ()
         commands[ key ]->setEnabled ( edit );
     commands[ "close" ]->setEnabled ( !archive.path.isEmpty () );
     commands[ "deleteArchive" ]->setEnabled ( has && back.isEmpty () );
+    commands[ "deletePermanent" ]->setEnabled ( has && back.isEmpty () );
     commands[ "rename" ]->setEnabled ( edit && one );
     commands[ "remove" ]->setEnabled ( edit && !selected.isEmpty () );
     commands[ "commentEdit" ]->setEnabled ( edit && archive.format == "zip" );
@@ -1135,6 +1210,7 @@ void Window::closeArchive ()
         start ( true );
         nav->display ( nullptr );
         archive = {};
+        readLock.reset ();
         password.fill ( QChar ( 0 ) );
         password.clear ();
         updateState ();
@@ -1146,6 +1222,17 @@ void Window::closeEvent ( QCloseEvent* event )
         prefs.set ( "geometry", saveGeometry () );
     prefs.sync ();
     QMainWindow::closeEvent ( event );
+    if ( event->isAccepted () )
+    {
+        readLock.reset ();
+        // The main window may outlive its last close event. Release only the
+        // private browsing copies, never a file handed to an external editor.
+        nav->display ( nullptr );
+        archive = {};
+        back.clear ();
+        password.fill ( QChar ( 0 ) );
+        password.clear ();
+    }
 }
 void Window::moveEvent ( QMoveEvent* event )
 {
@@ -1185,11 +1272,24 @@ void Window::openFolder ()
 }
 bool Window::recognized ( const QString& file ) const
 {
-    const auto extras = prefs.get ( "extensions" )
-                            .toString ()
-                            .toLower ()
-                            .split ( QRegularExpression ( "[,; .]+" ), Qt::SkipEmptyParts );
-    return looksLikeArchive ( file ) || extras.contains ( QFileInfo ( file ).suffix ().toLower () );
+    if ( looksLikeArchive ( file ) )
+        return true;
+    const auto extra = prefs.get ( "extensions" ).toString ().trimmed ();
+    if ( extra.isEmpty () || !prefs.enabled ( "customExtensions", true ) || file.endsWith ( ".exe", Qt::CaseInsensitive ) )
+        return false;
+    try
+    {
+        for ( const auto& suffix : Pack::parseSuffixes ( extra ) )
+            if ( file.endsWith ( suffix, Qt::CaseInsensitive ) )
+                return true;
+    }
+    catch ( const Error& )
+    {
+        // Previous versions accepted an unvalidated extension list.
+        return extra.toLower ().split ( QRegularExpression ( "[,; .]+" ), Qt::SkipEmptyParts )
+                             .contains ( QFileInfo ( file ).suffix ().toLower () );
+    }
+    return false;
 }
 void Window::dragEnterEvent ( QDragEnterEvent* event )
 {
@@ -1254,7 +1354,10 @@ void Window::launch ( QStringList args )
     }
     if ( option == "--checksum" )
     {
-        showDigest ( this, prefs, args.value ( 1 ) );
+        if ( args.size () == 2 )
+            showDigest ( this, prefs, args.at ( 1 ) );
+        else
+            showFileDigests ( this, prefs, args.mid ( 1 ) );
         return;
     }
     const bool smart = option == "--smart", choose = option == "--choose", browse = option == "--browse";
@@ -1288,10 +1391,8 @@ void Window::launch ( QStringList args )
         return;
     }
     const int action = smart ? 1 : choose ? 3 : browse ? 0 : prefs.number ( "doubleClick" );
-    if ( action == 1 )
-        runArchiveCommand ( "smart" );
-    else if ( action == 2 )
-        runArchiveCommand ( "named" );
+    if ( action == 1 || action == 2 )
+        runArchiveCommand ( action == 1 ? "smart" : "named", !smart && prefs.enabled ( "offerRecycleAfterSmartOpen" ) );
     else if ( action == 3 )
         extractDialog ( {}, true );
 }
@@ -1302,6 +1403,29 @@ void Window::openPicker ()
         batch ( paths );
     else if ( !paths.isEmpty () )
         openFile ( paths.front () );
+}
+void Window::refreshReadLock ()
+{
+#ifdef Q_OS_WIN
+    const auto& root = back.isEmpty () ? archive : back.constFirst ().archive;
+    if ( root.path.isEmpty () || prefs.enabled ( "shareDelete" ) )
+    {
+        readLock.reset ();
+        return;
+    }
+    auto name = QDir::toNativeSeparators ( root.path );
+    if ( !name.startsWith ( "\\\\?\\" ) )
+        name = name.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + name.mid ( 2 ) : "\\\\?\\" + name;
+    // The archive object does not keep an open stream. Retain a read-only
+    // reference while browsing, allowing reads and writes but no delete sharing.
+    const auto handle = CreateFileW ( reinterpret_cast<LPCWSTR> ( name.utf16 () ), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
+    if ( handle != INVALID_HANDLE_VALUE )
+        readLock.reset ( handle, [] ( void* h ) { CloseHandle ( h ); } );
+    else
+        readLock.reset ();
+#endif
 }
 bool Window::openFile ( const QString& path, int codepage, QString secret, QString folder, bool nested )
 {
@@ -1321,12 +1445,13 @@ bool Window::openFile ( const QString& path, int codepage, QString secret, QStri
          ) )
         return false;
     if ( nested )
-        back.append ( Frame{ archive, nav->directory (), password } );
+        back.append ( Frame{ archive, nav->directory (), password, {} } );
     else if ( file != archive.path )
         back.clear ();
     if ( back.isEmpty () )
         prefs.remember ( file );
     archive  = std::move ( candidate );
+    refreshReadLock ();
     password = std::move ( secret );
     nav->display ( &archive, folder );
     start ( false );
@@ -1470,6 +1595,7 @@ void Window::quickPack ( const QStringList& inputs, const QString& format )
     plan.verify       = prefs.enabled ( "verify", true );
     plan.threads      = prefs.number ( "threads" );
     plan.utf8         = prefs.enabled ( "zipUtf8", true );
+    plan.unicodeExtra = prefs.enabled ( "zipUnicodeExtra" );
     plan.skipThumbs   = prefs.enabled ( "skipThumbs" );
     plan.skipRoot     = prefs.enabled ( "skipRoot" );
     plan.preserveNtfs = prefs.enabled ( "ntfsTime", true );
@@ -1506,6 +1632,11 @@ void Window::createPackages ( const QList<Pack>& plans, bool convert, bool recyc
              convert ? &password : nullptr
          ) )
         return;
+    const auto& last = plans.constLast ();
+    const bool ownFolder = ( last.volumeMiB && !prefs.get ( "packSplitDirectory" ).toString ().isEmpty () )
+                           || ( !last.password.isEmpty () && !prefs.get ( "packEncryptedDirectory" ).toString ().isEmpty () );
+    if ( !convert && !ownFolder && prefs.enabled ( "rememberPackFolder" ) )
+        prefs.set ( "lastPackFolder", QFileInfo ( output ).absolutePath () );
     if ( recycle )
     {
         for ( const auto& p : plans )
@@ -1525,23 +1656,91 @@ void Window::createPackages ( const QList<Pack>& plans, bool convert, bool recyc
     if ( openFile ( output, 0, plans.last ().password ) )
         statusBar ()->showMessage ( "压缩操作已成功完成。", 3500 );
 }
+// Store only a second directory entry for the old data. The editor already
+// stages the new archive next to the original and publishes it atomically.
+static QString linkPreviousVersion ( const Archive& archive )
+{
+    const QFileInfo source ( archive.path );
+    if ( !source.isFile () || source.isSymLink () || source.size () != archive.size ||
+         source.lastModified () != archive.modified )
+        throw Error{ "压缩包已被修改或移动，请重新打开。", archive.path };
+    for ( int number = 1; number <= 256; ++number )
+    {
+        const auto old = archive.path + ( number == 1 ? QStringLiteral ( ".old" )
+                                                       : QStringLiteral ( " (%1).old" ).arg ( number ) );
+        std::error_code error;
+        // create_hard_link never overwrites an existing file, even if another
+        // process created it while the edit was in progress.
+        std::filesystem::create_hard_link ( source.filesystemFilePath (), QFileInfo ( old ).filesystemFilePath (), error );
+        if ( !error )
+            return old;
+        if ( error != std::errc::file_exists )
+            return {};
+    }
+    throw Error{ "同名备份过多，已取消修改。", archive.path };
+}
 bool Window::modify ( const Edit& op, QWidget* owner )
 {
     if ( !ready () || !back.isEmpty () || ( op.mode != Edit::Document && !archive.editable () ) )
         return false;
+    const bool editFiles = op.mode == Edit::Add || op.mode == Edit::Delete || op.mode == Edit::Rename ||
+                           op.mode == Edit::Folder;
+    const bool single = archive.volumes == 1 && !archive.zipxParts;
+    const bool trash = prefs.enabled ( "useTrashWhenDelete", true );
+    if ( editFiles && single && !trash &&
+         !confirm ( owner ? owner : this, "不保留旧版本",
+                    "回收站保护已关闭。保存修改后，无法从回收站恢复原压缩文件。\n" + native ( archive.path ),
+                    "保存修改" ) )
+        return false;
+    QString previous;
+    const auto keepPrevious = [&] ( const Archive& ) {
+        if ( !editFiles || !single || !trash )
+            return;
+        previous = linkPreviousVersion ( archive );
+        if ( !previous.isEmpty () )
+            return;
+        // The candidate is already verified. On drives without hard links,
+        // let the user keep or discard this one edit before atomic publication.
+        bool proceed = false;
+        const auto ask = [&] {
+            auto* active = QApplication::activeModalWidget ();
+            // An overlong component may itself be the reason the .old link
+            // failed. Keep the complete name visible on narrow screens.
+            auto path = native ( archive.path );
+            path.replace ( QRegularExpression ( "([^\\s]{44})(?=\\S)" ), "\\1\n" );
+            proceed = confirm ( active ? active : this, "无法保留旧版本",
+                "无法为原压缩文件创建硬链接。磁盘格式、文件名长度或目录权限可能不支持。\n"
+                "如果继续，本次保存后无法从回收站恢复旧版本。回收站保护仍将保持开启。\n" + path,
+                "仅本次继续" );
+        };
+        if ( QThread::currentThread () == thread () )
+            ask ();
+        else
+            QMetaObject::invokeMethod ( this, ask, Qt::BlockingQueuedConnection );
+        if ( !proceed )
+            throw Error{ "已取消修改。", {}, Error::Cancelled };
+    };
     const auto folder = nav->directory ();
     auto       secret = password;
+    readLock.reset ();
+    const auto restoreLock = qScopeGuard ( [this] { refreshReadLock (); } );
     if ( !runJob (
              owner ? owner : this,
              prefs,
              "修改压缩文件",
              [ & ] ( Engine& engine )
              {
-                 engine.edit ( archive, op, {}, secret );
+                 engine.edit ( archive, op, keepPrevious, secret );
              },
              &secret
          ) )
+    {
+        if ( !previous.isEmpty () )
+            report ( this, "修改未完成", "原文件和备份均已保留。", native ( previous ) );
         return false;
+    }
+    if ( !previous.isEmpty () && !removeArchiveFile ( previous, false ) )
+        report ( this, "修改已保存", "旧版本未能移至回收站，已保留在原文件夹。", native ( previous ) );
     if ( !openFile ( archive.path, archive.codepage, secret, folder ) )
         return false;
     if ( op.mode == Edit::Folder || op.mode == Edit::Rename )
@@ -1612,12 +1811,28 @@ void Window::removeFiles ( QStringList names )
         return;
     modify ( { Edit::Delete, names } );
 }
-void Window::trashArchive ()
+void Window::deleteArchive ( bool permanent )
 {
+    if ( !ready () || !back.isEmpty () )
+        return;
     const auto path = archive.path;
+    if ( permanent )
+    {
+        if ( !confirm ( this, "永久删除压缩文件", "永久删除以下文件？此操作不经过回收站，无法撤销。\n" + native ( path ), "永久删除" ) )
+            return;
+        readLock.reset ();
+        const auto restoreLock = qScopeGuard ( [this] { refreshReadLock (); } );
+        if ( removeArchiveFile ( path, true ) )
+            closeArchive ();
+        else
+            report ( this, "永久删除压缩文件", "无法删除文件。", path );
+        return;
+    }
     if ( !confirm ( this, "删除压缩文件", "将压缩文件移至回收站？\n" + native ( path ), "移至回收站" ) )
         return;
-    if ( QFile::moveToTrash ( path ) )
+    readLock.reset ();
+    const auto restoreLock = qScopeGuard ( [this] { refreshReadLock (); } );
+    if ( removeArchiveFile ( path, false ) )
         closeArchive ();
     else
         report ( this, "删除压缩文件", "无法移到回收站，已保留原文件。", path );
@@ -1626,13 +1841,27 @@ void Window::editComment ()
 {
     QDialog dialog ( this );
     dialog.setWindowTitle ( "压缩文件注释" );
-    dialog.resize ( 470, 275 );
+    dialog.setObjectName ( "archiveCommentEditor" );
+    dialog.resize ( 490, 300 );
     auto* layout = new QVBoxLayout ( &dialog );
-    layout->addWidget ( new QLabel ( "添加/编辑文件注释 (UTF-8)" ) );
-    auto* comment = new QPlainTextEdit ( archive.comment );
+    layout->addWidget ( new QLabel ( "添加或编辑压缩文件注释" ) );
+    auto* comment = new CommentControl ( prefs, "commentText", archive.comment );
+    if ( prefs.enabled ( "commentFontCustom" ) )
+    {
+        QFont font = comment->focusProxy ()->font ();
+        if ( font.fromString ( prefs.get ( "commentFont" ).toString () ) )
+            comment->focusProxy ()->setFont ( font );
+    }
     layout->addWidget ( comment, 1 );
+    auto* utf8 = new QCheckBox ( "使用 UTF-8 保存注释" );
+    utf8->setObjectName ( "commentUtf8" );
+    utf8->setChecked ( prefs.enabled ( "utf8Comment" ) );
+    utf8->setToolTip ( "关闭时优先使用系统编码。无法无损表示的字符仍以 UTF-8 保存。" );
+    layout->addWidget ( utf8 );
     auto* row  = new QHBoxLayout;
     auto *load = button ( "从文件加载..." ), *ok = button ( "确定" ), *cancel = button ( "取消" );
+    ok->setObjectName ( "saveComment" );
+    ok->setDefault ( true );
     row->addWidget ( load );
     row->addStretch ();
     row->addWidget ( ok );
@@ -1648,19 +1877,24 @@ void Window::editComment ()
             if ( f.fileName ().isEmpty () )
                 return;
             if ( !f.open ( QIODevice::ReadOnly ) || f.size () > 65535 )
-                report ( &dialog, "加载注释", "请选择不超过 65535 字节的 UTF-8 文件。" );
+                report ( &dialog, "加载注释", "请选择不超过 65535 字节的文本文件。" );
             else
-                comment->setPlainText ( QString::fromUtf8 ( f.readAll () ) );
+            {
+                const auto text = f.readAll ();
+                comment->setPlainText ( text.isValidUtf8 () ? QString::fromUtf8 ( text ) : QString::fromLocal8Bit ( text ) );
+            }
         }
     );
     connect ( ok, &QPushButton::clicked, &dialog, &QDialog::accept );
     connect ( cancel, &QPushButton::clicked, &dialog, &QDialog::reject );
-    if ( dialog.exec () == QDialog::Accepted && modify ( { Edit::Comment, {}, comment->toPlainText () } ) )
+    if ( dialog.exec () == QDialog::Accepted &&
+         modify ( { Edit::Comment, {}, comment->toPlainText (), utf8->isChecked () } ) )
     {
+        prefs.set ( "utf8Comment", utf8->isChecked () );
         commands[ "comment" ]->setChecked ( true );
     }
 }
-void Window::runArchiveCommand ( QString mode )
+void Window::runArchiveCommand ( QString mode, bool offerRecycle )
 {
     if ( !ready () )
         return;
@@ -1671,7 +1905,7 @@ void Window::runArchiveCommand ( QString mode )
     const auto base   = ( mode == "desktop" || mode == "smartDesktop" ) ? desktop : here;
     const bool named  = mode == "named" || ( ( mode == "smart" || mode == "smartDesktop" ) && !oneRoot );
     const auto target = named ? QDir ( base ).filePath ( archive.stem () ) : base;
-    extract ( { target, {} } );
+    extract ( { target, {} }, false, false, offerRecycle );
 }
 void Window::extractDialog ( QStringList requested, bool all )
 {
@@ -1681,35 +1915,65 @@ void Window::extractDialog ( QStringList requested, bool all )
         requested = nav->selection ();
     ExtractDialog dialog ( this, prefs, archive, requested, back.isEmpty () ? QString{} : outerDirectory () );
     if ( dialog.exec () == QDialog::Accepted )
-        extract ( dialog.request, dialog.recycle, dialog.quit );
+        extract ( dialog.request, dialog.recycle, dialog.quit, false, dialog.conflictPolicy );
 }
-void Window::extract ( Unpack options, bool recycle, bool quit )
+void Window::extract ( Unpack options, bool recycle, bool quit, bool offerRecycle, int conflictPolicy )
 {
-    const auto policy = prefs.number ( "conflict" );
+    const auto policy = conflictPolicy < 0 ? prefs.number ( "conflict" ) : conflictPolicy;
     if ( policy == 1 )
         options.conflict = Conflict::Skip;
-    if ( policy == 2 && QFileInfo::exists ( options.destination )
-         && !QDir ( options.destination )
-             .isEmpty ( QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System ) )
+    std::optional<Conflict> remaining;
+    if ( policy == 2 )
     {
-        QMessageBox choice ( this );
-        choice.setWindowTitle ( "重复的文件" );
-        choice.setText ( "目标文件夹不为空。遇到同名文件时应如何处理？" );
-        auto* skip      = choice.addButton ( "跳过", QMessageBox::ActionRole );
-        auto* overwrite = choice.addButton ( "覆盖", QMessageBox::DestructiveRole );
-        auto* rename    = choice.addButton ( "重命名", QMessageBox::AcceptRole );
-        choice.addButton ( "取消", QMessageBox::RejectRole );
-        choice.setDefaultButton ( rename );
-        choice.exec ();
-        if ( choice.clickedButton () == skip )
-            options.conflict = Conflict::Skip;
-        else if ( choice.clickedButton () == overwrite )
-            options.conflict = Conflict::Replace;
-        else if ( choice.clickedButton () != rename )
-            return;
+        options.resolveConflict = [this, &remaining] ( const QString& dst, bool canSkip, bool canReplace )
+            -> std::optional<Conflict>
+        {
+            if ( remaining && ( *remaining == Conflict::Rename || ( canSkip && *remaining == Conflict::Skip ) ||
+                                ( canReplace && *remaining == Conflict::Replace ) ) )
+                return remaining;
+            std::optional<Conflict> result;
+            const auto ask = [&] {
+                auto* active = QApplication::activeModalWidget ();
+                QMessageBox choice ( active ? active : this );
+                choice.setObjectName ( "fileConflict" );
+                choice.setWindowTitle ( "重复的文件" );
+                choice.setTextFormat ( Qt::PlainText );
+                choice.setText ( "已存在同名项目，如何处理？\n" + native ( dst ) );
+                auto* all = new QCheckBox ( "应用到本次解压中的其余同名文件" );
+                all->setObjectName ( "applyConflict" );
+                all->setChecked ( prefs.enabled ( "applyConflictToAll" ) );
+                choice.setCheckBox ( all );
+                auto* skip = choice.addButton ( "跳过", QMessageBox::ActionRole );
+                auto* replace = choice.addButton ( "覆盖", QMessageBox::DestructiveRole );
+                auto* rename = choice.addButton ( "重命名", QMessageBox::AcceptRole );
+                choice.addButton ( "取消", QMessageBox::RejectRole );
+                skip->setEnabled ( canSkip );
+                replace->setEnabled ( canReplace );
+                choice.setDefaultButton ( rename );
+                choice.exec ();
+                if ( choice.clickedButton () == skip )
+                    result = Conflict::Skip;
+                else if ( choice.clickedButton () == replace )
+                    result = Conflict::Replace;
+                else if ( choice.clickedButton () == rename )
+                    result = Conflict::Rename;
+                if ( result )
+                {
+                    prefs.set ( "applyConflictToAll", all->isChecked () );
+                    if ( all->isChecked () )
+                        remaining = result;
+                }
+            };
+            if ( QThread::currentThread () == thread () )
+                ask ();
+            else
+                QMetaObject::invokeMethod ( this, ask, Qt::BlockingQueuedConnection );
+            return result;
+        };
     }
     Unpacked result;
     options.scan = prefs.enabled ( "scanFirst" );
+    options.macNfc = prefs.enabled ( "zipMacNfc" );
     QElapsedTimer elapsed;
     elapsed.start ();
     if ( !runJob (
@@ -1741,13 +2005,23 @@ void Window::extract ( Unpack options, bool recycle, bool quit )
     );
     if ( prefs.enabled ( "openFolder" ) )
         showFolder ( this, lastFolder );
-    if ( recycle && !result.skipped && back.isEmpty () && archive.volumes == 1 )
+    if ( offerRecycle && result.written > 0 && !result.skipped && back.isEmpty () && archive.volumes == 1 )
+        deleteArchive ( false );
+    else if ( recycle && result.written > 0 && !result.skipped && back.isEmpty () && archive.volumes == 1 )
     {
-        const auto path = archive.path;
-        if ( QFile::moveToTrash ( path ) )
-            closeArchive ();
+        // A remembered extraction choice must never silently delete the source.
+        if ( !prefs.enabled ( "useTrashWhenDelete", true ) )
+            deleteArchive ( true );
         else
-            report ( this, "解压成功", "压缩文件未能移至回收站。", path );
+        {
+            const auto path = archive.path;
+            readLock.reset ();
+            const auto restoreLock = qScopeGuard ( [this] { refreshReadLock (); } );
+            if ( removeArchiveFile ( path, false ) )
+                closeArchive ();
+            else
+                report ( this, "解压成功", "压缩文件未能移至回收站。", path );
+        }
     }
     if ( quit )
         close ();
@@ -1782,11 +2056,11 @@ void Window::scanArchive ()
         showInfo ( this, "扫描压缩包", result );
 }
 
-QStringList Window::materialize ( const QStringList& paths )
+QStringList Window::materialize ( const QStringList& paths, std::shared_ptr<QTemporaryDir>* child )
 {
     if ( paths.isEmpty () )
         return {};
-    auto temp = std::make_shared<QTemporaryDir> ();
+    auto temp = std::make_shared<QTemporaryDir> ( scratchTemplate ( prefs.temporaryRoot () ) );
     if ( !temp->isValid () )
     {
         report ( this, "提取文件", "无法创建临时文件夹。", temp->errorString () );
@@ -1812,7 +2086,10 @@ QStringList Window::materialize ( const QStringList& paths )
     QStringList result;
     for ( const auto& name : selection )
         result << QDir ( output ).filePath ( name );
-    scratch.append ( temp );
+    if ( child )
+        *child = std::move ( temp );
+    else
+        scratch.append ( temp );
     return result;
 }
 void Window::activate ( const QString& path, OpenMode mode )
@@ -1829,9 +2106,10 @@ void Window::activate ( const QString& path, OpenMode mode )
     }
     if ( !edit && !external && recognized ( path ) )
     {
-        auto local = materialize ( { path } );
-        if ( !local.isEmpty () )
-            openFile ( local.first (), -1, {}, {}, true );
+        std::shared_ptr<QTemporaryDir> child;
+        auto local = materialize ( { path }, &child );
+        if ( !local.isEmpty () && openFile ( local.first (), -1, {}, {}, true ) )
+            back.last ().child = std::move ( child );
         return;
     }
     const int viewer = pictureFile ( path ) ? prefs.number ( "viewer" ) : 0;
@@ -1850,6 +2128,18 @@ void Window::activate ( const QString& path, OpenMode mode )
         if ( prefs.enabled ( "confirmExternal", true )
              && !confirm ( this, "打开文件", "将提取这个文件到临时目录并调用外部程序。\n" + entry.name (), "打开" ) )
             return;
+#ifdef Q_OS_WIN
+        if ( prefs.enabled ( "deleteTempOnExit" ) )
+        {
+            const bool native = viewer == 1 && !external;
+            const auto player = native ? nativeViewer () : QString{};
+            if ( native && player.isEmpty () )
+                report ( this, "打开文件", "未找到可运行的 AstraView。" );
+            else
+                editDocument ( entry, true, player );
+            return;
+        }
+#endif
         auto files = materialize ( { path } );
         if ( files.isEmpty () )
             return;
@@ -1893,7 +2183,7 @@ bool Window::previewEntry ( QWidget* owner, const Entry& entry, bool edit )
     // write. The user can retry or save the modified text separately.
     while ( preview.exec () == QDialog::Accepted && preview.edited != bytes )
     {
-        QTemporaryDir temp;
+        QTemporaryDir temp ( scratchTemplate ( prefs.temporaryRoot () ) );
         if ( !temp.isValid () )
         {
             report ( owner, "编辑文件", "没有可用的临时目录。" );
@@ -1926,6 +2216,11 @@ void Window::copyFiles ( bool drag )
     if ( !ready () || ( !drag && !prefs.enabled ( "clipboard", true ) ) )
         return;
     auto       names = nav->selection ();
+#ifdef Q_OS_WIN
+    if ( drag && prefs.enabled ( "fastDrag", true ) && !( QApplication::keyboardModifiers () & Qt::ShiftModifier ) &&
+         detail::dragZipFiles ( archive, names ) )
+        return;
+#endif
     const auto files = materialize ( names );
     if ( files.isEmpty () )
         return;
@@ -1973,7 +2268,8 @@ void Window::find ()
         [ this ] ( QWidget* parent, const Entry& entry )
         {
             return previewEntry ( parent, entry, true );
-        }
+        },
+        &prefs
     );
     if ( result.paths.isEmpty () )
         return;

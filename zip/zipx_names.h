@@ -13,6 +13,7 @@ class ZipxNames
 {
 public:
     static bool supports ( int cp );
+    static QString decodeComment ( QByteArrayView bytes, int codepage );
     explicit ZipxNames ( int codepage )
         : codepage ( codepage )
     {

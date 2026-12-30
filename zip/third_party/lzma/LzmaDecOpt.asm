@@ -633,9 +633,6 @@ endm
 
 
 
-; RSP is (16x + 8) bytes aligned in WIN64-x64
-; LocalSize equ ((((SIZEOF CLzmaDec_Asm_Loc) + 7) / 16 * 16) + 8)
-
 PARAM_lzma      equ REG_ABI_PARAM_0
 PARAM_limit     equ REG_ABI_PARAM_1
 PARAM_bufLimit  equ REG_ABI_PARAM_2
@@ -645,6 +642,22 @@ ifdef Z7_LZMA_DEC_OPT_ASM_USE_SEGMENT
 else
   MY_ALIGN_16
 endif
+if (IS_LINUX eq 0)
+; AstraZip: Win64 needs unwind information for I/O faults in mapped buffers.
+; The eight saved registers leave RSP at 16n+8. Keep the local area fixed
+; and 16-byte aligned so the OS can unwind into the caller's SEH scope.
+LocalSize equ ((((SIZEOF CLzmaDec_Asm_Loc) + 7) / 16 * 16) + 8)
+proc_name equ LzmaDec_DecodeReal_3
+proc_name PROC FRAME
+        FOR savedReg, <rbx, rbp, rsi, rdi, r12, r13, r14, r15>
+            push savedReg
+            .pushreg savedReg
+        ENDM
+        sub     RSP, LocalSize
+        .allocstack LocalSize
+        .endprolog
+        mov     r0, RSP
+else
 MY_PROC LzmaDec_DecodeReal_3, 3
 MY_PUSH_PRESERVED_ABI_REGS
 
@@ -653,6 +666,7 @@ MY_PUSH_PRESERVED_ABI_REGS
         mov     r5, RSP
         mov     RSP, r0
         mov     LOC_0 Old_RSP, r5
+endif
         mov     LOC_0 lzmaPtr, PARAM_lzma
 
         mov     LOC_0 remainLen, 0  ; remainLen must be ZERO
@@ -1327,7 +1341,11 @@ fin:
 
         mov     x0, sym
 
+if (IS_LINUX eq 0)
+        add     RSP, LocalSize
+else
         mov     RSP, LOC Old_RSP
+endif
 
 MY_POP_PRESERVED_ABI_REGS
 MY_ENDP

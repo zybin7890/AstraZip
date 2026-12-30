@@ -5,10 +5,49 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QThread>
+#include <QElapsedTimer>
+
+// A real, short-lived child that can only touch our isolated test fixture.
+static int viewFixture ( const QString& path )
+{
+    const QFileInfo file ( path );
+    auto folder = file.dir ();
+    const auto root = QString::fromUtf8 ( QByteArray::fromHex ( qgetenv ( "ASTRAZIP_TEST_VIEWER_ROOT" ) ) );
+    const bool change = file.fileName () == "修改副本.txt";
+    if ( root.isEmpty () || ( !change && file.fileName () != "查看副本.txt" && file.fileName () != "提前关闭.txt" ) || file.isSymLink ()
+         || !folder.dirName ().startsWith ( "AstraZip-" ) || !folder.cdUp ()
+         || folder.canonicalPath () != QDir ( root ).canonicalPath () )
+        return 11;
+    QFile input ( path );
+    if ( !input.open ( QIODevice::ReadOnly ) || input.readAll () != "AstraZip fixture v1\n" )
+        return 12;
+    QFile ready ( folder.filePath ( "started" ) );
+    if ( !ready.open ( QIODevice::NewOnly | QIODevice::WriteOnly ) )
+        return 13;
+    ready.close ();
+    QElapsedTimer elapsed;
+    elapsed.start ();
+    while ( !QFileInfo::exists ( folder.filePath ( "release" ) ) && elapsed.elapsed () < 5500 )
+        QThread::msleep ( 15 );
+    input.close ();
+    if ( elapsed.elapsed () >= 5500 )
+        return 14;
+    if ( change )
+    {
+        QSaveFile saved ( path );
+        if ( !saved.open ( QIODevice::WriteOnly ) || saved.write ( "AstraZip fixture v2\n" ) != 20 || !saved.commit () )
+            return 15;
+    }
+    QFile done ( folder.filePath ( "finished" ) );
+    return done.open ( QIODevice::NewOnly | QIODevice::WriteOnly ) ? 0 : 16;
+}
 
 int main ( int argc, char** argv )
 {
     QCoreApplication app ( argc, argv );
+    if ( app.arguments ().size () == 2 )
+        return viewFixture ( app.arguments ().at ( 1 ) );
     const auto       path   = qEnvironmentVariable ( "ASTRAZIP_FIXTURE_PATH" );
     const bool       office = path.endsWith ( "/编辑草稿.docx" );
     const auto       old =

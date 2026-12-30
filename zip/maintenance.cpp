@@ -123,7 +123,7 @@ void detail::markOrigin ( const Archive& a, const QList<int>& indices, const QSt
 QString Engine::scan ( const Archive& archive, const QString& password )
 {
     notify ( "正在准备扫描" );
-    QTemporaryDir temp;
+    QTemporaryDir temp ( scratchTemplate ( temporaryRoot ) );
     if ( !temp.isValid () )
         throw Error{ "无法创建扫描目录。", temp.errorString () };
     const auto folder = temp.filePath ( "contents" );

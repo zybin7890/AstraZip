@@ -2,7 +2,9 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QList>
@@ -34,6 +36,7 @@ struct Entry
     quint64 dataOffset = 0;
     qint64  modifiedMs = 0;
     bool    deflated   = false;
+    quint8  zipMetadata = 0;
 #ifdef Q_OS_LINUX
     QFileDevice::Permissions tarPermissions{};
 #endif
@@ -61,6 +64,7 @@ struct Archive
     QDateTime                         modified;
     int                               files = 0, folders = 0, volumes = 1, codepage = 0;
     bool                              encrypted = false, solid = false, nativeZip = false, nativeSeven = false;
+    bool                              macNames = false;
     QList<Entry>                      entries;
     QHash<QString, int>               index;
     QHash<QString, QList<int>>        children;
@@ -79,6 +83,7 @@ struct Archive
     std::shared_ptr<QTemporaryDir> cache;
     QString                        inner;
     QByteArray                     tarData;
+    bool                           tarHardLinks = false;
     QString                        source () const
     {
         if ( zipxView )
@@ -110,6 +115,8 @@ struct Unpack
     QStringList selection;
     Conflict    conflict = Conflict::Rename;
     bool        scan     = false;
+    bool        macNfc   = false;
+    std::function<std::optional<Conflict> ( const QString&, bool, bool )> resolveConflict;
 };
 struct Unpacked
 {
@@ -130,6 +137,15 @@ struct Pack
     QString     method, comment;
     int         threads    = 0;
     bool        skipThumbs = false, utf8 = true, preserveNtfs = true, skipRoot = false;
+    bool        unicodeExtra = false;
+    int         solidMiB = 0; // 0 keeps the codec's unrestricted solid setting.
+    bool        skipIncompressible = true;
+    bool        forceZip64 = false;
+    bool        independentThreads = false;
+    QStringList excludedSuffixes;
+    bool        storeHardLinks = false;
+    bool        excludes ( QStringView name ) const;
+    static QStringList parseSuffixes ( const QString& text );
 };
 struct Edit
 {
@@ -144,6 +160,7 @@ struct Edit
     } mode;
     QStringList paths;
     QString     target = {};
+    std::optional<bool> commentUtf8;
 };
 struct RepairReport
 {
@@ -170,6 +187,7 @@ QStringList packFormats ();
 QString     canonicalFormat ( const QString& suffix );
 bool        rawStream ( const QString& suffix );
 QString     archiveFilter ();
+QString     scratchTemplate ( const QString& root );
 bool        looksLikeArchive ( const QString& name );
 bool        supportsZipCodepage ( const QString& name );
 
@@ -179,7 +197,11 @@ public:
     std::function<void ( int, const QString& )> progress;
     std::function<bool ()>                      cancelled;
     bool                                        forceExternal = false, verifyChanges = true, copyZone = true;
-    int                                         threads = 0, memoryMiB = 384;
+    bool                                        zipUnixUtf8 = false, tarUtf8 = true, sharedSources = true;
+    bool                                        combineTar = true, combineLargeTar = true;
+    bool                                        utf8Comment = true, preallocate = true, longPaths = true;
+    QString                                     temporaryRoot;
+    int                                         threads = 0, memoryMiB = 384, maxDictionaryGiB = 12;
     static QString                              executable ();
     Archive    open ( const QString& path, const QString& password = {}, int codepage = 0 );
     // Returns the number of ZIP members verified with streaming Deflate.
@@ -195,10 +217,12 @@ public:
         const QString&                                password     = {}
     );
     Digest              hash ( const QString& file );
+    QList<MemberDigest> fileDigests ( const QStringList& files );
     QList<MemberDigest> memberDigests (
         const Archive&     archive,
         const QStringList& selection,
-        const QString&     password = {}
+        const QString&     password = {},
+        bool               all = false
     );
     RepairReport            repair ( const QString& source, const QString& destination );
     QString                 scan ( const Archive& archive, const QString& password = {} );
@@ -207,6 +231,7 @@ public:
 private:
     Digest      fileDigest ( const QString& file, bool member );
     void        check () const;
+    void        checkDictionary ( const Archive& archive ) const;
     void        notify ( QString message, int percent = -1 );
     QByteArray  command ( QStringList args, const QString& password = {}, const QString& cwd = {}, qint64 limit = 0 );
     void        copyFile ( const QString& src, const QString& dst );
@@ -219,7 +244,10 @@ private:
     {
         qint64 bytes = 0;
         qsizetype files = 0;
-        bool topLevelOnly = false;
+        bool topLevelOnly = false, storeHardLinks = false;
+        const Pack* filter = nullptr;
+        QStringList omitted;
+        QHash<qint64, QStringList>* samples = nullptr;
     };
     QStringList inputList ( const QStringList& inputs, const QString& output,
                             QHash<QString, qint64>* added = nullptr, Sources* stats = nullptr );
@@ -229,7 +257,7 @@ private:
 namespace detail
 {
 QStringList splitZip ( const QString& source, const QString& base, qint64 limit, const Engine& engine );
-QString     externalSource ( const Archive& archive, std::unique_ptr<QTemporaryDir>& scratch );
+QString     externalSource ( const Archive& archive, std::unique_ptr<QTemporaryDir>& scratch, const QString& root );
 void        indexEntries ( Archive& archive );
 void        unchanged ( const Archive& archive );
 void        ensureDirectory ( const QString& path );
@@ -275,10 +303,14 @@ QByteArray processExtra (
     bool              preview   = false
 );
 void       writeData ( const QString& path, const void* data, const Entry& item );
+#ifdef Q_OS_WIN
+void       reserveOutput ( QFile& file, qint64 bytes );
+#endif
 bool       readZip ( Archive& archive, const Engine& engine );
+void       readExternalZipComments ( Archive& archive, const Engine& engine );
 int        testZip ( const Archive& archive, const Engine& engine );
 QByteArray readMember ( const Archive& archive, const Entry& entry );
-void       setComment ( const QString& path, const QString& text );
+void       setComment ( const QString& path, const QString& text, bool utf8 = true );
 int unpackZip ( const Archive& archive, const QList<int>& indices, const QString& destination, const Engine& engine );
 QStringList readFlags ( int codepage );
 void        markOrigin ( const Archive& archive, const QList<int>& indices, const QString& stage );

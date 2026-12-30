@@ -244,19 +244,22 @@ int commandLine ( const QStringList& args )
             }
             else
             {
+                if ( !a.comment.isEmpty () )
+                    out[ "comment" ] = a.comment;
                 QJsonArray entries;
                 for ( const auto& item : a.entries )
                 {
-                    entries.append (
-                        QJsonObject{
-                            { "name", item.path },
-                            { "folder", item.folder },
-                            { "size", item.size },
-                            { "packed", item.packed },
-                            { "crc", item.crc },
-                            { "encrypted", item.encrypted }
-                        }
-                    );
+                    QJsonObject entry{
+                        { "name", item.path },
+                        { "folder", item.folder },
+                        { "size", item.size },
+                        { "packed", item.packed },
+                        { "crc", item.crc },
+                        { "encrypted", item.encrypted }
+                    };
+                    if ( !item.comment.isEmpty () )
+                        entry[ "comment" ] = item.comment;
+                    entries.append ( entry );
                 }
                 out[ "entries" ] = entries;
             }

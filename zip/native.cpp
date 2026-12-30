@@ -3,6 +3,7 @@
 #endif
 #include "archive.h"
 #include "zip_index.h"
+#include "zipx_names.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,7 +19,6 @@
 #include <zlib.h>
 #ifdef Q_OS_WIN
 #include <windows.h>
-#include <io.h>
 #endif
 
 namespace az::detail
@@ -136,7 +136,8 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
 // Entries larger than the decode budget stay local and use bounded buffers.
 // An empty output path requests verification only, with no temporary files.
 template <typename Report>
-void streamFile ( const QString& path, const QString& archive, const uchar* data, const Entry& item, Report report )
+void streamFile ( const QString& path, const QString& archive, const uchar* data, const Entry& item,
+                  [[maybe_unused]] bool preallocate, Report report )
 {
 #ifdef Q_OS_LINUX
     // Keep recently inflated bytes hot for both the kernel copy and the CRC
@@ -150,13 +151,8 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
     if ( !verify && !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
 #ifdef Q_OS_WIN
-    if ( !verify && item.size >= 64 * chunk )
-    {
-        FILE_ALLOCATION_INFO hint{};
-        hint.AllocationSize.QuadPart = item.size;
-        SetFileInformationByHandle ( reinterpret_cast<HANDLE> ( _get_osfhandle ( out.handle () ) ),
-                                     FileAllocationInfo, &hint, sizeof ( hint ) );
-    }
+    if ( !verify && preallocate )
+        reserveOutput ( out, item.size );
 #endif
     qint64  left  = item.size;
     quint32 crc   = 0;
@@ -250,6 +246,28 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
 
 } // namespace
 
+#ifdef Q_OS_WIN
+void reserveOutput ( QFile& file, qint64 bytes )
+{
+    if ( bytes < 64 * chunk )
+        return;
+    // Qt and the application can use distinct CRT descriptor tables. Open
+    // a short-lived handle on the newly created private staging file.
+    const auto name = winName ( file.fileName () );
+    const auto handle = CreateFileW (
+        reinterpret_cast<LPCWSTR> ( name.utf16 () ), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+    );
+    if ( handle == INVALID_HANDLE_VALUE )
+        return;
+    // A hint that leaves EOF unchanged. Unsupported volumes can write normally.
+    FILE_ALLOCATION_INFO hint{};
+    hint.AllocationSize.QuadPart = bytes;
+    SetFileInformationByHandle ( handle, FileAllocationInfo, &hint, sizeof ( hint ) );
+    CloseHandle ( handle );
+}
+#endif
+
 void writeData ( const QString& path, const void* p, const Entry& item )
 {
 #ifdef Q_OS_WIN
@@ -287,6 +305,48 @@ void writeData ( const QString& path, const void* p, const Entry& item )
 #endif
 }
 
+// The 7-Zip library decodes comments itself. Its CLI also splits multiline
+// text. Read original bytes to handle both the same as the native reader.
+void readExternalZipComments ( Archive& a, const Engine& engine )
+{
+    Archive original;
+    original.path = a.path;
+    original.size = a.size;
+    ZipMap map ( original );
+    az_directory d{};
+    if ( !map.data || az_directory_read ( map.data, size_t ( a.size ), &d ) != AZ_OK )
+        return;
+    const auto comment = qsizetype ( d.eocd + 22 );
+    if ( comment < a.size )
+        a.comment = ZipxNames::decodeComment (
+            QByteArrayView ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment ), a.codepage );
+    if ( d.count != quint64 ( a.entries.size () ) || d.end - d.begin > 256u * 1024 * 1024
+         || std::none_of ( a.entries.cbegin (), a.entries.cend (), [] ( const Entry& e ) { return !e.comment.isEmpty (); } ) )
+        return;
+    quint64 pos = d.begin;
+    for ( qsizetype i = 0; i < a.entries.size (); ++i )
+    {
+        if ( !( i % 256 ) && engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        az_record r{};
+        if ( az_central_read ( map.data, &d, pos, &r ) != AZ_OK )
+            return;
+        pos = r.next;
+        if ( !r.comment_len )
+            continue;
+        auto& entry = a.entries[ i ];
+        const int cp = ( r.flags & 0x800 ) ? 65001 : a.codepage;
+        auto name = ZipxNames::decodeComment (
+            QByteArrayView ( reinterpret_cast<const char*> ( r.name ), qsizetype ( r.name_len ) ), cp );
+        name.replace ( '\\', '/' );
+        if ( entry.folder && name.endsWith ( '/' ) )
+            name.chop ( 1 );
+        if ( name == QString ( entry.path ).replace ( '\\', '/' ) )
+            entry.comment = ZipxNames::decodeComment (
+                QByteArrayView ( reinterpret_cast<const char*> ( r.comment ), qsizetype ( r.comment_len ) ), cp );
+    }
+}
+
 bool readZip ( Archive& a, const Engine& engine )
 {
     ZipMap map ( a );
@@ -301,8 +361,12 @@ bool readZip ( Archive& a, const Engine& engine )
     // Archive comments belong to the end record, even if a later member
     // needs a different decoder (for example LZMA in a ZIPX file).
     const auto comment = qsizetype ( d.eocd + 22 );
+    const auto decodeComment = [] ( const uchar* data, qsizetype length, int cp = 0 ) {
+        const QByteArrayView bytes ( reinterpret_cast<const char*> ( data ), length );
+        return ZipxNames::decodeComment ( bytes, cp );
+    };
     if ( comment < a.size )
-        a.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment );
+        a.comment = decodeComment ( map.data + comment, a.size - comment );
     // Limit allocations before converting the on-disk count to a Qt index.
     // Apply the external listing budget to the central directory as well.
     if ( d.count > 1'000'000 || d.end - d.begin > 256u * 1024 * 1024 )
@@ -311,6 +375,7 @@ bool readZip ( Archive& a, const Engine& engine )
     ranges.reserve ( d.count );
     QList<Entry> items;
     items.reserve ( d.count );
+    bool macNames = false;
     // Bind the local zone once per archive. Resolving the system zone for
     // every DOS timestamp dominates indexing large directories.
     const auto zone    = QTimeZone::systemTimeZone ();
@@ -330,7 +395,10 @@ bool readZip ( Archive& a, const Engine& engine )
         ranges.emplace_back ( r.start, r.end );
         pos = r.next;
         QByteArrayView name ( reinterpret_cast<const char*> ( r.name ), qsizetype ( r.name_len ) );
-        if ( !( r.flags & 0x800 )
+        // Legacy Unix tools can omit bit 11 despite writing valid UTF-8.
+        // Never reinterpret DOS/Windows names or accept malformed UTF-8.
+        const bool mac = r.host == 7 || r.host == 19;
+        if ( !( r.flags & 0x800 ) && !( engine.zipUnixUtf8 && ( r.host == 3 || mac ) )
              && std::any_of (
                  name.cbegin (),
                  name.cend (),
@@ -345,6 +413,7 @@ bool readZip ( Archive& a, const Engine& engine )
         Entry e;
         e.path = QStringDecoder ( QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom )( name );
         e.path.replace ( '\\', '/' );
+        macNames |= mac || e.path.startsWith ( QLatin1String ( "__MACOSX/" ) );
         e.folder = e.path.endsWith ( '/' ) || ( r.attributes & 16 ) || ( r.attributes >> 28 ) == 4;
         e.link   = ( r.attributes >> 28 ) == 10 || ( r.attributes & 0x400 );
         if ( e.folder && e.path.endsWith ( '/' ) )
@@ -357,10 +426,11 @@ bool readZip ( Archive& a, const Engine& engine )
         e.method     = e.deflated ? QStringLiteral ( "Deflate" ) : QStringLiteral ( "Store" );
         e.dataOffset = r.offset;
         e.dataCrc    = r.crc;
+        e.zipMetadata = r.metadata;
         if ( !e.folder )
             e.crc = QString::asprintf ( "%08X", unsigned ( r.crc ) );
         if ( r.comment_len )
-            e.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( r.comment ), qsizetype ( r.comment_len ) );
+            e.comment = decodeComment ( r.comment, qsizetype ( r.comment_len ), ( r.flags & 0x800 ) ? 65001 : 0 );
         const quint32 dos = r.mtime_ms || !r.date ? 0 : ( quint32 ( r.date ) << 16 ) | r.time;
         if ( !items.isEmpty () && r.mtime_ms == lastUtc && dos == lastDos )
         {
@@ -408,6 +478,7 @@ bool readZip ( Archive& a, const Engine& engine )
     a.entries   = std::move ( items );
     a.format    = "zip";
     a.nativeZip = true;
+    a.macNames  = macNames;
     return true;
 }
 
@@ -447,9 +518,14 @@ QByteArray readMember ( const Archive& a, const Entry& e )
     return bytes;
 }
 
-void setComment ( const QString& path, const QString& text )
+void setComment ( const QString& path, const QString& text, bool utf8 )
 {
-    const auto bytes = text.toUtf8 ();
+    auto bytes = utf8 ? text.toUtf8 () : text.toLocal8Bit ();
+    // ZIP has no encoding flag for the archive comment. Never silently
+    // replace characters or create legacy bytes ambiguous with valid UTF-8.
+    if ( !utf8 && ( QString::fromLocal8Bit ( bytes ) != text ||
+                    ( bytes.isValidUtf8 () && QString::fromUtf8 ( bytes ) != text ) ) )
+        bytes = text.toUtf8 ();
     if ( bytes.size () > 65535 || bytes.contains ( "PK\x05\x06" ) )
         throw Error{ "注释过长或包含非法控制字符。" };
     QFile file ( path );
@@ -764,6 +840,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                         a.source (),
                         src,
                         e,
+                        engine.preallocate,
                         [ & ] ( qint64 n )
                         {
                             if ( failed.load ( std::memory_order_relaxed )
@@ -777,7 +854,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                 }
                 const void* data = src;
 #ifdef Q_OS_WIN
-                if ( !verify && e.deflated && e.size >= 64 * 1024 * 1024 )
+                if ( !verify && engine.preallocate && e.deflated && e.size >= 64 * 1024 * 1024 )
                 {
                     inflateMapped ( base + e.path, data, e, codec.get () );
                 }

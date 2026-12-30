@@ -319,11 +319,22 @@ void SettingsDialog::initialize ()
         { "在 AstraZip 中浏览", "智能解压到此处", "解压到同名文件夹", "显示解压路径选择" },
         0
     );
+    check ( "offerRecycleAfterSmartOpen", "双击解压完成后询问是否将原压缩包移至回收站" );
     page ( "解压设置" );
     check ( "enterRoot", "如果压缩文件中只有一个根文件夹，则直接显示文件夹中的文件" );
     check ( "openFolder", "解压后打开文件夹" );
     check ( "stayExtract", "解压后不要关闭进度窗口" );
+    auto* combine = check ( "combineTar", "一次性解压 TGZ、TBZ 文件", true );
+    auto* largeTar = check ( "combineLargeTar", "对超过 128 MiB 的 TGZ、TBZ 文件也生效", true );
+    largeTar->setStyleSheet ( largeTar->styleSheet () + "QCheckBox{padding-left:27px;}" );
+    largeTar->setEnabled ( combine->isChecked () );
+    connect ( combine, &QCheckBox::toggled, largeTar, &QCheckBox::setEnabled );
     check ( "smartSingle", "智能解压时，如仅有单个文件，将其解压到一个新文件夹" );
+    check ( "zipUnixUtf8", "自动识别 Unix ZIP 中未标记的 UTF-8 文件名" );
+    check ( "zipMacNfc", "解压 Mac ZIP 时将分解字符合并为 NFC 文件名" );
+#ifdef Q_OS_WIN
+    check ( "fastDrag", "快速拖放 ZIP 中的文件（合计 16 MiB 起，按住 Shift 使用兼容模式）", true );
+#endif
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
     check ( "parallel", "启用 ZIP 并行解压和 7Z 本地解压加速", true );
 #else
@@ -342,6 +353,19 @@ void SettingsDialog::initialize ()
             prefs.set ( "memory", memory->value () );
         }
     );
+    auto* dictionary = new SpinBox;
+    dictionary->setObjectName ( "opt-maxDictionaryGiB" );
+    dictionary->setRange ( 1, 64 );
+    dictionary->setSuffix ( " GiB" );
+    dictionary->setValue ( prefs.number ( "maxDictionaryGiB", 12 ) );
+    dictionary->setToolTip ( "限制 RAR5、7Z 和 XZ 等格式声明的解压字典大小。" );
+    control ( "解压字典上限", dictionary );
+    changes.append (
+        [ this, dictionary ]
+        {
+            prefs.set ( "maxDictionaryGiB", dictionary->value () );
+        }
+    );
     auto* threads = new SpinBox;
     threads->setObjectName ( "opt-threads" );
     threads->setRange ( 0, 32 );
@@ -355,12 +379,30 @@ void SettingsDialog::initialize ()
         }
     );
     combo ( "codeIndex", "默认代码页", codePageNames (), 0 );
-    combo ( "conflict", "遇到同名文件时", { "自动重命名", "跳过", "询问是否覆盖" }, 0 );
+    combo ( "conflict", "遇到同名文件时", { "自动重命名", "跳过", "逐个询问" }, 0 );
     description ( "大文件、旧编码、加密或特殊格式将交给 7-Zip 处理。解压时在同一磁盘暂存，校验成功后再移到目标位置。" );
     page ( "压缩设置" );
     check ( "skipRoot", "只压缩单个文件夹时不要创建根文件夹" );
     check ( "zipUtf8", "在 ZIP 文件中使用 Unicode 文件名 (UTF-8)", true );
+#ifdef Q_OS_WIN
+    check ( "tarUtf8", "在 TAR 文件中使用 UTF-8 文件名", true );
+    check ( "sharedSources", "允许压缩其他程序正在使用且允许读取的文件", true );
+#endif
+    check ( "zipUnicodeExtra", "为 ZIP 中的非 ASCII 文件名写入 Unicode 路径扩展字段" );
+    check ( "skipIncompressible", "高速压缩 ZIP 时，直接存储难以压缩的文件", true );
+    check ( "forceZip64", "原生 ZIP 即使未达到容量限制也使用 ZIP64" );
+#ifdef Q_OS_WIN
+    check ( "utf8Comment", "使用 UTF-8 保存 ZIP 注释（关闭时优先使用系统编码）" );
+#endif
     check ( "skipThumbs", "压缩时排除 Thumbs.db 文件" );
+    auto* exclude = check ( "excludeFiles", "压缩时按扩展名排除文件" );
+    auto* patterns = new QLineEdit ( prefs.get ( "excludedTypes" ).toString () );
+    patterns->setObjectName ( "opt-excludedTypes" );
+    patterns->setPlaceholderText ( "*.tmp; *.bak; *.tar.gz" );
+    patterns->setEnabled ( exclude->isChecked () );
+    connect ( exclude, &QCheckBox::toggled, patterns, &QLineEdit::setEnabled );
+    control ( "排除的扩展名", patterns );
+    changes.append ( [ this, patterns ] { prefs.set ( "excludedTypes", patterns->text ().trimmed () ); } );
     check ( "ntfsTime", "创建 ZIP 文件时保存 NTFS 时间戳信息", true );
     check ( "stayPack", "压缩完成后不要关闭进度窗口" );
     check ( "verify", "压缩后测试压缩文件", true );
@@ -379,29 +421,30 @@ void SettingsDialog::initialize ()
     );
     combo ( "level", "压缩级别", { "0   仅存储", "1   快速压缩", "2   标准压缩", "3   极限压缩" }, 3 );
     check ( "morePack", "新建压缩文件时显示更多选项", true );
-    auto* path = new QLineEdit ( QDir::toNativeSeparators ( prefs.get ( "packDirectory" ).toString () ) );
-    path->setObjectName ( "opt-packDirectory" );
-    path->setClearButtonEnabled ( true );
-    path->setPlaceholderText ( "优先使用源文件夹" );
-    auto* browse = button ( "浏览..." );
-    control ( "默认保存文件夹", path, browse );
-    connect (
-        browse,
-        &QPushButton::clicked,
-        this,
-        [ this, path ]
-        {
-            auto dir = QFileDialog::getExistingDirectory ( this, "选择目标文件夹", path->text () );
+    check ( "rememberPackFolder", "未指定默认保存文件夹时，记住上次新建压缩包的位置" );
+    auto destination = [ & ] ( QString key, QString label, QString hint )
+    {
+        auto* path = new QLineEdit ( QDir::toNativeSeparators ( prefs.get ( key ).toString () ) );
+        path->setObjectName ( "opt-" + key );
+        path->setClearButtonEnabled ( true );
+        path->setPlaceholderText ( hint );
+        auto* browse = button ( "浏览..." );
+        control ( label, path, browse );
+        connect ( browse, &QPushButton::clicked, this, [ this, path, label ] {
+            const auto dir = QFileDialog::getExistingDirectory ( this, label, path->text () );
             if ( !dir.isEmpty () )
                 path->setText ( QDir::toNativeSeparators ( dir ) );
-        }
-    );
-    changes.append (
-        [ this, path ]
-        {
-            prefs.set ( "packDirectory", QDir::fromNativeSeparators ( path->text ().trimmed () ) );
-        }
-    );
+        } );
+        changes.append ( [ this, key, path ] {
+            const auto value = QDir::fromNativeSeparators ( path->text ().trimmed () );
+            if ( prefs.get ( key ).toString () != value )
+                prefs.set ( key, value );
+        } );
+    };
+    destination ( "packDirectory", "默认保存文件夹", "优先使用源文件夹" );
+    destination ( "packSplitDirectory", "分卷保存文件夹", "留空时使用默认位置" );
+    destination ( "packEncryptedDirectory", "加密保存文件夹", "留空时使用默认位置" );
+    description ( "同时加密和分卷时，优先使用加密文件夹。手动指定的保存位置始终优先。" );
     page ( "查看器设置" );
     check ( "imagePreview", "未解压时预览图像", true );
     check ( "folderSize", "显示文件夹的压缩/原始大小" );
@@ -437,6 +480,7 @@ void SettingsDialog::initialize ()
     };
     fontChoice ( "fileFont", "fontCustom", "设置文件列表的字体" );
     fontChoice ( "treeFont", "treeFontCustom", "设置目录树的字体" );
+    fontChoice ( "commentFont", "commentFontCustom", "设置注释面板的字体" );
     auto* mode = combo ( "theme", "深色模式", { "跟随系统", "浅色", "深色" }, 2 );
     Q_UNUSED ( mode )
     auto* tone = button ( "选择颜色..." );
@@ -473,6 +517,39 @@ void SettingsDialog::initialize ()
     check ( "confirmExternal", "使用外部程序查看图片或媒体前询问（打开文档始终询问）", true );
     description ( "不会自动执行归档内的程序。带有越界路径、符号链接、重复名称或目录冲突的归档会被拒绝。" );
     page ( "高级设置" );
+    auto* useTemp = check ( "customTemp", "使用自定义临时文件夹" );
+    auto* temporary = new QLineEdit ( QDir::toNativeSeparators ( prefs.get ( "temporaryRoot" ).toString () ) );
+    temporary->setObjectName ( "opt-temporaryRoot" );
+    temporary->setPlaceholderText ( "系统临时文件夹" );
+    auto* selectTemp = button ( "浏览..." );
+    control ( "临时文件夹", temporary, selectTemp );
+    for ( QWidget* widget : { static_cast<QWidget*> ( temporary ), static_cast<QWidget*> ( selectTemp ) } )
+    {
+        widget->setEnabled ( useTemp->isChecked () );
+        connect ( useTemp, &QCheckBox::toggled, widget, &QWidget::setEnabled );
+    }
+    connect ( selectTemp, &QPushButton::clicked, this, [ this, temporary ] {
+        const auto folder = QFileDialog::getExistingDirectory ( this, "临时文件夹", temporary->text () );
+        if ( !folder.isEmpty () )
+            temporary->setText ( QDir::toNativeSeparators ( folder ) );
+    } );
+    changes.append ( [ this, temporary ] {
+        prefs.set ( "temporaryRoot", QDir::fromNativeSeparators ( temporary->text ().trimmed () ) );
+    } );
+    description ( "用于临时副本和解码缓存。解压暂存和回滚文件仍放在目标磁盘上。" );
+#ifdef Q_OS_WIN
+    check ( "deleteTempOnExit", "退出子进程时删除未修改的临时文件" );
+    description ( "检测到外部程序退出时自动清理。已有窗口接管打开请求时，仍需手动关闭副本。" );
+    check ( "longPaths", "允许解压到超过 260 个字符的文件路径", true );
+    check ( "shareDelete", "允许在资源管理器中删除已打开的压缩文件" );
+    check ( "lowProcessPriority", "压缩和解压时使用低优先级" );
+    check ( "preallocate", "为解压的大文件预分配磁盘空间（本地 ZIP 和 7-Zip 解码，64 MiB 起）", true );
+#endif
+    check ( "useTrashWhenDelete", "删除压缩文件时移至回收站", true );
+    description ( "适用于手动删除和解压后删除。修改单卷压缩包内的文件时，将旧版本作为 .old 文件回收。" );
+    check ( "checksumArchiveFiles", "计算包内文件校验和时，同时显示当前压缩文件的校验和" );
+    check ( "modalProgress", "操作期间阻止切换到其他 AstraZip 窗口" );
+    check ( "disableRichEdit", "不使用富文本控件（压缩文件注释）" );
     auto* history = check ( "history", "显示最近文件历史记录", true );
     changes.append (
         [ this, history ]
@@ -487,7 +564,11 @@ void SettingsDialog::initialize ()
     check ( "expandTree", "自动展开文件夹树" );
     check ( "clipboard", "允许将解压后的文件复制到剪贴板", true );
     auto* extensions = new QLineEdit ( prefs.get ( "extensions" ).toString () );
-    extensions->setPlaceholderText ( "例如 cbt;pak" );
+    auto* custom = check ( "customExtensions", "将以下文件类型识别为压缩文件", !extensions->text ().trimmed ().isEmpty () );
+    extensions->setObjectName ( "opt-extensions" );
+    extensions->setEnabled ( custom->isChecked () );
+    connect ( custom, &QCheckBox::toggled, extensions, &QLineEdit::setEnabled );
+    extensions->setPlaceholderText ( "例如 *.cbt; *.ear; pak" );
     extensions->setMinimumWidth ( 205 );
     control ( "其他压缩文件扩展名", extensions );
     changes.append (
@@ -511,7 +592,8 @@ void SettingsDialog::initialize ()
             QSettings from ( prefs.path (), QSettings::IniFormat );
             QSettings to ( file, QSettings::IniFormat );
             for ( const auto& key : from.allKeys () )
-                if ( key != "recent" && key != "destinations" )
+                if ( key != "recent" && key != "destinations" && key != "savedZipComment" && key != "temporaryRoot"
+                     && key != "packSplitDirectory" && key != "packEncryptedDirectory" )
                     to.setValue ( key, from.value ( key ) );
             to.sync ();
             if ( to.status () != QSettings::NoError )
@@ -525,14 +607,70 @@ void SettingsDialog::initialize ()
 }
 void SettingsDialog::accept ()
 {
-    auto*         path  = findChild<QLineEdit*> ( "opt-packDirectory" );
-    const QString value = QDir::fromNativeSeparators ( path->text ().trimmed () );
-    if ( !value.isEmpty () && ( !QDir::isAbsolutePath ( value ) || QFileInfo ( value ).isFile () ) )
+    auto* temporary = findChild<QLineEdit*> ( "opt-temporaryRoot" );
+    if ( temporary->isEnabled () )
     {
+        const QFileInfo folder ( QDir::fromNativeSeparators ( temporary->text ().trimmed () ) );
+        if ( !folder.isAbsolute () || !folder.isDir () || !folder.isWritable () )
+        {
+            findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 7 );
+            report ( this, "高级设置", "请选择一个已有、可写的临时文件夹。" );
+            temporary->setFocus ();
+            return;
+        }
+    }
+    auto* extensions = findChild<QLineEdit*> ( "opt-extensions" );
+    if ( extensions->isEnabled () )
+    {
+        try
+        {
+            if ( Pack::parseSuffixes ( extensions->text () ).isEmpty () )
+                throw Error{ "请至少填写一个附加扩展名。" };
+        }
+        catch ( const Error& error )
+        {
+            findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 7 );
+            report ( this, "高级设置", error.message, error.detail );
+            extensions->setFocus ();
+            return;
+        }
+    }
+    auto* patterns = findChild<QLineEdit*> ( "opt-excludedTypes" );
+    if ( patterns->isEnabled () )
+    {
+        try
+        {
+            if ( Pack::parseSuffixes ( patterns->text () ).isEmpty () )
+                throw Error{ "启用按扩展名排除时，请至少指定一个扩展名。" };
+        }
+        catch ( const Error& error )
+        {
+            findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 4 );
+            report ( this, "压缩设置", error.message, error.detail );
+            patterns->setFocus ();
+            return;
+        }
+    }
+    for ( const auto* key : { "opt-packDirectory", "opt-packSplitDirectory", "opt-packEncryptedDirectory" } )
+    {
+        auto* path = findChild<QLineEdit*> ( key );
+        const auto value = QDir::fromNativeSeparators ( path->text ().trimmed () );
+        if ( value.isEmpty () || ( QDir::isAbsolutePath ( value ) && !QFileInfo ( value ).isFile () ) )
+            continue;
         findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 4 );
-        report ( this, "压缩设置", "请输入完整的保存文件夹路径，或留空使用源文件夹。" );
+        report ( this, "压缩设置", "请输入完整的保存文件夹路径，或将该项留空。" );
         path->setFocus ();
         path->selectAll ();
+        return;
+    }
+    auto* trash = findChild<QCheckBox*> ( "opt-useTrashWhenDelete" );
+    if ( !trash->isChecked () && prefs.enabled ( "useTrashWhenDelete", true ) &&
+         !confirm ( this, "关闭回收站保护",
+                    "关闭后，删除压缩文件和解压后删除都将永久删除原包。修改包内文件时也不再保留旧版本。\n"
+                    "每次操作前仍会询问，永久删除后无法撤销。",
+                    "关闭保护" ) )
+    {
+        trash->setChecked ( true );
         return;
     }
     for ( const auto& commit : std::as_const ( changes ) )

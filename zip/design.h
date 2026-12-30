@@ -12,6 +12,8 @@ class QPushButton;
 class QAbstractButton;
 class QAction;
 class QMimeData;
+class QPlainTextEdit;
+class QTextEdit;
 
 namespace az
 {
@@ -93,6 +95,7 @@ public:
         ini.setValue ( name, value );
     }
     QStringList recent () const;
+    QString     temporaryRoot () const;
     void        remember ( const QString& path );
     void        reset ();
     bool        sync ()
@@ -104,6 +107,24 @@ public:
     {
         return ini.fileName ();
     }
+};
+
+// Both controls read and save literal ZIP comment text. Only their rendering
+// and editing implementation changes with the compatibility preference.
+class CommentControl final : public QWidget
+{
+    QPlainTextEdit* plain = nullptr;
+    QTextEdit* rich = nullptr;
+    const QString name;
+    const bool readOnly;
+    QString hint;
+
+public:
+    CommentControl ( const Options& prefs, const QString& name, const QString& text = {}, bool readOnly = false );
+    void applyOptions ( const Options& prefs );
+    void setPlaceholderText ( const QString& text );
+    void setPlainText ( const QString& text );
+    QString toPlainText () const;
 };
 
 const Colors& colors ();

@@ -15,15 +15,22 @@ namespace az
 {
 class Navigator;
 class Toolbar;
+using ArchiveRemoval = std::function<bool ( const QString& path, bool permanent )>;
 class Window final : public QMainWindow
 {
     Q_OBJECT
     Options prefs;
+    const QString documentEditor;
+    const ArchiveRemoval removeArchiveFile;
     Archive archive;
+    std::shared_ptr<void> readLock;
+    void refreshReadLock ();
     struct Frame
     {
         Archive archive;
         QString folder, password;
+        // Keep the child's extracted archive alive only while it is open.
+        std::shared_ptr<QTemporaryDir> child;
     };
     QList<Frame>                          back;
     QList<std::shared_ptr<QTemporaryDir>> scratch;
@@ -63,7 +70,7 @@ class Window final : public QMainWindow
         QString        dir      = {},
         bool           nested   = false
     );
-    void runArchiveCommand ( QString mode );
+    void runArchiveCommand ( QString mode, bool offerRecycle = false );
     void fileMenu ( QPoint point );
     void goUp ();
     enum class OpenMode
@@ -74,7 +81,7 @@ class Window final : public QMainWindow
         Internal
     };
     void        activate ( const QString& path, OpenMode mode = OpenMode::Normal );
-    void        editDocument ( const Entry& entry );
+    void        editDocument ( const Entry& entry, bool viewing = false, const QString& viewer = {} );
     void        showSettings ( int page = 0 );
     void        customize ();
     void        editComment ();
@@ -88,7 +95,8 @@ class Window final : public QMainWindow
     bool        previewEntry ( QWidget* owner, const Entry& entry, bool edit );
     void        previewSelection ();
     void        extractDialog ( QStringList requested = {}, bool all = false );
-    void        extract ( Unpack options, bool recycle = false, bool quit = false );
+    void        extract ( Unpack options, bool recycle = false, bool quit = false, bool offerRecycle = false,
+                          int conflictPolicy = -1 );
     void        testArchive ();
     void        scanArchive ();
     void        find ();
@@ -97,13 +105,13 @@ class Window final : public QMainWindow
     void        copyNames ();
     void        openFolder ();
     void        newWindow ();
-    void        trashArchive ();
+    void        deleteArchive ( bool permanent );
     void        toggleTop ( bool enabled );
-    QStringList materialize ( const QStringList& paths );
+    QStringList materialize ( const QStringList& paths, std::shared_ptr<QTemporaryDir>* child = nullptr );
     bool        recognized ( const QString& name ) const;
 
 public:
-    explicit Window ( const QString& settingsFile = {} );
+    explicit Window ( const QString& settingsFile = {}, const QString& documentEditor = {}, ArchiveRemoval remove = {} );
     void           launch ( QStringList args );
     const Archive& current () const
     {

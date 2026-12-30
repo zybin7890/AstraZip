@@ -1,4 +1,5 @@
 #include "navigator.h"
+#include "zip_index.h"
 
 #include <algorithm>
 #include <QAbstractButton>
@@ -17,7 +18,6 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
-#include <QPlainTextEdit>
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSplitter>
@@ -199,6 +199,32 @@ protected:
         }
     }
 };
+class PreviewLabel final : public QLabel
+{
+    QImage original;
+    void fit ()
+    {
+        if ( original.isNull () || width () < 1 || height () < 1 )
+            return;
+        const auto dpr = devicePixelRatioF ();
+        auto pixmap = QPixmap::fromImage ( original.scaled ( size () * dpr, Qt::KeepAspectRatio,
+                                                              Qt::SmoothTransformation ) );
+        pixmap.setDevicePixelRatio ( dpr );
+        setPixmap ( pixmap );
+    }
+    void resizeEvent ( QResizeEvent* event ) override
+    {
+        QLabel::resizeEvent ( event );
+        fit ();
+    }
+public:
+    void display ( QImage data )
+    {
+        original = std::move ( data );
+        fit ();
+    }
+};
+
 QVariant sortField ( const Entry& e, int col )
 {
     switch ( col )
@@ -226,6 +252,22 @@ QVariant sortField ( const Entry& e, int col )
         return e.comment;
     case 10:
         return e.path;
+    case 11:
+    {
+        const auto name = e.name ();
+        const auto dot = name.lastIndexOf ( '.' );
+        return !e.folder && dot > 0 ? name.mid ( dot + 1 ) : QString{};
+    }
+    case 12:
+    {
+        QStringList flags;
+        if ( e.zipMetadata & AZ_META_ZIP64 ) flags << "ZIP64";
+        if ( e.zipMetadata & AZ_META_UTF8 ) flags << "UTF-8";
+        if ( e.zipMetadata & AZ_META_UNICODE_PATH ) flags << "Unicode 路径";
+        if ( e.zipMetadata & AZ_META_NTFS ) flags << "NTFS";
+        if ( e.zipMetadata & AZ_META_UNIX_TIME ) flags << "Unix 时间";
+        return flags.join ( " · " );
+    }
     }
     return {};
 }
@@ -248,7 +290,9 @@ QStringList Listing::columns ()
         "CRC 校验",
         "属性",
         "注释",
-        "路径"
+        "路径",
+        "扩展名",
+        "附加信息"
     };
 }
 void Listing::showFolder ( const Archive* a, const QString& path, const Options& prefs )
@@ -307,7 +351,7 @@ int Listing::rowCount ( const QModelIndex& idx ) const
 }
 int Listing::columnCount ( const QModelIndex& idx ) const
 {
-    return idx.isValid () ? 0 : fullPaths ? 5 : 11;
+    return idx.isValid () ? 0 : fullPaths ? 5 : 13;
 }
 QVariant Listing::headerData ( int col, Qt::Orientation orient, int role ) const
 {
@@ -384,10 +428,12 @@ QVariant Listing::data ( const QModelIndex& idx, int role ) const
 }
 void Listing::sort ( int col, Qt::SortOrder sortOrder )
 {
-    if ( col < 0 || !archive )
+    if ( col < 0 || col >= columnCount () )
         return;
     column = col;
     order  = sortOrder;
+    if ( !archive )
+        return;
     QCollator collator;
     collator.setNumericMode ( true );
     collator.setCaseSensitivity ( Qt::CaseInsensitive );
@@ -452,6 +498,8 @@ Navigator::Navigator ( Options& settings )
     split->setHandleWidth ( 3 );
     layout->addWidget ( split, 1 );
     sidebar = new QSplitter ( Qt::Vertical );
+    sidebar->setObjectName ( "previewSplit" );
+    sidebar->setChildrenCollapsible ( false );
     sidebar->setHandleWidth ( 2 );
     tree = new QTreeWidget;
     tree->setObjectName ( "folderTree" );
@@ -467,24 +515,37 @@ Navigator::Navigator ( Options& settings )
         "QTreeWidget{border:none;border-radius:0;}QTreeWidget::item{min-height:18px;padding:0 2px;}"
         "QTreeWidget::item:selected:!active{background:rgba(145,145,145,51);}"
     );
-    image = new QLabel;
+    image = new PreviewLabel;
+    image->setMinimumHeight ( 32 );
     image->setObjectName ( "sidebarPreview" );
     image->setSizePolicy ( QSizePolicy::Ignored, QSizePolicy::Ignored );
     image->setAlignment ( Qt::AlignCenter );
     image->setVisible ( false );
     sidebar->addWidget ( tree );
     sidebar->addWidget ( image );
+    sidebar->setStretchFactor ( 0, 1 );
+    sidebar->setStretchFactor ( 1, 0 );
     split->addWidget ( sidebar );
     auto* main = new QSplitter ( Qt::Vertical );
+    main->setObjectName ( "commentSplit" );
+    main->setChildrenCollapsible ( false );
     main->setHandleWidth ( 2 );
     pages = new QStackedWidget;
     main->addWidget ( pages );
-    comment = new QPlainTextEdit;
-    comment->setReadOnly ( true );
+    comment = new CommentControl ( prefs, "archiveComment", {}, true );
     comment->setPlaceholderText ( "压缩文件没有注释" );
-    comment->setObjectName ( "archiveComment" );
     main->addWidget ( comment );
-    main->setSizes ( { 390, 80 } );
+    main->setStretchFactor ( 0, 1 );
+    main->setStretchFactor ( 1, 0 );
+    main->setSizes ( { 390, std::clamp ( prefs.number ( "commentHeight", 100 ), 48, 4096 ) } );
+    connect ( main, &QSplitter::splitterMoved, this, [this] {
+        if ( comment->isVisible () )
+            prefs.set ( "commentHeight", comment->height () );
+    } );
+    connect ( sidebar, &QSplitter::splitterMoved, this, [this] {
+        if ( image->isVisible () )
+            prefs.set ( "previewHeight", image->height () );
+    } );
     split->addWidget ( main );
     split->setStretchFactor ( 0, 0 );
     split->setStretchFactor ( 1, 1 );
@@ -579,7 +640,15 @@ Navigator::Navigator ( Options& settings )
         }
     );
     table->setSortingEnabled ( true );
-    table->sortByColumn ( 0, Qt::AscendingOrder );
+    table->sortByColumn ( std::clamp ( prefs.number ( "sortColumn" ), 0, header->count () - 1 ),
+                          prefs.enabled ( "sortDescending" ) ? Qt::DescendingOrder : Qt::AscendingOrder );
+    connect ( header, &QHeaderView::sortIndicatorChanged, this, [this] ( int col, Qt::SortOrder order ) {
+        if ( col >= 0 )
+        {
+            prefs.set ( "sortColumn", col );
+            prefs.set ( "sortDescending", order == Qt::DescendingOrder );
+        }
+    } );
     connect (
         header,
         &QHeaderView::sectionResized,
@@ -648,16 +717,10 @@ Navigator::Navigator ( Options& settings )
                 if ( row < 0 && prefs.enabled ( "imagePreview", true ) && selection ().value ( 0 ) == pending
                      && !result.isNull () )
                 {
-                    image->setPixmap (
-                        QPixmap::fromImage ( result.scaled (
-                            std::max ( 90, sidebar->width () - 6 ),
-                            std::max ( 100, sidebar->height () / 2 ),
-                            Qt::KeepAspectRatio,
-                            Qt::SmoothTransformation
-                        ) )
-                    );
+                    const auto height = std::clamp ( prefs.number ( "previewHeight", 100 ), 32, 4096 );
+                    static_cast<PreviewLabel*> ( image )->display ( std::move ( result ) );
                     image->show ();
-                    sidebar->setSizes ( { sidebar->height () * 2 / 3, sidebar->height () / 3 } );
+                    sidebar->setSizes ( { std::max ( 32, sidebar->height () - sidebar->handleWidth () - height ), height } );
                 }
                 else if ( row >= 0 && listing->entry ( row ) && listing->entry ( row )->path == pending )
                 {
@@ -681,7 +744,7 @@ void Navigator::applyColumns ( bool reset )
     if ( reset )
         prefs.set ( "columnOrder", QVariantList{} );
     const auto    order = prefs.get ( "columnOrder" ).toList ();
-    constexpr int widths[]{ 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270 };
+    constexpr int widths[]{ 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270, 100, 100 };
     for ( int i = 0; i < header->count (); ++i )
     {
         bool      ok      = false;
@@ -707,6 +770,7 @@ void Navigator::applyColumns ( bool reset )
 void Navigator::applyOptions ()
 {
     sidebar->setVisible ( prefs.enabled ( "tree", true ) );
+    comment->applyOptions ( prefs );
     comment->setVisible ( prefs.enabled ( "comment" ) );
     table->setShowGrid ( prefs.enabled ( "grid" ) );
     table->setStyleSheet (
@@ -723,11 +787,14 @@ void Navigator::applyOptions ()
         prefs.enabled ( "fullRow", true ) ? QAbstractItemView::SelectRows : QAbstractItemView::SelectItems
     );
     applyColumns ();
-    QFont listFont = font (), treeFont = font ();
+    QFont listFont = font (), treeFont = font (), commentFont = font ();
     if ( prefs.enabled ( "fontCustom" ) )
         listFont.fromString ( prefs.get ( "fileFont" ).toString () );
     if ( prefs.enabled ( "treeFontCustom" ) )
         treeFont.fromString ( prefs.get ( "treeFont" ).toString () );
+    if ( prefs.enabled ( "commentFontCustom" ) )
+        commentFont.fromString ( prefs.get ( "commentFont" ).toString () );
+    comment->focusProxy ()->setFont ( commentFont );
     table->setFont ( listFont );
     icons->setFont ( listFont );
     tree->setFont ( treeFont );
@@ -768,6 +835,8 @@ void Navigator::display ( const Archive* archive, QString folder )
     ++previewGeneration;
     a = archive;
     dir.clear ();
+    folderHistory.clear ();
+    folderIndex = -1;
     comment->setPlainText ( a ? a->comment : QString{} );
     image->hide ();
     expandTree ();
@@ -826,6 +895,12 @@ void Navigator::changeDirectory ( QString path )
         return;
     while ( !path.isEmpty () && !items.contains ( path ) )
         path = path.section ( '/', 0, -2 );
+    if ( folderIndex < 0 || folderHistory.at ( folderIndex ) != path )
+    {
+        // A fresh navigation after Back replaces the forward branch.
+        folderHistory.resize ( ++folderIndex );
+        folderHistory.append ( path );
+    }
     dir = std::move ( path );
     ++previewGeneration;
     image->hide ();
@@ -847,6 +922,14 @@ void Navigator::changeDirectory ( QString path )
     thumbRow = 0;
     QTimer::singleShot ( 1, this, &Navigator::nextThumb );
     emit selectionUpdated ();
+}
+void Navigator::moveInHistory ( int delta )
+{
+    const auto next = folderIndex + delta;
+    if ( next < 0 || next >= folderHistory.size () )
+        return;
+    folderIndex = next;
+    changeDirectory ( folderHistory.at ( next ) );
 }
 void Navigator::selectPath ( const QString& path )
 {
@@ -913,6 +996,25 @@ QAbstractItemView* Navigator::view () const
     return pages->currentWidget () == table ? static_cast<QAbstractItemView*> ( table )
                                             : static_cast<QAbstractItemView*> ( icons );
 }
+void Navigator::stepView ( int delta )
+{
+    const int mode = view () == table ? 0 : largeIcons ? 3 : icons->viewMode () == QListView::ListMode ? 1 : 2;
+    const int size = qBound ( 64, prefs.number ( "previewSize", 128 ), 256 );
+    if ( mode == 3 && ( delta > 0 || size > 64 ) )
+    {
+        const int next = qBound ( 64, size + delta * 16, 256 );
+        if ( size != next )
+        {
+            prefs.set ( "previewSize", next );
+            setView ( 3 );
+        }
+    }
+    else if ( mode + delta >= 0 )
+    {
+        prefs.set ( "view", mode + delta );
+        setView ( mode + delta );
+    }
+}
 void Navigator::setView ( int type )
 {
     largeIcons = type == 3;
@@ -925,8 +1027,9 @@ void Navigator::setView ( int type )
         icons->setMovement ( QListView::Static );
         icons->setWrapping ( true );
         icons->setDragDropMode ( QAbstractItemView::DragOnly );
-        icons->setIconSize ( type == 1 ? QSize ( 16, 16 ) : largeIcons ? QSize ( 98, 80 ) : QSize ( 40, 40 ) );
-        icons->setGridSize ( type == 1 ? QSize ( 200, 23 ) : largeIcons ? QSize ( 136, 120 ) : QSize ( 100, 81 ) );
+        const int size = qBound ( 64, prefs.number ( "previewSize", 128 ), 256 );
+        icons->setIconSize ( type == 1 ? QSize ( 16, 16 ) : largeIcons ? QSize ( size, size ) : QSize ( 40, 40 ) );
+        icons->setGridSize ( type == 1 ? QSize ( 200, 23 ) : largeIcons ? QSize ( size + 38, size + 40 ) : QSize ( 100, 81 ) );
         pages->setCurrentWidget ( icons );
     }
     setFocusProxy ( view () );

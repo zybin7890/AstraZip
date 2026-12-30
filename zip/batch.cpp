@@ -249,6 +249,7 @@ void Window::batch ( QStringList paths, const QString& operation )
             if ( list.isEmpty () )
                 return;
             const bool     smartSingle = prefs.enabled ( "smartSingle" ), scan = prefs.enabled ( "scanFirst" );
+            const bool     macNfc = prefs.enabled ( "zipMacNfc" );
             const auto     conflict = policy->currentIndex () == 1 ? Conflict::Skip : Conflict::Rename;
             const int      codepage = codePages ().value ( prefs.number ( "codeIndex" ) );
             QList<Outcome> results;
@@ -297,7 +298,7 @@ void Window::batch ( QStringList paths, const QString& operation )
                                     || ( operation == Smart
                                          && archive.extractTo ( true, smartSingle ) != file.absolutePath () );
                                 const auto target = makeDir ? QDir ( root ).filePath ( archive.stem () ) : root;
-                                const auto done   = engine.extract ( archive, { target, {}, conflict, scan }, secret );
+                                const auto done = engine.extract ( archive, { target, {}, conflict, scan, macNfc }, secret );
                                 outcome.directory = target;
                                 outcome.detail    = QString ( "已解压 %1 个" ).arg ( done.written );
                                 if ( done.skipped )

@@ -147,7 +147,8 @@ FindResult findEntries (
     const Archive&                                        archive,
     const QString&                                        folder,
     bool                                                  allowDelete,
-    const std::function<bool ( QWidget*, const Entry& )>& preview
+    const std::function<bool ( QWidget*, const Entry& )>& preview,
+    Options*                                              options
 )
 {
     QDialog dialog ( parent );
@@ -302,9 +303,15 @@ FindResult findEntries (
     header->setDefaultAlignment ( Qt::AlignLeft | Qt::AlignVCenter );
     header->setSortIndicator ( -1, Qt::AscendingOrder );
     table->setSortingEnabled ( true );
-    const int widths[] = { 300, 100, 100, 150, 154 };
+    const int widths[] = { options ? std::clamp ( options->number ( "findNameWidth", 300 ), 58, 4096 ) : 300,
+                           100, 100, 150, 154 };
     for ( int c = 0; c < results->columnCount (); ++c )
         table->setColumnWidth ( c, widths[ c ] );
+    if ( options )
+        QObject::connect ( header, &QHeaderView::sectionResized, table, [options] ( int col, int, int width ) {
+            if ( !col && width >= 58 )
+                options->set ( "findNameWidth", width );
+        } );
     table->setStyleSheet (
         "QTableView#findResults{border:1px solid " + colors ().line.name ()
         + ";border-radius:4px;}QHeaderView::section{padding:1px 5px;}"

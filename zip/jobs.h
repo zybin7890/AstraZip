@@ -10,7 +10,7 @@ namespace az
 void configure ( Engine& engine, const Options& options );
 bool runJob (
     QWidget*                               parent,
-    const Options&                         options,
+    Options&                               options,
     const QString&                         title,
     const std::function<void ( Engine& )>& task,
     QString*                               password = nullptr,

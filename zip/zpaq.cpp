@@ -880,8 +880,7 @@ class Snapshot
     void add ( const QDir& base, const QFileInfo& info )
     {
         check ( engine );
-        if ( options.skipThumbs && info.isFile ()
-             && info.fileName ().compare ( "Thumbs.db", Qt::CaseInsensitive ) == 0 )
+        if ( info.isFile () && options.excludes ( info.fileName () ) )
             return;
         const auto path = base.relativeFilePath ( info.absoluteFilePath () );
         const auto key  = path.normalized ( QString::NormalizationForm_C ).toCaseFolded ();

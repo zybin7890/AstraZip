@@ -1,14 +1,15 @@
 #include "archive.h"
-#include "adaptive.h"
-#include "seven_blocks.h"
-#include "zip_writer.h"
-#include <QThread>
 
+#include "adaptive.h"
 #include "safety.h"
+#include "seven_blocks.h"
+#include "tar_links.h"
+#include "zip_writer.h"
 #include "zipx_names.h"
 #include "zipx_parts.h"
 
 #include <algorithm>
+#include <bit>
 #include <filesystem>
 #include <libdeflate.h>
 #include <limits>
@@ -21,6 +22,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QtEndian>
+#include <QThread>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -119,6 +121,12 @@ bool validPath ( const QString& path )
     const QByteArray utf = path.toUtf8 ();
     return path.size () < 32760 && path.count ( '/' ) < 256 && az_relative_name ( utf.data (), size_t ( utf.size () ) );
 }
+QString scratchTemplate ( const QString& root )
+{
+    // Keep staging and rollback on the destination volume. Only working
+    // copies and decoder scratch files use the optional temporary directory.
+    return QDir ( root.isEmpty () ? QDir::tempPath () : root ).filePath ( "AstraZip-XXXXXX" );
+}
 QString formatSize ( qint64 n )
 {
     if ( n < 0 )
@@ -131,21 +139,21 @@ QStringList packFormats ()
         "zip",
         "7z",
         "zipx",
+#ifdef Q_OS_WIN
+        "exe",
+#endif
         "tar",
         "tgz",
+        "gz",
+        "xz",
+        "zpaq",
         "tbz",
         "txz",
         "tar.gz",
         "tar.xz",
         "tar.bz2",
-        "gz",
-        "bz2",
-        "xz",
-        "zpaq"
+        "bz2"
     };
-#ifdef Q_OS_WIN
-    result.append ( "exe" );
-#endif
     return result;
 }
 QString canonicalFormat ( const QString& suffix )
@@ -257,7 +265,7 @@ QString zipxEncoder ( const Entry& item )
     const auto method = item.method.section ( ' ', -1 ).section ( ':', 0, 0 );
     if ( method == "Store" )
         return "Copy";
-    for ( const auto* name : { "LZMA", "Deflate", "Deflate64", "BZip2", "PPMd" } )
+    for ( const auto* name : { "LZMA", "XZ", "Deflate", "Deflate64", "BZip2", "PPMd" } )
         if ( method.compare ( QLatin1String ( name ), Qt::CaseInsensitive ) == 0 )
             return QLatin1String ( name );
     return {};
@@ -399,7 +407,7 @@ bool Archive::editable () const
     return standalone ( *this )
         && ( ( format == "zip" && path.endsWith ( ".zip", Qt::CaseInsensitive ) )
              || ( format == "7z" && path.endsWith ( ".7z", Qt::CaseInsensitive ) )
-             || ( format == "tar" && path.endsWith ( ".tar", Qt::CaseInsensitive ) ) );
+             || ( format == "tar" && !tarHardLinks && path.endsWith ( ".tar", Qt::CaseInsensitive ) ) );
 }
 QString Archive::extractTo ( bool smart, bool folderForSingleFile ) const
 {
@@ -442,11 +450,11 @@ void ensureDirectory ( const QString& path )
         throw Error{ "无法创建目标文件夹。", clean };
 }
 // Only external consumers need a file path.
-QString externalSource ( const Archive& a, std::unique_ptr<QTemporaryDir>& scratch )
+QString externalSource ( const Archive& a, std::unique_ptr<QTemporaryDir>& scratch, const QString& root )
 {
     if ( a.tarData.isNull () )
         return a.source ();
-    scratch = std::make_unique<QTemporaryDir> ();
+    scratch = std::make_unique<QTemporaryDir> ( scratchTemplate ( root ) );
     if ( !scratch->isValid () )
         throw Error{ "无法创建 TAR 临时目录。", scratch->errorString () };
     QFile file ( scratch->filePath ( "inner.tar" ) );
@@ -487,13 +495,24 @@ QStringList readFlags ( int cp )
 
 void indexEntries ( Archive& a )
 {
+    if ( a.tarHardLinks )
+        TarInput ( a ).indexLinks ( a );
     // Normalize once, then resolve each explicit and implicit folder exactly once.
     QSet<QString> keys;
     keys.reserve ( a.entries.size () );
     a.index.reserve ( a.entries.size () );
     auto registerName = [ & ] ( const Entry& e, int i )
     {
-        const auto key = e.path.normalized ( QString::NormalizationForm_C ).toCaseFolded ();
+        bool ascii = true;
+        for ( QChar ch : e.path )
+        {
+            if ( ch.unicode () >= 128 )
+            {
+                ascii = false;
+                break;
+            }
+        }
+        const auto key = ascii ? e.path.toLower () : e.path.normalized ( QString::NormalizationForm_C ).toCaseFolded ();
         if ( keys.contains ( key ) )
             throw Error{ "压缩包中有同名或大小写冲突的路径，请更换文件名后重试。", e.path };
         keys.insert ( key );
@@ -600,6 +619,10 @@ QByteArray Engine::command ( QStringList args, const QString& password, const QS
         throw Error{ "密码中不能包含换行符或空字符。" };
     const auto op = args.takeFirst ();
     args          = QStringList{ op, "-sccUTF-8", "-scsUTF-8", "-spd", "-ssc", "-bsp2" } + args;
+#ifdef Q_OS_WIN
+    if ( op == "a" && sharedSources )
+        args.insert ( 1, "-ssw" );
+#endif
     QProcess p;
     if ( !cwd.isEmpty () )
         p.setWorkingDirectory ( cwd );
@@ -608,6 +631,8 @@ QByteArray Engine::command ( QStringList args, const QString& password, const QS
         [] ( QProcess::CreateProcessArguments* params )
         {
             params->flags |= CREATE_NO_WINDOW;
+            if ( GetPriorityClass ( GetCurrentProcess () ) == BELOW_NORMAL_PRIORITY_CLASS )
+                params->flags |= BELOW_NORMAL_PRIORITY_CLASS;
         }
     );
 #endif
@@ -692,7 +717,7 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
     {
         // Explicit code pages must be applied to legacy headers only. Some
         // readers otherwise reinterpret even entries that are already UTF-8.
-        auto view = std::make_shared<QTemporaryDir> ();
+        auto view = std::make_shared<QTemporaryDir> ( scratchTemplate ( temporaryRoot ) );
         if ( !view->isValid () )
             throw Error{ "无法准备 ZIPX 编码转换目录。", view->errorString () };
         auto single = a.path;
@@ -722,6 +747,8 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
     if ( !parts && !forceExternal && !codepage && password.isEmpty () && detail::readSeven ( a, *this ) )
     {
+        if ( a.format == "zip" )
+            detail::readExternalZipComments ( a, *this );
         detail::indexEntries ( a );
         return a;
     }
@@ -774,6 +801,13 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
                 a.solid = value == "+";
             else if ( key == "Method" )
                 a.method = QString::fromUtf8 ( value );
+#ifdef Q_OS_WIN
+            else if (
+                !codepage && a.format == "tar" && key == "Characteristics" && value.contains ( "UTF8-ERROR" )
+                && GetACP () != CP_UTF8
+            )
+                return list ( file, password, int ( GetACP () ) );
+#endif
             else if ( key == "Volumes" && !a.zipxParts )
                 a.volumes = std::max ( 1, value.toInt () );
             else if ( key == "Comment" && a.comment.isNull () )
@@ -831,6 +865,14 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
             e.method = QString::fromUtf8 ( value );
         else if ( key == "Comment" )
             e.comment = QString::fromUtf8 ( value );
+        else if ( a.format == "tar" && key == "Hard Link" && !value.isEmpty () )
+            a.tarHardLinks = true;
+        else if ( a.format == "tar" && key == "Characteristics" )
+        {
+            if ( value == "1" || value.startsWith ( "1 " ) )
+                a.tarHardLinks = true;
+            e.link |= value == "2" || value.startsWith ( "2 " );
+        }
         else if ( key == "Symbolic Link" || key == "Hard Link" || key == "Reparse" )
             e.link |= !value.isEmpty () && value != "-";
         else if ( key == "Anti" || key == "Alternate Stream" )
@@ -839,24 +881,73 @@ Archive Engine::list ( const QString& file, const QString& password, int codepag
     flush ();
     if ( !inEntries || a.format.isEmpty () )
         throw Error{ "无法读取压缩包中的文件列表。" };
+    if ( !parts && a.format == "zip" && a.volumes == 1 )
+        detail::readExternalZipComments ( a, *this );
     if ( parts && a.zipx () && !a.zipxParts )
         a.zipxParts = std::make_shared<detail::ZipxParts> ( a );
     detail::indexEntries ( a );
     return a;
 }
 
+void Engine::checkDictionary ( const Archive& a ) const
+{
+    if ( a.format != "rar5" && a.format != "rar" && a.format != "7z" && a.format != "xz" && a.format != "lzma" )
+        return;
+    // The handler and -slt both report LZMA2:31 (log2 bytes), LZMA:1536m
+    // and RAR5 v7:12G:m3. Check before either native or external decoding.
+    static const QRegularExpression dictionary (
+        R"((?:^|\s)(?:LZMA2?|v\d+c?(?::m\d+)?):(\d+)([KMG]?)(?=[:\s]|$))",
+        QRegularExpression::CaseInsensitiveOption
+    );
+    const auto cap         = quint64 ( std::clamp ( maxDictionaryGiB, 1, 64 ) ) << 30;
+    auto       checkMethod = [ & ] ( const QString& method )
+    {
+        auto matches = dictionary.globalMatch ( method );
+        while ( matches.hasNext () )
+        {
+            const auto match = matches.next ();
+            const auto value = match.capturedView ( 1 ).toULongLong ();
+            const auto unit  = match.capturedView ( 2 );
+            const int  shift =
+                unit.isEmpty () ? 0 : 10 * ( QStringLiteral ( "KMG" ).indexOf ( unit, 0, Qt::CaseInsensitive ) + 1 );
+            const bool tooBig = shift ? value > ( cap >> shift ) : value >= 64 || ( quint64 ( 1 ) << value ) > cap;
+            if ( tooBig )
+                throw Error{ QString ( "解压字典超过 %1 GiB 上限。请在解压设置中调整。" ).arg ( cap >> 30 ), method };
+        }
+    };
+    // 7-Zip exposes the maximum dictionary per codec at archive level.
+    if ( !a.method.isEmpty () )
+        checkMethod ( a.method );
+    else
+        for ( const auto& item : a.entries )
+            if ( !item.method.isEmpty () )
+                checkMethod ( item.method );
+}
+
 Archive Engine::open ( const QString& file, const QString& password, int codepage )
 {
     notify ( "正在读取压缩目录" );
-    auto                            a     = list ( file, password, codepage );
-    if ( ( a.format == "zip" || a.format == "7z" ) && a.volumes == 1 && !a.encrypted &&
-         a.entries.size () == 1 && detail::layerName ( a.entries.constFirst ().path ) )
+    auto a = list ( file, password, codepage );
+    if ( ( a.format == "zip" || a.format == "7z" ) && a.volumes == 1 && !a.encrypted && a.entries.size () == 1
+         && detail::layerName ( a.entries.constFirst ().path ) )
+    {
+        checkDictionary ( a );
         return openAdaptive ( a );
+    }
     const auto                      lower = a.path.toLower ();
     static const QRegularExpression compressedTar ( R"(\.(tar\.(gz|bz2|xz|zst|lzma)|tgz|txz|tbz2?|tzst)$)" );
     if ( a.files == 1 && compressedTar.match ( lower ).hasMatch ()
          && QStringList{ "gzip", "xz", "bzip2", "zstd", "lzma" }.contains ( a.format ) )
     {
+        // The TGZ/TBZ switches affect the wrapping stream only. Keep TXZ
+        // and other archive types on their existing one-step extraction path.
+        if ( a.format == "gzip" || a.format == "bzip2" )
+        {
+            constexpr qint64 large = 128 * 1024 * 1024;
+            if ( !combineTar || ( !combineLargeTar && ( a.size > large || a.unpacked > large ) ) )
+                return a;
+        }
+        checkDictionary ( a );
         Archive inner;
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
         if ( !detail::readTarMemory ( a, inner, *this ) )
@@ -864,15 +955,19 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
         {
             std::shared_ptr<QTemporaryDir> temp;
             QString                        path;
-#ifdef Q_OS_LINUX
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
             // Even when TAR metadata requires the external reader, the outer
             // stream may already have been decoded and verified in full.
             if ( !inner.tarData.isNull () )
             {
                 check ();
-                detail::checkSpace ( QDir::tempPath (), inner.tarData.size (), false );
+                detail::checkSpace (
+                    temporaryRoot.isEmpty () ? QDir::tempPath () : temporaryRoot,
+                    inner.tarData.size (),
+                    false
+                );
                 std::unique_ptr<QTemporaryDir> scratch;
-                path = detail::externalSource ( inner, scratch );
+                path = detail::externalSource ( inner, scratch, temporaryRoot );
                 temp = std::move ( scratch );
                 check ();
                 detail::unchanged ( a );
@@ -880,7 +975,7 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
             else
 #endif
             {
-                temp = std::make_shared<QTemporaryDir> ();
+                temp = std::make_shared<QTemporaryDir> ( scratchTemplate ( temporaryRoot ) );
                 if ( !temp->isValid () )
                     throw Error{ "无法创建 TAR 临时目录。", temp->errorString () };
                 auto res = extract ( a, { temp->path (), {}, Conflict::Skip }, password );
@@ -910,6 +1005,7 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
 int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
 {
     detail::unchanged ( a );
+    checkDictionary ( a );
     notify ( "正在测试压缩包" );
     const int blocks = password.isEmpty () ? detail::decodeSevenBlocks ( a, *this ) : 0;
     if ( lzma2Blocks )
@@ -927,6 +1023,14 @@ int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
         detail::unchanged ( a );
         return streamed;
     }
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    if ( a.nativeSeven && !forceExternal && password.isEmpty () && detail::testSeven ( a, *this, password ) )
+    {
+        check ();
+        detail::unchanged ( a );
+        return 0;
+    }
+#endif
     if ( a.alzip || a.extra || a.zpaq )
     {
         if ( a.zpaq )
@@ -942,13 +1046,14 @@ int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
     if ( a.cache || !a.tarData.isNull () )
     {
         std::unique_ptr<QTemporaryDir> scratch;
-        command ( { "t", "--", detail::externalSource ( a, scratch ) }, password );
+        command ( { "t", "--", detail::externalSource ( a, scratch, temporaryRoot ) }, password );
     }
     return 0;
 }
 QByteArray Engine::preview ( const Archive& a, const QString& member, const QString& password )
 {
     detail::unchanged ( a );
+    checkDictionary ( a );
     const auto& e = a.entry ( member );
     if ( e.folder )
         throw Error{ "请选择文件。" };
@@ -965,23 +1070,86 @@ QByteArray Engine::preview ( const Archive& a, const QString& member, const QStr
         return detail::processAlzip ( a, *this, { a.index.value ( member ) }, {}, true );
     if ( a.extra )
         return detail::processExtra ( a, *this, { a.index.value ( member ) }, {}, true );
+    if ( a.tarHardLinks )
+    {
+        detail::TarInput tar ( a );
+        tar.seek ( e );
+        auto bytes = tar.stream.read ( e.size );
+        if ( bytes.size () != e.size )
+            throw Error{ "读取 TAR 内容失败。", member };
+        return bytes;
+    }
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    if ( a.nativeSeven && !forceExternal && password.isEmpty () )
+    {
+        QByteArray data;
+        if ( detail::previewSeven ( a, e, *this, data, password ) )
+            return data;
+    }
+#endif
     auto args = QStringList{ "x", "-so", "-bso2", "-bse2" } + detail::readFlags ( a.readCodepage () );
     std::unique_ptr<QTemporaryDir> scratch;
-    args << "--" << detail::externalSource ( a, scratch ) << QDir::toNativeSeparators ( member );
+    args << "--" << detail::externalSource ( a, scratch, temporaryRoot ) << QDir::toNativeSeparators ( member );
     auto data = command ( args, password, {}, previewLimit );
     if ( e.size >= 0 && data.size () != e.size )
         throw Error{ "预览长度不符，请检查压缩包或文件名编码。", member };
     return data;
 }
 
-QStringList Engine::inputList ( const QStringList& inputs, const QString& output,
-                                QHash<QString, qint64>* added, Sources* stats )
+QStringList Pack::parseSuffixes ( const QString& text )
 {
-    auto account = [ stats ] ( const QFileInfo& item ) {
+    static const QRegularExpression separator ( R"([,，;；\s]+)" );
+    QStringList                     result;
+    for ( auto token : text.split ( separator, Qt::SkipEmptyParts ) )
+    {
+        if ( token.startsWith ( "*." ) )
+            token.remove ( 0, 2 );
+        else if ( token.startsWith ( '.' ) )
+            token.remove ( 0, 1 );
+        if ( !validPath ( token ) || token.contains ( '/' ) || token.startsWith ( '.' ) )
+            throw Error{ "请输入扩展名，例如 *.tmp、bak 或 tar.gz。", token };
+        const auto suffix = '.' + token.toCaseFolded ();
+        if ( !result.contains ( suffix ) )
+            result.append ( suffix );
+    }
+    return result;
+}
+
+bool Pack::excludes ( QStringView name ) const
+{
+    if ( skipThumbs
+         && ( name.compare ( u"Thumbs.db", Qt::CaseInsensitive ) == 0
+              || name.endsWith ( u"/Thumbs.db", Qt::CaseInsensitive ) ) )
+        return true;
+    for ( const auto& suffix : excludedSuffixes )
+        if ( name.endsWith ( suffix, Qt::CaseInsensitive ) )
+            return true;
+    return false;
+}
+
+QStringList Engine::inputList (
+    const QStringList&      inputs,
+    const QString&          output,
+    QHash<QString, qint64>* added,
+    Sources*                stats
+)
+{
+    auto account = [ stats ] ( const QFileInfo& item )
+    {
         if ( stats && item.isFile () )
         {
+            const auto length = item.size ();
             ++stats->files;
-            stats->bytes += std::min<qint64> ( item.size (), INT64_MAX - stats->bytes );
+            stats->bytes += std::min<qint64> ( length, INT64_MAX - stats->bytes );
+            // Keep up to two examples per size to recognize repeated snapshots
+            // without a second walk or opening every small file.
+            if ( stats->samples && stats->bytes < 128LL * 1024 * 1024 && length > 0 && length <= 64 * 1024
+                 && ( stats->samples->size () < 16 || stats->samples->contains ( length ) ) )
+            {
+                auto& pair = ( *stats->samples )[ length ];
+                if ( pair.size () < 2 )
+                    pair.append ( item.filePath () );
+            }
         }
     };
     if ( inputs.isEmpty () )
@@ -994,10 +1162,14 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
         check ();
         const QFileInfo f ( file );
         const auto      src = fullPath ( file );
+        if ( stats && stats->storeHardLinks )
+            detail::checkTarPath ( src );
         if ( !f.exists () || detail::linked ( f ) || ( !f.isFile () && !f.isDir () ) )
             throw Error{ "找不到此项目，或项目是链接。", file };
         if ( !validPath ( f.fileName () ) )
             throw Error{ "文件名不适合跨平台压缩。", file };
+        if ( stats && stats->filter && f.isFile () && stats->filter->excludes ( f.fileName () ) )
+            continue;
         if ( equivalent ( src, target ) || ( f.isDir () && equivalent ( target.left ( src.size () + 1 ), src + '/' ) ) )
             throw Error{ "请将压缩包保存到源文件夹之外。", src };
         auto key = f.fileName ().normalized ( QString::NormalizationForm_C ).toCaseFolded ();
@@ -1018,9 +1190,19 @@ QStringList Engine::inputList ( const QStringList& inputs, const QString& output
             {
                 check ();
                 const auto item = it.nextFileInfo ();
+                if ( stats && stats->storeHardLinks )
+                    detail::checkTarPath ( item.filePath (), false );
                 if ( detail::linked ( item ) || ( !item.isFile () && !item.isDir () )
                      || !validPath ( item.fileName () ) )
                     throw Error{ "源文件夹含有链接或不兼容的名称。", item.filePath () };
+                if ( stats && stats->filter && item.isFile () && stats->filter->excludes ( item.fileName () ) )
+                {
+                    const auto relative = QDir ( src ).relativeFilePath ( item.filePath () );
+                    stats->omitted.append (
+                        stats->filter->skipRoot && inputs.size () == 1 ? relative : f.fileName () + '/' + relative
+                    );
+                    continue;
+                }
                 account ( item );
                 if ( added )
                     added->insert (
@@ -1076,12 +1258,33 @@ QString Engine::create ( const Pack& s, QString* encoder )
     if ( detail::linked ( dst ) || ( dst.exists () && ( !s.replace || !dst.isFile () || split ) ) )
         throw Error{ "目标文件已存在，请更换文件名。", output };
     notify ( "正在检查源文件" );
-    // The ZIP writer validates and enumerates its own tree. Only walk it
-    // here when using a different encoder, including the fallback below.
-    Sources stats;
+    // The native ZIP and 7z writers validate and enumerate their own tree.
+    // Only walk it here when using a different encoder or fallback below.
+    Sources    stats;
+    const bool nativeSevenCandidate = !forceExternal && s.format == "7z" && !split && s.password.isEmpty ()
+                                   && ( s.method.isEmpty () || s.method.compare ( "LZMA2", Qt::CaseInsensitive ) == 0
+                                        || s.method.startsWith ( "LZMA2:", Qt::CaseInsensitive )
+                                        || s.method.compare ( "Copy", Qt::CaseInsensitive ) == 0
+                                        || s.method.compare ( "Store", Qt::CaseInsensitive ) == 0 );
+    const bool autoSeven =
+        nativeSevenCandidate && s.solid && !s.threads && ( !threads || s.independentThreads ) && s.method.isEmpty ();
+    QHash<qint64, QStringList> samples;
+    if ( autoSeven && s.level == 5 )
+        stats.samples = &samples;
+    stats.storeHardLinks = s.storeHardLinks && format.section ( '.', 0, 0 ) == "tar";
+    if ( stats.storeHardLinks )
+        detail::checkTarPath ( output );
+    if ( s.skipThumbs || !s.excludedSuffixes.isEmpty () )
+        stats.filter = &s;
+#ifdef ASTRA_NATIVE_7Z_ENC
+    stats.topLevelOnly = ( ( !forceExternal && s.format == "zip" ) || nativeSevenCandidate ) && !s.skipRoot;
+#else
     stats.topLevelOnly = !forceExternal && s.format == "zip" && !s.skipRoot;
+#endif
     auto inputs = inputList ( s.inputs, output, nullptr, &stats );
-    if ( s.skipRoot && inputs.size () == 1 && QFileInfo ( inputs.first () ).isDir () )
+    if ( inputs.isEmpty () )
+        throw Error{ "所有源文件都被排除了，请检查压缩设置。" };
+    if ( s.skipRoot && s.inputs.size () == 1 && QFileInfo ( inputs.first () ).isDir () )
     {
         const QDir root ( inputs.first () );
         inputs.clear ();
@@ -1089,7 +1292,8 @@ QString Engine::create ( const Pack& s, QString* encoder )
             const auto& item :
             root.entryInfoList ( QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System | QDir::Hidden )
         )
-            inputs.append ( item.absoluteFilePath () );
+            if ( !item.isFile () || !s.excludes ( item.fileName () ) )
+                inputs.append ( item.absoluteFilePath () );
         if ( inputs.isEmpty () )
             throw Error{ "文件夹为空，请保留根目录。" };
     }
@@ -1109,42 +1313,56 @@ QString Engine::create ( const Pack& s, QString* encoder )
         return output;
     }
     const QString listFile = temp.filePath ( "input.txt" );
-    const auto  first = format.section ( '.', 0, 0 );
-    const auto  part  = temp.filePath ( "archive." + ( selfExtracting ? s.format : first ) );
-    QStringList args{
+    const auto    first    = format.section ( '.', 0, 0 );
+    const auto    part     = temp.filePath ( "archive." + ( selfExtracting ? s.format : first ) );
+    QStringList   args{
         "a",
         "-t" + first,
         "-sse",
         s.threads > 0 ? "-mmt=" + QString::number ( s.threads ) : QString ( "-mmt=on" )
     };
-    // Keep the requested dictionary and solid layout. Only tune independent
-    // LZMA2 chunks on large automatic jobs, never on small sets of related files.
+    // Tune independent LZMA2 chunks without changing the user's solid groups.
+    // Manual codecs, explicit thread limits and multi-volume jobs take precedence.
     constexpr qint64 MiB = 1 << 20;
-    const bool autoSeven = !forceExternal && s.format == "7z" && s.solid && !s.threads && !threads
-                           && s.level == 5 && s.method.isEmpty () && !split && s.password.isEmpty ();
-    if ( autoSeven && stats.bytes >= 128 * MiB )
+    const bool largeFile = autoSeven && ( s.level == 5 || s.level == 9 ) && stats.bytes >= 128 * MiB && stats.files == 1
+                        && inputs.size () == 1 && QFileInfo ( inputs.first () ).isFile ();
+    if ( largeFile || ( autoSeven && s.level == 5 && stats.bytes >= 128 * MiB ) )
     {
-        int workers = std::min ( QThread::idealThreadCount () / 2, 4 );
+        int    cores     = QThread::idealThreadCount ();
+        qint64 available = 0;
 #ifdef Q_OS_WIN
+        DWORD_PTR processMask{}, systemMask{};
+        if ( GetProcessAffinityMask ( GetCurrentProcess (), &processMask, &systemMask ) )
+            cores = std::min ( cores, std::popcount ( processMask ) );
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof ( status );
         if ( GlobalMemoryStatusEx ( &status ) )
-            workers = std::min ( workers, int ( status.ullAvailPhys / ( 1024 * MiB ) ) );
+            available = qint64 ( status.ullAvailPhys / MiB );
 #endif
+        int workers = std::min ( cores / 2, largeFile ? 8 : 4 );
+        if ( available > 0 )
+            workers = std::min ( workers, int ( available / ( largeFile ? 512 : 1024 ) ) );
         if ( workers >= 2 )
         {
-            const auto block = std::clamp<qint64> ( ( stats.bytes - 1 ) / ( workers * MiB ) + 1, 32, 128 );
-            if ( block < 128 )
+            auto method =
+                largeFile ? detail::sevenMethod ( inputs.first (), stats.bytes, s.level, workers ) : QString{};
+            if ( method.isEmpty () && s.level == 5 )
+            {
+                workers          = std::min ( workers, 4 );
+                const auto block = std::max<qint64> ( ( stats.bytes - 1 ) / ( workers * MiB ) + 1, 32 );
+                if ( block < 128 )
+                    method = QString ( "LZMA2:c=%1m" ).arg ( block );
+            }
+            if ( !method.isEmpty () )
             {
                 args.last () = "-mmt=" + QString::number ( workers * 2 );
-                args << "-m0=LZMA2:c=" + QString::number ( block ) + "m";
+                args << "-m0=" + method;
             }
         }
     }
-    else if ( autoSeven && stats.files >= 512 && stats.bytes / stats.files <= 64 * 1024 )
+    else if ( autoSeven && s.level == 5 && stats.files >= 512 && stats.bytes / stats.files <= 64 * 1024 )
     {
-        // Bound match-finder work but keep the dictionary across related files.
-        args << "-m0=LZMA2:mc=8";
+        args << "-m0=" + detail::documentMethod ( samples, stats.bytes );
     }
     if ( selfExtracting )
     {
@@ -1159,20 +1377,33 @@ QString Engine::create ( const Pack& s, QString* encoder )
     }
     if ( first != "tar" )
         args << "-mx=" + QString::number ( single ? std::max ( 1, s.level ) : s.level );
+    else
+    {
+#ifdef Q_OS_WIN
+        args << "-mcp=" + QString::number ( tarUtf8 ? CP_UTF8 : GetACP () );
+#endif
+        if ( stats.storeHardLinks )
+            args << "-snh";
+    }
     if ( first == "zip" )
     {
         if ( s.utf8 )
             args << "-mcu=on";
         args << ( s.preserveNtfs ? "-mtc=on" : "-mtc=off" );
     }
-    if ( s.skipThumbs && !single )
-        args << "-xr!Thumbs.db";
     if ( s.format == "zipx" && s.method.isEmpty () && s.level > 0 )
         args << "-mm=LZMA";
     if ( !s.method.isEmpty () && ( first == "zip" || first == "7z" ) )
         args << ( first == "zip" ? QString ( "-mm=" ) : QString ( "-m0=" ) ) + s.method;
     if ( first == "7z" )
-        args << ( s.solid ? "-ms=on" : "-ms=off" );
+    {
+        // Limit groups of related files independently of the LZMA2 chunk
+        // size selected above for parallel work within a large member.
+        if ( s.solid && s.solidMiB > 0 )
+            args << "-ms=" + QString::number ( s.solidMiB ) + "m";
+        else
+            args << ( s.solid ? "-ms=on" : "-ms=off" );
+    }
     if ( !s.password.isEmpty () )
     {
         args << "-p";
@@ -1185,31 +1416,37 @@ QString Engine::create ( const Pack& s, QString* encoder )
         args << "-v" + QString::number ( s.volumeMiB ) + "m";
     args << part << "@" + listFile;
     notify ( "正在压缩 " + dst.fileName () );
-    qint64 bytes = 0;
-    const bool native = detail::writeFastZip ( part, inputs, s, *this, &bytes );
-    QString adaptive;
-    if ( native )
-        adaptive = tryAdaptive ( s, inputs, bytes, temp, part );
-    else if ( s.format == "7z" )
-        adaptive = tryAdaptive ( s, inputs, stats.bytes, temp, temp.filePath ( "first.zip" ) );
-    if ( !adaptive.isEmpty () )
-    {
-        if ( encoder )
-            *encoder = "adaptive-" + s.format;
-    }
-    else if ( !native )
+    qint64     bytes       = 0;
+    const bool nativeZip   = detail::writeFastZip ( part, inputs, s, *this, &bytes );
+    const bool nativeSeven = !nativeZip && detail::writeFastSeven ( part, inputs, s, *this, &bytes );
+    const bool native      = nativeZip || nativeSeven;
+    if ( !native )
     {
         if ( stats.topLevelOnly )
-            inputList ( s.inputs, output );
+        {
+            stats.topLevelOnly = false;
+            inputList ( s.inputs, output, nullptr, &stats );
+        }
+        if ( !stats.omitted.isEmpty () )
+        {
+            // -spd is deliberate. Always pass exact relative paths, never
+            // user-provided wildcards that can change the input selection.
+            const auto excluded = temp.filePath ( "excluded.txt" );
+            detail::writeNames ( excluded, stats.omitted );
+            args.insert ( 1, "-x@" + excluded );
+        }
         detail::writeNames ( listFile, inputs );
         command ( args, s.password );
+        // Check the inner TAR before wrapping or publishing it. A codec-side
+        // name conversion must never leave an alias pointing outside the set.
+        if ( stats.storeHardLinks )
+            list ( part, {}, 0 );
     }
     else if ( encoder )
-        *encoder = "astrazip";
-    const QString complete = !adaptive.isEmpty () ? adaptive
-                           : selfExtracting ? part : temp.filePath ( "archive." + format );
+        *encoder = nativeSeven ? "astrazip-7z" : "astrazip";
+    const QString complete = selfExtracting ? part : temp.filePath ( "archive." + format );
     if ( !s.comment.isEmpty () && first == "zip" && !split )
-        detail::setComment ( complete, s.comment );
+        detail::setComment ( complete, s.comment, utf8Comment );
     if ( first != format )
     {
         const auto t = format == "tar.gz" ? "gzip" : format == "tar.bz2" ? "bzip2" : "xz";
@@ -1268,14 +1505,15 @@ QString Engine::create ( const Pack& s, QString* encoder )
     if ( s.verify )
     {
         notify ( "正在验证新压缩包" );
-        if ( native || !adaptive.isEmpty () )
+        // Read the physical file rather than interpreting a user's filename
+        // as a nested layer. Unsupported streams still get the full codec test.
+        const bool verifyBlocks = nativeSeven || largeFile;
+        if ( native || verifyBlocks )
         {
             auto verifier = *this;
             if ( s.threads > 0 )
                 verifier.threads = s.threads;
-            const auto created = verifier.open ( complete );
-            if ( !adaptive.isEmpty () && !created.adaptive )
-                throw Error{ "未识别自适应压缩层。" };
+            const auto created = verifyBlocks ? verifier.list ( complete, {}, 0 ) : verifier.open ( complete );
             verifier.test ( created );
         }
         else
@@ -1314,7 +1552,7 @@ QString Engine::convert ( const Archive& a, Pack opts, const QString& password )
 {
     if ( equivalent ( a.path, fullPath ( opts.path ) ) )
         throw Error{ "转换格式时请另选目标文件。" };
-    QTemporaryDir temp;
+    QTemporaryDir temp ( scratchTemplate ( temporaryRoot ) );
     if ( !temp.isValid () )
         throw Error{ "无法创建转换目录。", temp.errorString () };
     opts.inputs = extract ( a, { temp.path (), {}, Conflict::Skip }, password ).roots;
@@ -1347,6 +1585,7 @@ void Engine::edit (
 )
 {
     detail::unchanged ( a );
+    checkDictionary ( a );
     const bool             extended = a.zipx ();
     QString                encoder, member, cipher;
     QHash<QString, qint64> added;
@@ -1437,7 +1676,16 @@ void Engine::edit (
             const auto sources = inputList ( op.paths, a.path, extended && op.mode == Edit::Add ? &added : nullptr );
             if ( extended && op.mode == Edit::Add )
             {
-                encoder = "LZMA";
+                encoder = std::any_of (
+                              a.entries.cbegin (),
+                              a.entries.cend (),
+                              [] ( const Entry& e )
+                              {
+                                  return !e.folder && zipxEncoder ( e ) == "XZ";
+                              }
+                          )
+                            ? "XZ"
+                            : "LZMA";
                 cipher  = additionCipher ( a );
                 // A document replacement must explicitly preserve its original method and cipher.
                 for ( int i : a.children.value ( op.target ) )
@@ -1512,7 +1760,7 @@ void Engine::edit (
         copyFile ( a.path, copy );
     notify ( "正在更新压缩包" );
     if ( op.mode == Edit::Comment )
-        detail::setComment ( copy, op.target );
+        detail::setComment ( copy, op.target, op.commentUtf8.value_or ( utf8Comment ) );
     else
         command ( args, password, cwd );
     notify ( "正在校验修改结果" );
@@ -1558,6 +1806,26 @@ void Engine::edit (
 Digest Engine::hash ( const QString& file )
 {
     return fileDigest ( file, false );
+}
+QList<MemberDigest> Engine::fileDigests ( const QStringList& files )
+{
+    QList<MemberDigest> rows;
+    rows.reserve ( files.size () );
+    for ( const auto& path : files )
+    {
+        check ();
+        QFileInfo info ( path );
+        if ( !info.isFile () )
+            throw Error{ "请选择普通文件。", path };
+        const auto size   = info.size ();
+        const auto time   = info.lastModified ();
+        auto       values = fileDigest ( path, true );
+        info.refresh ();
+        if ( !info.isFile () || info.size () != size || info.lastModified () != time )
+            throw Error{ "文件在计算校验和时发生变化，请再试一次。", path };
+        rows.append ( { info.absoluteFilePath (), size, std::move ( values ) } );
+    }
+    return rows;
 }
 Digest Engine::fileDigest ( const QString& file, bool member )
 {

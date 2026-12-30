@@ -1,14 +1,14 @@
 // AstraZip | 7-Zip handlers and the bounded LZMA2 block decoder.
-#include "seven_blocks.h"
-#include <QSet>
 #include "archive.h"
+#include "seven_blocks.h"
 
 #include <libdeflate.h>
 #include <QBuffer>
 #include <QFile>
 #include <QSemaphore>
-#include <QThreadPool>
+#include <QSet>
 #include <QThread>
+#include <QThreadPool>
 #ifdef Q_OS_WIN
 // clang-format off
 #include <windows.h>
@@ -19,14 +19,45 @@
 #else
 #include "seven_linux.h"
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <mutex>
+#include <vector>
 
 namespace az::detail
 {
 // Keep external linkage for COM types implemented by the DLL (including under LTO).
 namespace seven
 {
+#ifdef Q_OS_WIN
+// Cache the bundled 7z.dll handle for the lifetime of the process to avoid
+// repeated LoadLibraryExW/FreeLibrary overhead on every open/test/extract call.
+HMODULE cachedDll ()
+{
+    static std::mutex lock;
+    static HMODULE    handle = nullptr;
+    static QString    loadedPath;
+    const QString     program = Engine::executable ();
+    if ( program.isEmpty () )
+        return nullptr;
+    const auto      library = QDir::toNativeSeparators ( QFileInfo ( program ).absolutePath () + "/7z.dll" );
+    std::lock_guard guard ( lock );
+    if ( handle && loadedPath == library )
+        return handle;
+    HMODULE next = LoadLibraryExW (
+        qUtf16Printable ( library ),
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+    );
+    if ( next )
+    {
+        handle     = next;
+        loadedPath = library;
+    }
+    return next;
+}
+#endif
 // Binary interface subset of 7-Zip's IStream.h, IArchive.h and PropID.h.
 struct Format
 {
@@ -104,32 +135,33 @@ struct Reader : IUnknown
 
 enum Property : PROPID
 {
-    Path         = 3,
-    IsDir        = 6,
-    Size         = 7,
-    Packed       = 8,
-    Attributes   = 9,
-    Modified     = 12,
-    Solid        = 13,
-    Encrypted    = 15,
-    Crc          = 19,
-    Anti         = 21,
-    Method       = 22,
-    Comment      = 28,
-    PhysicalSize = 44,
-    Posix        = 53,
-    SymLink      = 54,
-    AltStream    = 63,
-    IsVolume     = 35,
-    Links        = 37,
-    Volumes      = 39,
-    ErrorFlags   = 71,
-    WarningFlags = 72,
-    Reparse      = 89,
-    HardLink     = 90,
-    CopyLink     = 95,
-    SplitBefore  = 16,
-    SplitAfter   = 17
+    Path            = 3,
+    IsDir           = 6,
+    Size            = 7,
+    Packed          = 8,
+    Attributes      = 9,
+    Modified        = 12,
+    Solid           = 13,
+    Encrypted       = 15,
+    Crc             = 19,
+    Anti            = 21,
+    Method          = 22,
+    Comment         = 28,
+    PhysicalSize    = 44,
+    Characteristics = 47,
+    Posix           = 53,
+    SymLink         = 54,
+    AltStream       = 63,
+    IsVolume        = 35,
+    Links           = 37,
+    Volumes         = 39,
+    ErrorFlags      = 71,
+    WarningFlags    = 72,
+    Reparse         = 89,
+    HardLink        = 90,
+    CopyLink        = 95,
+    SplitBefore     = 16,
+    SplitAfter      = 17
 };
 
 // The caller retains the initial reference until the synchronous handler closes.
@@ -238,11 +270,8 @@ struct Value : PROPVARIANT
 
 struct Session
 {
-    Source source;
-    Format format{};
-#ifdef Q_OS_WIN
-    HMODULE dll = nullptr;
-#endif
+    Source  source;
+    Format  format{};
     Reader* reader = nullptr;
     ~Session ()
     {
@@ -251,10 +280,6 @@ struct Session
             reader->Close ();
             reader->Release ();
         }
-#ifdef Q_OS_WIN
-        if ( dll )
-            FreeLibrary ( dll );
-#endif
     }
     bool open ( const Archive& a )
     {
@@ -264,15 +289,7 @@ struct Session
         const GUID sevenClass{ 0x23170F69, 0x40C1, 0x278A, { 0x10, 0, 0, 1, 0x10, format.id, 0, 0 } };
         using Factory = HRESULT ( WINAPI* ) ( const GUID*, const GUID*, void** );
 #ifdef Q_OS_WIN
-        const QString program = Engine::executable ();
-        if ( program.isEmpty () )
-            return false;
-        const auto library = QDir::toNativeSeparators ( QFileInfo ( program ).absolutePath () + "/7z.dll" );
-        dll                = LoadLibraryExW (
-            qUtf16Printable ( library ),
-            nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-        );
+        HMODULE dll = cachedDll ();
         if ( !dll )
             return false;
         auto create = reinterpret_cast<Factory> ( GetProcAddress ( dll, "CreateObject" ) );
@@ -315,6 +332,18 @@ struct Session
         a.solid  = solid.set ();
         a.format = QString::fromLatin1 ( format.name );
         a.method = method.text ();
+#ifdef Q_OS_WIN
+        if ( format.id == 0xee && GetACP () != CP_UTF8 )
+        {
+            // The TAR handler maps invalid UTF-8 bytes into private-use
+            // characters. Let the command path reopen it with the local
+            // code page so that listing and extracting agree on the name.
+            Value characteristics;
+            if ( reader->GetArchiveProperty ( Characteristics, &characteristics ) == S_OK
+                 && characteristics.text ().contains ( "UTF8-ERROR" ) )
+                return false;
+        }
+#endif
         a.entries.reserve ( count );
         for ( UINT i = 0; i < count; ++i )
         {
@@ -359,7 +388,10 @@ struct Session
                 Value link;
                 if ( !get ( key, link ) )
                     return false;
-                e.link |= link.set ();
+                if ( key == HardLink && format.id == 0xee && link.set () )
+                    a.tarHardLinks = true;
+                else
+                    e.link |= link.set ();
             }
             const DWORD flags = attr.vt == VT_UI4 ? attr.ulVal : 0;
             Value       links;
@@ -401,6 +433,18 @@ struct Session
                 e.size = size.uhVal.QuadPart;
             if ( size.vt == VT_UI4 )
                 e.size = size.ulVal;
+            if ( format.id == 0xee && !e.folder && !e.size )
+            {
+                // A missing target can leave the HardLink property empty.
+                Value kind;
+                if ( !get ( Characteristics, kind ) )
+                    return false;
+                const auto type = kind.text ().section ( ' ', 0, 0 );
+                if ( type == "1" )
+                    a.tarHardLinks = true;
+                if ( type == "2" )
+                    throw Error{ "压缩包包含符号链接。", e.path };
+            }
             if ( format.id == 1
                  && ( e.size > 256 * 1024 * 1024 || e.size > qint64 ( engine.memoryMiB ) * 1024 * 1024 ) )
                 return false;
@@ -487,30 +531,64 @@ struct Extractor final : Local<Callback, 6, 0x20>
     const QString& stage;
     Sink           sink;
     QSet<QString>  created;
-    void directory ( const QString& path )
+    void           directory ( const QString& path )
     {
         if ( created.contains ( path ) )
             return;
+#ifdef Q_OS_WIN
+        if ( !stage.isEmpty () && path.startsWith ( stage + '/' ) )
+        {
+            const auto slash = path.lastIndexOf ( '/' );
+            if ( slash > stage.size () )
+                directory ( path.left ( slash ) );
+            auto native = QDir::toNativeSeparators ( path );
+            if ( !native.startsWith ( "\\\\?\\" ) )
+                native = native.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + native.mid ( 2 ) : "\\\\?\\" + native;
+            if ( !CreateDirectoryW ( reinterpret_cast<LPCWSTR> ( native.utf16 () ), nullptr )
+                 && GetLastError () != ERROR_ALREADY_EXISTS )
+                ensureDirectory ( path );
+            created.insert ( path );
+            return;
+        }
+#endif
         // The extraction stage is private. Only this callback creates its directories.
         ensureDirectory ( path );
         created.insert ( path );
     }
-    UINT           next    = 0;
-    int            percent = -1;
+    void precreateDirectories ()
+    {
+        if ( stage.isEmpty () || archive.files < 16 )
+            return;
+        QSet<QString> dirs;
+        for ( const auto& item : archive.entries )
+        {
+            if ( item.synthetic )
+                continue;
+            const auto rel = item.folder ? item.path : item.parent ();
+            if ( !rel.isEmpty () )
+                dirs.insert ( rel );
+        }
+        QList<QString> sorted = dirs.values ();
+        std::sort ( sorted.begin (), sorted.end () );
+        for ( const auto& rel : sorted )
+            directory ( stage + '/' + rel );
+    }
+    UINT next    = 0;
+    int  percent = -1;
     // Only queue verified items. Reuse bounded buffers so the decoder
     // can fill one while the other files are being written.
     struct Buffer
     {
-        QSemaphore available{ 1 };
-        QByteArray data;
+        QSemaphore          available{ 1 };
+        QByteArray          data;
         QList<const Entry*> items;
     };
     std::array<Buffer, 16> buffers;
-    size_t                cursor  = 0;
-    Buffer*               pending = nullptr;
-    Buffer*               batch = nullptr;
-    std::atomic_bool      failed{ false };
-    QThreadPool           writers;
+    size_t                 cursor  = 0;
+    Buffer*                pending = nullptr;
+    Buffer*                batch   = nullptr;
+    std::atomic_bool       failed{ false };
+    QThreadPool            writers;
 #ifdef Q_OS_LINUX
     // On a dual-core server the extra copies and writer threads compete with
     // the decoder. Keep synchronous writes when both CPUs are already needed.
@@ -523,19 +601,25 @@ struct Extractor final : Local<Callback, 6, 0x20>
         , stage ( dir )
         , sink ( e )
     {
-        writers.setMaxThreadCount ( std::clamp ( e.threads > 0 ? e.threads : QThread::idealThreadCount (), 1, 8 ) );
+        writers.setMaxThreadCount ( std::clamp ( e.threads > 0 ? e.threads : QThread::idealThreadCount (), 1, 16 ) );
     }
-    static bool createFile ( QFile& file, const Entry& item )
+    bool createFile ( QFile& file, const Entry& item ) const
     {
         constexpr auto flags = QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered;
 #ifdef Q_OS_LINUX
         // Supply the mode to open(2) so umask still applies, without a chmod window.
         if ( item.tarPermissions )
             return file.open ( flags, item.tarPermissions );
-#else
+#endif
+        if ( !file.open ( flags ) )
+            return false;
+#ifdef Q_OS_WIN
+        if ( sink.engine.preallocate )
+            reserveOutput ( file, item.size );
+#elif !defined( Q_OS_LINUX )
         Q_UNUSED ( item )
 #endif
-        return file.open ( flags );
+        return true;
     }
     static bool finish ( QFile& file, const Entry& item )
     {
@@ -610,15 +694,27 @@ struct Extractor final : Local<Callback, 6, 0x20>
             return E_FAIL;
         }
     }
+    bool           selectionMode = false;
+    bool           skippedItem   = false;
+    UINT           activeIndex   = 0;
     HRESULT WINAPI GetStream ( UINT i, Output** out, INT mode ) override
     {
         *out = nullptr;
         try
         {
-            if ( failed || mode || i != next || i >= archive.entries.size () || sink.file.isOpen () )
+            if ( failed || ( !selectionMode && i != next ) || i >= archive.entries.size () || sink.file.isOpen () )
                 return E_FAIL;
             if ( sink.engine.cancelled && sink.engine.cancelled () )
                 return E_ABORT;
+            if ( selectionMode && mode != 0 )
+            {
+                skippedItem = true;
+                return S_OK;
+            }
+            if ( mode )
+                return E_FAIL;
+            skippedItem        = false;
+            activeIndex        = i;
             const auto&   item = archive.entries.at ( i );
             const QString path = stage + '/' + item.path;
             if ( item.folder )
@@ -642,8 +738,8 @@ struct Extractor final : Local<Callback, 6, 0x20>
                         batch->data.resize ( 0 );
                         batch->items.clear ();
                     }
-                    pending = batch;
-                    sink.cache = &pending->data;
+                    pending         = batch;
+                    sink.cache      = &pending->data;
                     sink.cacheLimit = pending->data.size () + item.size;
                     if ( item.size >= 64 * 1024 )
                         pending->data.reserve ( sink.cacheLimit );
@@ -667,16 +763,22 @@ struct Extractor final : Local<Callback, 6, 0x20>
     }
     HRESULT WINAPI PrepareOperation ( INT mode ) override
     {
-        return mode ? E_FAIL : S_OK;
+        return ( mode == 0 || ( selectionMode && ( mode == 1 || mode == 2 ) ) ) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI SetOperationResult ( INT result ) override
     {
         // 7-Zip reports data and CRC errors per item, even when Extract succeeds.
-        if ( result || next >= archive.entries.size () )
+        if ( selectionMode && skippedItem )
+        {
+            skippedItem = false;
+            return result ? E_FAIL : S_OK;
+        }
+        const UINT idx = selectionMode ? activeIndex : next;
+        if ( result || idx >= archive.entries.size () )
             return E_FAIL;
         try
         {
-            const auto& item = archive.entries.at ( next );
+            const auto& item = archive.entries.at ( idx );
             if ( !item.folder && sink.left > 0 )
                 return E_FAIL;
             if ( pending )
@@ -684,7 +786,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
                 if ( pending->data.size () != sink.cacheLimit )
                     return E_FAIL;
                 pending->items.append ( &item );
-                pending = nullptr;
+                pending    = nullptr;
                 sink.cache = nullptr;
                 // Adjacent tiny files usually share a directory. Dispatch them
                 // together so independent writers work in different directories.
@@ -702,6 +804,93 @@ struct Extractor final : Local<Callback, 6, 0x20>
         }
     }
 };
+struct TestCallback final : Local<Callback, 6, 0x20>
+{
+    const Engine& engine;
+    int           percent = -1;
+    quint64       total   = 0;
+    explicit TestCallback ( const Engine& e, qint64 unpacked )
+        : engine ( e )
+        , total ( unpacked > 0 ? quint64 ( unpacked ) : 0 )
+    {
+    }
+    HRESULT WINAPI SetTotal ( UINT64 n ) override
+    {
+        if ( n > 0 )
+            total = n;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCompleted ( const UINT64* n ) override
+    {
+        if ( engine.cancelled && engine.cancelled () )
+            return E_ABORT;
+        if ( n && total && engine.progress )
+        {
+            const int p = int ( 100.0 * std::min ( *n, total ) / total );
+            if ( p != percent )
+                engine.progress ( percent = p, "正在测试压缩包" );
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetStream ( UINT, Output** out, INT ) override
+    {
+        *out = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI PrepareOperation ( INT ) override
+    {
+        return S_OK;
+    }
+    HRESULT WINAPI SetOperationResult ( INT result ) override
+    {
+        return result ? E_FAIL : S_OK;
+    }
+};
+
+struct MemoryCallback final : Local<Callback, 6, 0x20>
+{
+    Sink sink;
+    UINT target = 0;
+    UINT active = UINT_MAX;
+    bool ok     = false;
+    MemoryCallback ( const Engine& e, UINT index, QByteArray& out, qint64 limit )
+        : sink ( e )
+        , target ( index )
+    {
+        sink.cache      = &out;
+        sink.cacheLimit = limit;
+        sink.left       = limit;
+    }
+    HRESULT WINAPI SetTotal ( UINT64 ) override
+    {
+        return S_OK;
+    }
+    HRESULT WINAPI SetCompleted ( const UINT64* ) override
+    {
+        return ( sink.engine.cancelled && sink.engine.cancelled () ) ? E_ABORT : S_OK;
+    }
+    HRESULT WINAPI GetStream ( UINT i, Output** out, INT mode ) override
+    {
+        *out   = nullptr;
+        active = i;
+        if ( mode != 0 || i != target )
+            return S_OK;
+        sink.AddRef ();
+        *out = &sink;
+        return S_OK;
+    }
+    HRESULT WINAPI PrepareOperation ( INT mode ) override
+    {
+        // 7-Zip calls PrepareOperation(kSkip=2) for preceding items in a solid block.
+        return ( mode == 0 || mode == 1 || mode == 2 ) ? S_OK : E_FAIL;
+    }
+    HRESULT WINAPI SetOperationResult ( INT result ) override
+    {
+        if ( active == target )
+            ok = ( result == 0 );
+        return result ? E_FAIL : S_OK;
+    }
+};
 } // namespace seven
 #ifdef Q_OS_LINUX
 using seven::E_ABORT;
@@ -709,6 +898,54 @@ using seven::HRESULT;
 using seven::S_OK;
 using seven::UINT;
 #endif
+
+bool testSeven ( const Archive& a, const Engine& engine, const QString& password )
+{
+    if ( !a.nativeSeven || engine.forceExternal || !password.isEmpty () )
+        return false;
+    seven::Session session;
+    if ( !session.open ( a ) )
+        return false;
+    seven::TestCallback callback ( engine, a.unpacked );
+    const HRESULT       hr = session.reader->Extract ( nullptr, UINT_MAX, 1, &callback );
+    if ( hr == E_ABORT || ( engine.cancelled && engine.cancelled () ) )
+        throw Error{ "已取消", {}, Error::Cancelled };
+    if ( hr != S_OK || !session.clean () )
+        throw Error{ "压缩包校验失败，数据可能已损坏。", a.path };
+    return true;
+}
+
+bool previewSeven (
+    const Archive& a,
+    const Entry&   entry,
+    const Engine&  engine,
+    QByteArray&    out,
+    const QString& password
+)
+{
+    if ( !a.nativeSeven || engine.forceExternal || !password.isEmpty () )
+        return false;
+    const auto it = a.index.constFind ( entry.path );
+    if ( it == a.index.cend () )
+        return false;
+    const int idx = *it;
+    if ( entry.synthetic || entry.folder || entry.size < 0 || entry.size > Engine::previewLimit )
+        return false;
+    seven::Session session;
+    if ( !session.open ( a ) )
+        return false;
+    out.clear ();
+    if ( entry.size > 0 )
+        out.reserve ( entry.size );
+    seven::MemoryCallback callback ( engine, UINT ( idx ), out, entry.size );
+    const UINT            target = UINT ( idx );
+    const HRESULT         hr     = session.reader->Extract ( &target, 1, 0, &callback );
+    if ( hr == E_ABORT || ( engine.cancelled && engine.cancelled () ) )
+        throw Error{ "已取消", {}, Error::Cancelled };
+    if ( hr != S_OK || !callback.ok || out.size () != entry.size || !session.clean () )
+        throw Error{ "读取或校验预览内容失败。", entry.path };
+    return true;
+}
 
 bool readSeven ( Archive& a, const Engine& engine )
 {
@@ -803,8 +1040,17 @@ bool readTarMemory ( const Archive& a, Archive& inner, const Engine& engine )
     return true;
 }
 
-bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine, int& blocks )
+bool unpackSeven (
+    const Archive&     a,
+    const QString&     stage,
+    const Engine&      engine,
+    int&               blocks,
+    const QStringList& selected,
+    const QString&     password
+)
 {
+    if ( !password.isEmpty () )
+        return false;
     Archive current;
     current.path = a.path;
     seven::Extractor callback ( a, stage, engine );
@@ -826,13 +1072,35 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine,
              || ( !item.folder && item.size != old.size ) )
             throw Error{ "压缩包已更改，请重新打开。" };
     }
+    std::vector<UINT> pick;
+    if ( !selected.isEmpty () )
+    {
+        QSet<UINT> seen;
+        auto       addSubtree = [ & ] ( auto&& self, int idx ) -> void
+        {
+            if ( idx < 0 || idx >= count || seen.contains ( UINT ( idx ) ) )
+                return;
+            seen.insert ( UINT ( idx ) );
+            pick.push_back ( UINT ( idx ) );
+            const auto& e = a.entries.at ( idx );
+            if ( e.folder )
+                for ( int child : a.children.value ( e.path ) )
+                    self ( self, child );
+        };
+        for ( const auto& name : selected )
+            addSubtree ( addSubtree, a.index.value ( name, -1 ) );
+        std::sort ( pick.begin (), pick.end () );
+        if ( pick.empty () )
+            return false;
+        callback.selectionMode = true;
+    }
     if ( engine.progress )
         engine.progress ( 0, "正在解压 " + a.format );
-    QByteArray inflated;
-    HRESULT    status = S_OK;
+    QByteArray     inflated;
+    HRESULT        status = S_OK;
     seven::Output* output = nullptr;
-    bool opened = false;
-    blocks = decodeSevenBlocks ( a, engine, [ & ] ( int i, const char* data, size_t n, bool last )
+    bool           opened = false;
+    auto           write  = [ & ] ( int i, const char* data, size_t n, bool last, qint64 offset = -1 )
     {
         if ( !opened )
         {
@@ -840,6 +1108,8 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine,
                 throw Error{ "无法创建解压项目。", a.entries.at ( i ).path };
             opened = true;
         }
+        if ( offset >= 0 && !callback.sink.file.seek ( offset ) )
+            throw Error{ "无法定位解压文件。", a.entries.at ( i ).path };
         if ( n && ( !output || output->Write ( data, UINT ( n ), nullptr ) != S_OK ) )
         {
             if ( engine.cancelled && engine.cancelled () )
@@ -855,10 +1125,23 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine,
             if ( callback.SetOperationResult ( 0 ) != S_OK )
                 throw Error{ "写入文件失败。", a.entries.at ( i ).path };
         }
-    } );
+    };
+    if ( pick.empty () )
+    {
+        callback.precreateDirectories ();
+        blocks = decodeSevenBlocks (
+            a,
+            engine,
+            write,
+            [ & ] ( qint64 offset, const char* data, size_t n )
+            {
+                write ( 0, data, n, false, offset );
+            }
+        );
+    }
     if ( blocks )
         status = S_OK;
-    else if ( count == 1 && decodeGzip ( a, session, engine, inflated ) )
+    else if ( pick.empty () && count == 1 && decodeGzip ( a, session, engine, inflated ) )
     {
         seven::Output* out = nullptr;
         status             = callback.GetStream ( 0, &out, 0 );
@@ -870,6 +1153,8 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine,
                 status = callback.SetOperationResult ( 0 );
         }
     }
+    else if ( !pick.empty () )
+        status = session.reader->Extract ( pick.data (), UINT ( pick.size () ), 0, &callback );
     else
         status = session.reader->Extract ( nullptr, UINT_MAX, 0, &callback );
     if ( status == S_OK )
@@ -877,7 +1162,8 @@ bool unpackSeven ( const Archive& a, const QString& stage, const Engine& engine,
     callback.writers.waitForDone ();
     if ( status == E_ABORT || ( engine.cancelled && engine.cancelled () ) )
         throw Error{ "已取消", {}, Error::Cancelled };
-    if ( callback.failed || status != S_OK || callback.next != count || !session.clean () )
+    const UINT expectedCount = pick.empty () ? UINT ( count ) : UINT ( pick.size () );
+    if ( callback.failed || status != S_OK || callback.next != expectedCount || !session.clean () )
         throw Error{ "解压、CRC 校验或写入失败。", callback.sink.file.fileName () };
     return true;
 }

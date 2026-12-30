@@ -7,8 +7,9 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='1.16.0',
-    [switch]$StageOnly
+    [string]$Version='2.0.0',
+    [switch]$StageOnly,
+    [switch]$Update
 )
 $ErrorActionPreference = 'Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -17,12 +18,22 @@ $Qt=(Resolve-Path -LiteralPath $Qt).Path
 $Build=(Resolve-Path -LiteralPath $Build).Path
 $Destination=[IO.Path]::GetFullPath($Destination)
 $stage=Join-Path $Destination $App
-if (Test-Path -LiteralPath $stage) { throw "Use an empty package directory. $stage already exists." }
-New-Item -ItemType Directory -Path $stage |Out-Null
+$hadData=$false
+if (Test-Path -LiteralPath $stage) {
+    if (-not $Update) {
+        throw "Use an empty package directory. $stage already exists. Pass -Update -StageOnly to update in place while preserving Data\."
+    }
+    if (-not $StageOnly) {
+        throw "-Update requires -StageOnly so an existing Data\ directory is never bundled into release archives or installers."
+    }
+    $hadData = Test-Path -LiteralPath (Join-Path $stage 'Data')
+} else {
+    New-Item -ItemType Directory -Path $stage |Out-Null
+}
 function Copy-BundleFile([string]$source, [string]$folder='') {
     $dest=Join-Path $stage $folder
     [IO.Directory]::CreateDirectory($dest)|Out-Null
-    Copy-Item -LiteralPath $source -Destination $dest -ErrorAction Stop
+    Copy-Item -LiteralPath $source -Destination $dest -Force -ErrorAction Stop
 }
 Copy-BundleFile "$Build\$kind\$App.exe"
 $modules=@('Core','Gui','Widgets','Svg')
@@ -95,7 +106,10 @@ if ($kind -eq 'lyrics') {Copy-BundleFile "$root\lyrics\art\Lucide.txt" 'licenses
 if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libdeflate\COPYING" 'licenses\libdeflate'}
 if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libzpaq\COPYING" 'licenses\libzpaq'}
 if ($kind -eq 'view') {
-    Copy-Item -LiteralPath "$root\codecs\licenses" -Destination "$stage\licenses\AstraImageFormats" -Recurse
+    Copy-Item -LiteralPath "$root\codecs\licenses" -Destination "$stage\licenses\AstraImageFormats" -Recurse -Force
+}
+if ($Update -and $hadData) {
+    Write-Host "Updated $stage in place; existing Data\ directory was preserved untouched."
 }
 if ($StageOnly) {return}
 $archive=Join-Path $Destination "$App-$Version-win11-x64-portable.zip"

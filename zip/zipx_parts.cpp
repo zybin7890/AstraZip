@@ -608,19 +608,22 @@ void confirm ( const Set& parts )
             changed ( file.path );
     }
 }
-void requireScratch ( const Set& parts, const QString& single, bool readOnly = false )
+void requireScratch ( const Set& parts, const QString& single, const QString& readRoot = {} )
 {
     const QFileInfo file ( single ), parent ( file.absolutePath () );
     if ( !file.isAbsolute () || file.absoluteFilePath () != single || !validPath ( file.fileName () )
          || parent.absoluteFilePath () == parts.root
-         || ( parent.absolutePath () != parts.root && ( !readOnly || parent.absolutePath () != QDir::tempPath () ) )
+         || ( parent.absolutePath () != parts.root && ( readRoot.isEmpty () || parent.absolutePath () != readRoot ) )
          || !plainDirectory ( parent.absoluteFilePath () ) || linked ( file ) )
         badSet ();
 }
 QList<QByteArray> assemble ( const Set& parts, const QString& single, const Engine& engine, bool collect )
 {
     check ( &engine );
-    requireScratch ( parts, single, !collect );
+    // Only a read-only normalization may use the configured scratch root.
+    // An edit's work file must still live on the source volume.
+    const auto readRoot = collect ? QString{} : QFileInfo ( scratchTemplate ( engine.temporaryRoot ) ).absolutePath ();
+    requireScratch ( parts, single, readRoot );
     confirm ( parts );
     QFile output ( single );
     if ( !output.open ( QIODevice::ReadWrite | QIODevice::NewOnly ) )
@@ -692,7 +695,7 @@ ZipxInput zipxInput ( const QString& path, bool decodeNames, const Engine& engin
             throw;
         return {};
     }
-    auto dir = std::make_shared<QTemporaryDir> ();
+    auto dir = std::make_shared<QTemporaryDir> ( scratchTemplate ( engine.temporaryRoot ) );
     if ( !dir->isValid () )
         throw Error{ "无法准备 ZIPX 分卷读取目录。", dir->errorString () };
     for ( int i = 0; i < parts.pieces.size (); ++i )

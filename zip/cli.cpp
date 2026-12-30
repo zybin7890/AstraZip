@@ -2,6 +2,9 @@
 
 #include "archive.h"
 #include "zipx_names.h"
+#ifdef ASTRA_HAS_SHELL
+#include "astra_shell.h"
+#endif
 
 #include <cstdio>
 #include <QCoreApplication>
@@ -83,6 +86,61 @@ int commandLine ( const QStringList& args )
                         "--browse|--choose|--smart|--here|--named|--check ARCHIVE | "
                         "--checksum FILE | --pack|--quick-zip|--quick-7z INPUT..." } }
             );
+#ifdef ASTRA_HAS_SHELL
+        if ( args.size () == 1
+             && ( args[ 0 ] == "--register-shell" || args[ 0 ] == "--unregister-shell"
+                  || args[ 0 ] == "--register-assoc" || args[ 0 ] == "--unregister-assoc" ) )
+        {
+            const auto          op = args[ 0 ];
+            const auto          st = AstraShell::status ();
+            QString             error;
+            bool                ok = false;
+            AstraShell::Options opts;
+            if ( op == "--register-shell" )
+            {
+                opts.contextMenu      = true;
+                opts.fileAssociations = st.fileAssociationsEnabled;
+                ok                    = AstraShell::registerShell ( {}, opts, &error );
+            }
+            else if ( op == "--unregister-shell" )
+            {
+                if ( st.fileAssociationsEnabled )
+                {
+                    opts.contextMenu      = false;
+                    opts.fileAssociations = true;
+                    ok                    = AstraShell::registerShell ( {}, opts, &error );
+                }
+                else
+                    ok = AstraShell::unregisterShell ( {}, opts, &error );
+            }
+            else if ( op == "--register-assoc" )
+            {
+                opts.contextMenu      = st.contextMenuEnabled;
+                opts.fileAssociations = true;
+                ok                    = AstraShell::registerShell ( {}, opts, &error );
+            }
+            else
+            {
+                if ( st.contextMenuEnabled )
+                {
+                    opts.contextMenu      = true;
+                    opts.fileAssociations = false;
+                    ok                    = AstraShell::registerShell ( {}, opts, &error );
+                }
+                else
+                    ok = AstraShell::unregisterShell ( {}, opts, &error );
+            }
+            const auto  after = AstraShell::status ();
+            QJsonObject reply{
+                { "ok", ok },
+                { "contextMenu", after.contextMenuEnabled },
+                { "fileAssociations", after.fileAssociationsEnabled }
+            };
+            if ( !ok )
+                reply[ "error" ] = error;
+            return result ( reply, ok ? 0 : 2 );
+        }
+#endif
         Engine      engine;
         Unpack      options;
         Pack        pack;
@@ -192,17 +250,18 @@ int commandLine ( const QStringList& args )
                     throw Error{ "--codepage 仅适用于 ZIP 或 ZIPX 文件。" };
                 out[ "codepage" ] = codepage;
             }
-            const auto a    = engine.open ( rest.takeFirst (), password, codepage );
+            const auto a = engine.open ( rest.takeFirst (), password, codepage );
             if ( a.adaptive )
                 out[ "adaptive" ] = true;
-            out[ "engine" ] = a.zpaq                 ? "libzpaq"
-                            : ( a.alzip || a.extra ) ? "AstraZip"
-                            : a.nativeZip            ? "libdeflate"
-                                                     : "7z";
-            out[ "format" ] = a.format;
-            out[ "files" ]  = a.files;
-            out[ "bytes" ]  = a.unpacked;
-            out[ "listMs" ] = timer.elapsed ();
+            out[ "engine" ]    = a.zpaq                 ? "libzpaq"
+                               : ( a.alzip || a.extra ) ? "AstraZip"
+                               : a.nativeZip            ? "libdeflate"
+                               : a.nativeSeven          ? "7z-inproc"
+                                                        : "7z";
+            out[ "format" ]    = a.format;
+            out[ "files" ]     = a.files;
+            out[ "bytes" ]     = a.unpacked;
+            out[ "listMs" ]    = timer.elapsed ();
             auto reportStreams = [ & ] ( int streamed, int total )
             {
                 if ( streamed )
@@ -218,7 +277,7 @@ int commandLine ( const QStringList& args )
                 reportStreams ( info.streamedDeflate, info.written + info.skipped );
                 if ( info.lzma2Blocks )
                 {
-                    out[ "engine" ] = "7z-sdk";
+                    out[ "engine" ]      = "7z-sdk";
                     out[ "lzma2Blocks" ] = info.lzma2Blocks;
                 }
                 out[ "files" ]   = info.written;
@@ -238,25 +297,28 @@ int commandLine ( const QStringList& args )
                 reportStreams ( engine.test ( a, password, &blocks ), a.files );
                 if ( blocks )
                 {
-                    out[ "engine" ] = "7z-sdk";
+                    out[ "engine" ]      = "7z-sdk";
                     out[ "lzma2Blocks" ] = blocks;
                 }
             }
             else
             {
+                if ( !a.comment.isEmpty () )
+                    out[ "comment" ] = a.comment;
                 QJsonArray entries;
                 for ( const auto& item : a.entries )
                 {
-                    entries.append (
-                        QJsonObject{
-                            { "name", item.path },
-                            { "folder", item.folder },
-                            { "size", item.size },
-                            { "packed", item.packed },
-                            { "crc", item.crc },
-                            { "encrypted", item.encrypted }
-                        }
-                    );
+                    QJsonObject entry{
+                        { "name", item.path },
+                        { "folder", item.folder },
+                        { "size", item.size },
+                        { "packed", item.packed },
+                        { "crc", item.crc },
+                        { "encrypted", item.encrypted }
+                    };
+                    if ( !item.comment.isEmpty () )
+                        entry[ "comment" ] = item.comment;
+                    entries.append ( entry );
                 }
                 out[ "entries" ] = entries;
             }

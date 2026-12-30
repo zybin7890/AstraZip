@@ -10,6 +10,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFormLayout>
+#include <QFrame>
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QLabel>
@@ -117,46 +118,163 @@ class Progress final : public QDialog
     std::atomic_bool        stopped{ false }, paused{ false };
     std::mutex              mutex;
     std::condition_variable wake;
-    QLabel *                name, *percent, *time;
+    QLabel *                name, *percent, *time, *eta, *stateLabel;
     QProgressBar*           bar;
     QPushButton *           stop, *pause;
     QTimer                  timer;
     QElapsedTimer           elapsed;
+    int                     lastPercent = -1;
+#ifdef Q_OS_WIN
+    bool priorityChanged = false;
+    void setLowPriority ( bool enabled )
+    {
+        // Do not override an existing idle, background or custom priority.
+        const auto process = GetCurrentProcess ();
+        const auto current = GetPriorityClass ( process );
+        if ( enabled && current == NORMAL_PRIORITY_CLASS )
+            priorityChanged = SetPriorityClass ( process, BELOW_NORMAL_PRIORITY_CLASS );
+        else if ( !enabled && priorityChanged )
+        {
+            if ( current == BELOW_NORMAL_PRIORITY_CLASS )
+                SetPriorityClass ( process, NORMAL_PRIORITY_CLASS );
+            priorityChanged = false;
+        }
+    }
+#endif
 
 public:
-    explicit Progress ( QWidget* p, const QString& title, bool allowPause )
+    ~Progress () override
+    {
+#ifdef Q_OS_WIN
+        setLowPriority ( false );
+#endif
+    }
+    explicit Progress ( QWidget* p, const QString& title, bool allowPause, Options& options )
         : QDialog ( p )
     {
+        const bool  applicationModal = options.enabled ( "modalProgress" );
+        const auto& c                = colors ();
         setWindowTitle ( title );
         setObjectName ( "jobDialog" );
-        setWindowModality ( Qt::ApplicationModal );
-        setFixedWidth ( 460 );
+        setWindowModality ( applicationModal ? Qt::ApplicationModal : Qt::WindowModal );
+        setFixedWidth ( 492 );
+
         auto* layout = new QVBoxLayout ( this );
-        layout->setContentsMargins ( 17, 18, 17, 14 );
-        layout->setSpacing ( 12 );
+        layout->setContentsMargins ( 20, 18, 20, 16 );
+        layout->setSpacing ( 14 );
+
+        // Header row: status icon + current task label + percentage pill
         auto* top = new QHBoxLayout;
-        name      = new QLabel ( title );
+        top->setSpacing ( 10 );
+        auto* badge = new QLabel;
+        badge->setFixedSize ( 28, 28 );
+        badge->setAlignment ( Qt::AlignCenter );
+        badge->setStyleSheet (
+            QString ( "background:%1;border-radius:7px;" ).arg ( c.dark ? "rgba(59,130,246,38)" : "rgba(37,99,235,24)" )
+        );
+        badge->setPixmap ( icon ( Glyph::Zip, 18 ).pixmap ( QSize ( 18, 18 ), devicePixelRatioF () ) );
+        top->addWidget ( badge );
+
+        name = new QLabel ( title );
         name->setTextFormat ( Qt::PlainText );
-        percent = new QLabel;
+        QFont nf = name->font ();
+        nf.setWeight ( QFont::DemiBold );
+        name->setFont ( nf );
         top->addWidget ( name, 1 );
+
+        percent = new QLabel ( "处理中" );
+        percent->setObjectName ( "jobPercentChip" );
+        QFont pf = percent->font ();
+        pf.setWeight ( QFont::DemiBold );
+        pf.setFeature ( QFont::Tag ( "tnum" ), 1 );
+        percent->setFont ( pf );
+        percent->setStyleSheet (
+            QString ( "QLabel#jobPercentChip{background:%1;color:%2;border-radius:5px;padding:2px 8px;}" )
+                .arg ( c.dark ? "#1E3A5F" : "#DBEAFE", c.dark ? "#60A5FA" : "#1D4ED8" )
+        );
         top->addWidget ( percent );
         layout->addLayout ( top );
+
+        // Sleek 6px Fluent progress bar
         bar = new QProgressBar;
         bar->setTextVisible ( false );
-        bar->setFixedHeight ( 14 );
+        bar->setFixedHeight ( 6 );
         bar->setRange ( 0, 0 );
+        bar->setStyleSheet ( QString (
+            "QProgressBar{background:%1;border:none;border-radius:3px;}"
+            "QProgressBar::chunk{background:%2;border-radius:3px;}"
+        )
+                .arg ( c.dark ? "#2A2F3A" : "#E2E8F0", c.accent.name () ) );
         layout->addWidget ( bar );
-        time = new QLabel ( "已用时间  00:00" );
-        time->setObjectName ( "muted" );
+
+        // Telemetry mini-cards row
+        auto* statsRow = new QHBoxLayout;
+        statsRow->setSpacing ( 8 );
+        auto makeCard = [ & ] ( const QString& caption, QLabel*& valueOut )
+        {
+            auto* card = new QFrame;
+            card->setObjectName ( "jobStatCard" );
+            card->setStyleSheet ( QString ( "QFrame#jobStatCard{background:%1;border:1px solid %2;border-radius:7px;}" )
+                    .arg ( c.raised.name (), c.line.name () ) );
+            auto* inner = new QVBoxLayout ( card );
+            inner->setContentsMargins ( 10, 7, 10, 7 );
+            inner->setSpacing ( 2 );
+            auto* cap = new QLabel ( caption );
+            cap->setObjectName ( "muted" );
+            QFont cf = cap->font ();
+            cf.setPointSizeF ( 7.8 );
+            cap->setFont ( cf );
+            cap->setStyleSheet ( "border:none;background:transparent;" );
+            valueOut = new QLabel ( "—" );
+            QFont vf = valueOut->font ();
+            vf.setWeight ( QFont::DemiBold );
+            vf.setFeature ( QFont::Tag ( "tnum" ), 1 );
+            valueOut->setFont ( vf );
+            valueOut->setStyleSheet ( "border:none;background:transparent;" );
+            inner->addWidget ( cap );
+            inner->addWidget ( valueOut );
+            statsRow->addWidget ( card, 1 );
+        };
+        makeCard ( "已用时间", time );
+        time->setText ( "00:00" );
+        makeCard ( "预计剩余", eta );
+        eta->setText ( "计算中" );
+        makeCard ( "状态", stateLabel );
+        stateLabel->setText ( "正在运行" );
+        layout->addLayout ( statsRow );
+
+        // Bottom controls
         auto* bottom = new QHBoxLayout;
-        bottom->addWidget ( time );
+        bottom->setSpacing ( 8 );
+#ifdef Q_OS_WIN
+        auto* low = new QCheckBox ( "低优先级" );
+        low->setObjectName ( "jobLowPriority" );
+        low->setChecked ( options.enabled ( "lowProcessPriority" ) );
+        low->setToolTip ( "在操作期间降低 AstraZip 的进程优先级，结束后恢复。" );
+        if ( low->isChecked () )
+            setLowPriority ( true );
+        connect (
+            low,
+            &QCheckBox::toggled,
+            this,
+            [ this, &options ] ( bool on )
+            {
+                options.set ( "lowProcessPriority", on );
+                setLowPriority ( on );
+            }
+        );
+        bottom->addWidget ( low );
+#endif
         bottom->addStretch ();
         pause = button ( "暂停" );
         pause->setVisible ( allowPause );
         stop = button ( "停止" );
+        pause->setMinimumWidth ( 76 );
+        stop->setMinimumWidth ( 76 );
         bottom->addWidget ( pause );
         bottom->addWidget ( stop );
         layout->addLayout ( bottom );
+
         connect ( stop, &QPushButton::clicked, this, &Progress::reject );
         connect (
             pause,
@@ -166,6 +284,7 @@ public:
             {
                 paused = !paused.load ();
                 pause->setText ( paused ? "继续" : "暂停" );
+                stateLabel->setText ( paused ? "已暂停" : "正在运行" );
                 wake.notify_all ();
             }
         );
@@ -175,14 +294,24 @@ public:
             this,
             [ this ]
             {
-                const auto s = elapsed.elapsed () / 1000;
-                time->setText ( QString ( "已用时间  %1:%2" )
-                        .arg ( s / 60, 2, 10, QChar ( '0' ) )
-                        .arg ( s % 60, 2, 10, QChar ( '0' ) ) );
+                const qint64 s = elapsed.elapsed () / 1000;
+                time->setText (
+                    QString ( "%1:%2" ).arg ( s / 60, 2, 10, QChar ( '0' ) ).arg ( s % 60, 2, 10, QChar ( '0' ) )
+                );
+                if ( lastPercent > 0 && lastPercent < 100 && s > 0 && !paused.load () )
+                {
+                    const qint64 rem =
+                        std::max<qint64> ( 0, qint64 ( double ( s ) * ( 100 - lastPercent ) / lastPercent ) );
+                    eta->setText ( QString ( "%1:%2" )
+                            .arg ( rem / 60, 2, 10, QChar ( '0' ) )
+                            .arg ( rem % 60, 2, 10, QChar ( '0' ) ) );
+                }
+                else if ( lastPercent >= 100 )
+                    eta->setText ( "00:00" );
             }
         );
         elapsed.start ();
-        timer.start ( 500 );
+        timer.start ( 400 );
     }
     void reject () override
     {
@@ -191,6 +320,7 @@ public:
         stop->setEnabled ( false );
         pause->setEnabled ( false );
         stop->setText ( "正在停止" );
+        stateLabel->setText ( "正在停止…" );
         wake.notify_all ();
     }
     bool cancellation ()
@@ -210,17 +340,21 @@ public:
             [ this, value, text ]
             {
                 name->setToolTip ( text );
-                name->setText ( name->fontMetrics ().elidedText ( text, Qt::ElideMiddle, 365 ) );
+                name->setText ( name->fontMetrics ().elidedText ( text, Qt::ElideMiddle, 340 ) );
+                lastPercent = value;
                 if ( value < 0 )
                 {
                     bar->setRange ( 0, 0 );
-                    percent->clear ();
+                    percent->setText ( "处理中" );
+                    eta->setText ( "计算中" );
                 }
                 else
                 {
                     bar->setRange ( 0, 100 );
                     bar->setValue ( value );
                     percent->setText ( QString::number ( value ) + "%" );
+                    if ( !paused.load () && !stopped.load () )
+                        stateLabel->setText ( value >= 100 ? "即将完成" : "正在运行" );
                 }
             },
             Qt::QueuedConnection
@@ -231,16 +365,26 @@ public:
 
 void configure ( Engine& engine, const Options& opts )
 {
-    engine.forceExternal = !opts.enabled ( "parallel", true );
-    engine.threads       = std::clamp ( opts.number ( "threads" ), 0, 32 );
-    engine.memoryMiB     = std::clamp ( opts.number ( "memory", 384 ), 32, 384 );
-    engine.verifyChanges = opts.enabled ( "testEdit", true );
-    engine.copyZone      = opts.enabled ( "copyZone", true );
+    engine.forceExternal    = !opts.enabled ( "parallel", true );
+    engine.threads          = std::clamp ( opts.number ( "threads" ), 0, 32 );
+    engine.memoryMiB        = std::clamp ( opts.number ( "memory", 384 ), 32, 384 );
+    engine.verifyChanges    = opts.enabled ( "testEdit", true );
+    engine.copyZone         = opts.enabled ( "copyZone", true );
+    engine.zipUnixUtf8      = opts.enabled ( "zipUnixUtf8" );
+    engine.tarUtf8          = opts.enabled ( "tarUtf8", true );
+    engine.sharedSources    = opts.enabled ( "sharedSources", true );
+    engine.combineTar       = opts.enabled ( "combineTar", true );
+    engine.combineLargeTar  = opts.enabled ( "combineLargeTar", true );
+    engine.utf8Comment      = opts.enabled ( "utf8Comment" );
+    engine.preallocate      = opts.enabled ( "preallocate", true );
+    engine.longPaths        = opts.enabled ( "longPaths", true );
+    engine.temporaryRoot    = opts.temporaryRoot ();
+    engine.maxDictionaryGiB = std::clamp ( opts.number ( "maxDictionaryGiB", 12 ), 1, 64 );
 }
 
 bool runJob (
     QWidget*                               parent,
-    const Options&                         options,
+    Options&                               options,
     const QString&                         title,
     const std::function<void ( Engine& )>& task,
     QString*                               password,
@@ -249,7 +393,7 @@ bool runJob (
 {
     for ( ;; )
     {
-        Progress             dialog ( parent, title, canPause );
+        Progress             dialog ( parent, title, canPause, options );
         QEventLoop           loop;
         QFutureWatcher<void> watcher;
         std::optional<Error> error;

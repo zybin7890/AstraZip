@@ -1,4 +1,5 @@
 #include "archive.h"
+#include "tar_links.h"
 
 #include <algorithm>
 #include <limits>
@@ -82,14 +83,31 @@ DWORD attributes ( const QString& path )
 }
 #endif
 
-bool moveNew ( const QString& src, const QString& dst )
+bool moveNew ( const QString& src, const QString& dst, const Engine* publishing = nullptr )
 {
 #ifdef Q_OS_WIN
     // Staging and undo directories are on the destination volume. Do not
     // replace a late arrival or fall back to copying during a failed move.
     const auto from = nativePath ( src ), to = nativePath ( dst );
-    return MoveFileExW ( reinterpret_cast<LPCWSTR> ( from.utf16 () ), reinterpret_cast<LPCWSTR> ( to.utf16 () ), 0 );
+    for ( DWORD wait = 8;; wait *= 2 )
+    {
+        if ( MoveFileExW ( reinterpret_cast<LPCWSTR> ( from.utf16 () ), reinterpret_cast<LPCWSTR> ( to.utf16 () ), 0 ) )
+            return true;
+        const auto error = GetLastError ();
+        if ( !publishing )
+            return false;
+        // A brief open on any child can deny renaming its directory. Only
+        // retry publication of a complete private tree, never a partial merge.
+        if ( wait > 128
+             || ( error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION )
+             || attributes ( dst ) != INVALID_FILE_ATTRIBUTES )
+            throw Error{ "无法将临时目录移至目标位置。", dst + QString ( "\nWindows 错误码 %1" ).arg ( error ) };
+        Sleep ( wait );
+        if ( publishing->cancelled && publishing->cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+    }
 #else
+    Q_UNUSED ( publishing )
     return QDir ().rename ( src, dst );
 #endif
 }
@@ -247,7 +265,7 @@ Unpacked merge (
     if ( !QFileInfo::exists ( target ) )
 #endif
     {
-        if ( !moveNew ( stage.path (), target ) )
+        if ( !moveNew ( stage.path (), target, &engine ) )
             throw Error{ "无法将临时目录移至目标位置。", target };
         stage.setAutoRemove ( false );
         for ( const auto& root : roots )
@@ -300,13 +318,24 @@ Unpacked merge (
                     self ( self, src + '/' + child, dst + '/' + child, false );
                 return;
             }
-            if ( opts.conflict == Conflict::Skip && incoming.isFile () )
+            auto conflict = opts.conflict;
+            if ( opts.resolveConflict )
+            {
+                const bool canSkip    = incoming.isFile ();
+                const bool canReplace = canSkip && existing.isFile () && existing != QFileInfo ( a.path );
+                const auto decision   = opts.resolveConflict ( dst, canSkip, canReplace );
+                if ( !decision )
+                    throw Error{ "已取消", {}, Error::Cancelled };
+                conflict = *decision;
+                check ();
+            }
+            if ( conflict == Conflict::Skip && incoming.isFile () )
             {
                 ++result.skipped;
                 --result.written;
                 return;
             }
-            if ( opts.conflict == Conflict::Rename )
+            if ( conflict == Conflict::Rename )
             {
                 dst = nextName ( dst, target, a, reserved );
                 ++result.renamed;
@@ -374,6 +403,26 @@ Unpacked merge (
 }
 } // namespace
 
+void detail::checkTarPath ( QString path, bool parents )
+{
+    for ( ;; )
+    {
+#ifdef Q_OS_WIN
+        const auto flags = attributes ( path );
+        if ( flags != INVALID_FILE_ATTRIBUTES && ( flags & ( FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE ) ) )
+#else
+        if ( linked ( QFileInfo ( path ) ) )
+#endif
+            throw Error{ "TAR 路径经过链接或特殊项目。", path };
+        if ( !parents )
+            return;
+        const auto parent = QFileInfo ( path ).absolutePath ();
+        if ( parent == path )
+            return;
+        path = parent;
+    }
+}
+
 void detail::checkSpace ( const QString& directory, qint64 bytes, bool nativeZip )
 {
     const auto available = availableSpace ( directory, nativeZip );
@@ -384,6 +433,35 @@ void detail::checkSpace ( const QString& directory, qint64 bytes, bool nativeZip
 Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& password )
 {
     detail::unchanged ( a );
+    checkDictionary ( a );
+    if ( opts.macNfc && a.nativeZip && a.macNames )
+    {
+        // Keep the original member names for browsing, editing and preview.
+        // Native reads use validated offsets. Only the output index changes,
+        // and the ordinary path/collision checks run on it before staging.
+        Unpack output = opts;
+        output.macNfc = false;
+        for ( auto& name : output.selection )
+            name = a.entry ( name ).path.normalized ( QString::NormalizationForm_C );
+        Archive view = a;
+        view.index.clear ();
+        view.children.clear ();
+        view.files = view.folders = 0;
+        view.unpacked             = 0;
+        view.entries.clear ();
+        view.entries.reserve ( a.entries.size () );
+        for ( const auto& item : a.entries )
+        {
+            if ( item.synthetic )
+                continue;
+            if ( ( view.entries.size () % 256 == 0 ) && cancelled && cancelled () )
+                throw Error{ "已取消", {}, Error::Cancelled };
+            view.entries.append ( item );
+            view.entries.last ().path = item.path.normalized ( QString::NormalizationForm_C );
+        }
+        detail::indexEntries ( view );
+        return extract ( view, output, password );
+    }
     if ( opts.destination.trimmed ().isEmpty () )
         throw Error{ "请选择解压位置。" };
     notify ( "正在检查解压位置" );
@@ -414,6 +492,10 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     for ( int i : indices )
     {
         const Entry& entry = a.entries.at ( i );
+#ifdef Q_OS_WIN
+        if ( !longPaths && target.size () + ( target.endsWith ( '/' ) ? 0 : 1 ) + entry.path.size () > 260 )
+            throw Error{ "解压路径超过 260 个字符。请选择更短的目标，或在高级设置中允许长路径。", entry.path };
+#endif
         if ( !entry.folder )
         {
             if ( entry.encrypted && password.isEmpty () )
@@ -423,6 +505,8 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         }
     }
     const QFileInfo info ( target );
+    if ( a.tarHardLinks )
+        detail::checkTarPath ( target );
     if ( detail::linked ( info ) || ( info.exists () && !info.isDir () ) )
         throw Error{ "请选择普通文件夹作为目标。", target };
     const QString parent = info.exists () ? target : info.absolutePath ();
@@ -451,11 +535,51 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     {
         notify ( "正在解压 " + a.name () );
         detail::processAlzip ( a, *this, indices, stage.path () );
+    }
+    else if ( a.tarHardLinks )
+    {
+        notify ( "正在解压 " + a.name () );
+        detail::TarInput tar ( a );
+        QByteArray       buffer ( 1024 * 1024, Qt::Uninitialized );
+        for ( int index : indices )
+        {
+            check ();
+            const auto& item = a.entries.at ( index );
+            const auto  path = stage.filePath ( item.path );
+            detail::ensureDirectory ( item.folder ? path : QFileInfo ( path ).absolutePath () );
+            if ( item.folder )
+                continue;
+            tar.seek ( item );
+            QFile out ( path );
+            if ( !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) )
+                throw Error{ "无法创建解压文件。", path };
+#ifdef Q_OS_WIN
+            if ( preallocate )
+                detail::reserveOutput ( out, item.size );
+#endif
+            for ( qint64 left = item.size; left > 0; )
+            {
+                check ();
+                const auto n = tar.stream.read ( buffer.data (), std::min<qint64> ( buffer.size (), left ) );
+                if ( n <= 0 || out.write ( buffer.constData (), n ) != n )
+                    throw Error{ "读取 TAR 内容或写入文件失败。", path };
+                left -= n;
+            }
+            if ( !out.flush () )
+                throw Error{ "无法写入解压文件。", path };
+            if ( item.modifiedMs )
+                out.setFileTime (
+                    QDateTime::fromMSecsSinceEpoch ( item.modifiedMs ),
+                    QFileDevice::FileModificationTime
+                );
+        }
+        notify ( "正在核对文件列表" );
+        verifyTree ( a, indices, stage.path (), *this );
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
     }
     else if (
-        a.nativeSeven && !forceExternal && !threads && password.isEmpty () && selected.isEmpty ()
-        && detail::unpackSeven ( a, stage.path (), *this, blocks )
+        a.nativeSeven && !forceExternal && password.isEmpty ()
+        && detail::unpackSeven ( a, stage.path (), *this, blocks, selected, password )
     )
     {
         notify ( "正在核对文件列表" );
@@ -473,14 +597,14 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         std::unique_ptr<QTemporaryDir> names;
         if ( !selected.isEmpty () )
         {
-            names = std::make_unique<QTemporaryDir> ();
+            names = std::make_unique<QTemporaryDir> ( scratchTemplate ( temporaryRoot ) );
             if ( !names->isValid () )
                 throw Error{ "无法创建选区清单。", names->errorString () };
             detail::writeNames ( names->filePath ( "selection.txt" ), selected );
             args << "-i@" + names->filePath ( "selection.txt" );
         }
         std::unique_ptr<QTemporaryDir> scratch;
-        args << "--" << detail::externalSource ( a, scratch );
+        args << "--" << detail::externalSource ( a, scratch, temporaryRoot );
         command ( args, password );
         notify ( "正在核对文件列表" );
         verifyTree ( a, indices, stage.path (), *this );
@@ -493,24 +617,25 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     notify ( "正在保存到目标文件夹", 100 );
     auto result            = merge ( a, opts, stage, target, roots, files, *this );
     result.streamedDeflate = streamed;
-    result.lzma2Blocks = blocks;
+    result.lzma2Blocks     = blocks;
     return result;
 }
 
 QList<MemberDigest> Engine::memberDigests (
     const Archive&     archive,
     const QStringList& selection,
-    const QString&     password
+    const QString&     password,
+    bool               all
 )
 {
-    if ( selection.isEmpty () )
+    if ( archive.entries.isEmpty () || ( !all && selection.isEmpty () ) )
         return {};
     check ();
-    QTemporaryDir scratch;
+    QTemporaryDir scratch ( scratchTemplate ( temporaryRoot ) );
     if ( !scratch.isValid () )
         throw Error{ "无法创建临时目录。", scratch.errorString () };
 
-    const auto names = compactSelection ( selection );
+    const auto names = all ? QStringList{} : compactSelection ( selection );
     const auto root  = scratch.filePath ( "files" );
     // One extraction for the entire selection, including solid archives. Reuse
     // normal path, size, free-space and integrity checks before reading any file.
@@ -538,6 +663,9 @@ QList<MemberDigest> Engine::memberDigests (
     {
         check ();
         const auto& entry = archive.entries.at ( index );
+        // A folder inferred from its children is not a stored archive member.
+        if ( all && entry.synthetic )
+            continue;
         if ( entry.folder )
             rows.append ( { entry.path + '/', -1, {} } );
         else

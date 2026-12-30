@@ -25,13 +25,22 @@ extern "C"
 // Keep allocation, compression and disposal on the same implementation.
 inline const DeflateApi& deflateApi ()
 {
-    static constexpr DeflateApi baseline{ libdeflate_alloc_compressor, libdeflate_free_compressor,
-                                          libdeflate_deflate_compress_bound, libdeflate_deflate_compress };
+    static constexpr DeflateApi baseline{
+        libdeflate_alloc_compressor,
+        libdeflate_free_compressor,
+        libdeflate_deflate_compress_bound,
+        libdeflate_deflate_compress
+    };
 #ifdef ASTRA_DEFLATE_AVX2
-    static constexpr DeflateApi avx2{ az_avx2_alloc_compressor, az_avx2_free_compressor,
-                                      az_avx2_deflate_compress_bound, az_avx2_deflate_compress };
+    static constexpr DeflateApi avx2{
+        az_avx2_alloc_compressor,
+        az_avx2_free_compressor,
+        az_avx2_deflate_compress_bound,
+        az_avx2_deflate_compress
+    };
     // The compiler runtime checks CPU support and OS support for YMM state.
-    static const auto& selected = __builtin_cpu_supports ( "avx2" ) ? avx2 : baseline;
+    static const auto& selected =
+        ( __builtin_cpu_supports ( "avx2" ) && __builtin_cpu_supports ( "bmi2" ) ) ? avx2 : baseline;
     return selected;
 #else
     return baseline;

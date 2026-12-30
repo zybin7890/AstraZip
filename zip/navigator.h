@@ -11,7 +11,6 @@
 
 class QLabel;
 class QListView;
-class QPlainTextEdit;
 class QSplitter;
 class QStackedWidget;
 class QTableView;
@@ -19,6 +18,8 @@ class QTreeWidget;
 class QTreeWidgetItem;
 class QAbstractItemView;
 class QToolButton;
+class QLineEdit;
+class QHBoxLayout;
 
 namespace az
 {
@@ -26,16 +27,24 @@ class Listing final : public QAbstractTableModel
 {
     Q_OBJECT
     const Archive*        archive = nullptr;
+    QList<int>            allRows;
     QList<int>            rows;
+    QString               filterText;
     QHash<QString, QIcon> thumbnails;
     int                   column     = 0;
     Qt::SortOrder         order      = Qt::AscendingOrder;
     bool                  folderSize = false, fullPaths = false;
+    void                  rebuildFilter ();
 
 public:
     explicit Listing ( QObject* parent );
-    void               showFolder ( const Archive* a, const QString& path, const Options& opts );
-    void               showMatches ( const Archive* a, QList<int> matches );
+    void    showFolder ( const Archive* a, const QString& path, const Options& opts );
+    void    showMatches ( const Archive* a, QList<int> matches );
+    void    setFilter ( const QString& text );
+    QString filter () const
+    {
+        return filterText;
+    }
     void               applyOptions ( const QString& path, const Options& opts );
     int                rowCount ( const QModelIndex& i = {} ) const override;
     int                columnCount ( const QModelIndex& i = {} ) const override;
@@ -47,17 +56,63 @@ public:
     static QStringList columns ();
 };
 
+class AddressBar final : public QWidget
+{
+    Q_OBJECT
+    QToolButton *backBtn = nullptr, *forwardBtn = nullptr, *upBtn = nullptr;
+    QWidget*     crumbHost   = nullptr;
+    QHBoxLayout* crumbLayout = nullptr;
+    QLabel*      formatBadge = nullptr;
+    QLineEdit*   pathEdit    = nullptr;
+    QLineEdit*   filterEdit  = nullptr;
+    QFrame*      addressBox  = nullptr;
+    QString      archiveName, archiveFormat, currentDir;
+    bool         editing = false;
+    void         rebuildCrumbs ();
+    void         setEditing ( bool on );
+
+public:
+    explicit AddressBar ( QWidget* parent = nullptr );
+    void updateState (
+        const QString& name,
+        const QString& format,
+        const QString& directory,
+        bool           canBack,
+        bool           canForward,
+        bool           canUp
+    );
+    void focusPathEdit ();
+    void focusFilter ();
+    void clearFilter ();
+    void applyTheme ();
+
+protected:
+    bool eventFilter ( QObject* obj, QEvent* event ) override;
+    void resizeEvent ( QResizeEvent* event ) override;
+    void paintEvent ( QPaintEvent* event ) override;
+
+signals:
+    void backRequested ();
+    void forwardRequested ();
+    void upRequested ();
+    void pathRequested ( const QString& directory );
+    void filterChanged ( const QString& text );
+    void escapeToView ();
+};
+
 class Navigator final : public QWidget
 {
     Q_OBJECT
     const Archive*                   a = nullptr;
     Options&                         prefs;
     QString                          dir;
+    QStringList                      folderHistory;
+    qsizetype                        folderIndex = -1;
     QTreeWidget*                     tree;
     QTableView*                      table;
     QListView*                       icons;
     QStackedWidget*                  pages;
-    QPlainTextEdit*                  comment;
+    CommentControl*                  comment;
     QLabel*                          image;
     QSplitter *                      split, *sidebar;
     Listing*                         listing;
@@ -83,6 +138,8 @@ public:
     void        display ( const Archive* archive, QString folder = {} );
     void        applyOptions ();
     void        changeDirectory ( QString path );
+    void        moveInHistory ( int delta );
+    void        stepView ( int delta );
     void        selectPath ( const QString& path );
     void        up ();
     void        setView ( int type );
@@ -93,12 +150,23 @@ public:
     {
         return dir;
     }
+    bool canGoBack () const
+    {
+        return folderIndex > 0;
+    }
+    bool canGoForward () const
+    {
+        return folderIndex >= 0 && folderIndex + 1 < folderHistory.size ();
+    }
+    void setFilter ( const QString& text );
+    void focusView ();
     int  rowCount () const;
     void fillColumnMenu ( QMenu* menu );
     void selectCurrentFolder ();
 signals:
     void activated ( const QString& path );
     void selectionUpdated ();
+    void directoryChanged ( const QString& path );
     void contextRequested ( QPoint globalPos );
     void dragRequested ();
     void modeChanged ( int type );

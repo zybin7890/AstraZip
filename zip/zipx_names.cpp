@@ -444,7 +444,37 @@ struct ZipxNames::State
 
 bool ZipxNames::supports ( int cp )
 {
-    return cp == 65001 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 874 || ( cp >= 1250 && cp <= 1258 );
+    return cp == 65001 || cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 874 || cp == 737
+        || ( cp >= 1250 && cp <= 1258 );
+}
+
+QString ZipxNames::decodeComment ( QByteArrayView bytes, int codepage )
+{
+    if ( codepage == 65001 || ( !codepage && bytes.isValidUtf8 () ) )
+        return QString::fromUtf8 ( bytes );
+#ifdef Q_OS_WIN
+    // An explicit page applies even if these bytes also form valid UTF-8.
+    // A malformed comment must not prevent opening the archive.
+    QString    text ( bytes.size (), Qt::Uninitialized );
+    const auto count = MultiByteToWideChar (
+        codepage ? codepage : CP_ACP,
+        0,
+        bytes.data (),
+        int ( bytes.size () ),
+        reinterpret_cast<wchar_t*> ( text.data () ),
+        int ( text.size () )
+    );
+    if ( count > 0 )
+        return text.first ( count );
+#else
+    if ( codepage )
+    {
+        const auto utf8 = decode ( bytes, codepage );
+        if ( !utf8.isEmpty () )
+            return QString::fromUtf8 ( utf8 );
+    }
+#endif
+    return QString::fromLocal8Bit ( bytes );
 }
 
 void ZipxNames::normalize ( const QString& source, const QString& utf8Copy, const Engine& engine )

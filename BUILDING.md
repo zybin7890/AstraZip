@@ -26,7 +26,7 @@ ctest --test-dir build --no-tests=error --output-on-failure
 ./packaging/windows.ps1 -Build build -Qt $env:QT_ROOT -Destination dist
 ```
 
-打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。
+打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包（默认版本 `2.0.0`）。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。若需在原便携目录就地更新程序与运行库并**保留已有 `Data\` 配置目录**，请显式传入 `-Update -StageOnly`（`-Update` 强制与 `-StageOnly` 同用，避免误将个人配置打入发布包）。
 
 ## Debian 13 amd64
 
@@ -42,10 +42,14 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_1.16.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_2.0.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```
+
+## 隔离的 Shell 集成测试
+
+Windows 的 `isolated_shell` 测试（目标 `shell_test`）在进程专属的易失性注册表子树 `HKCU\Software\AstraZipShellTest_<pid>_<uuid>` 下验证回滚、7 个右键菜单命令、Unicode 参数解析、`AstraZip.Archive.<ext>` 文件关联备份/还原、迁移与零残留清理，不会修改真实的 `HKCU\Software\Classes` 或 Bandizip/7-Zip 关联。
 
 ## ALZ 和 EGG 测试
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <QColor>
 #include <QComboBox>
 #include <QIcon>
@@ -12,6 +13,10 @@ class QPushButton;
 class QAbstractButton;
 class QAction;
 class QMimeData;
+class QPlainTextEdit;
+class QTextEdit;
+class QListWidget;
+class QLabel;
 
 namespace az
 {
@@ -67,6 +72,7 @@ struct Colors
 {
     QColor bg, field, raised, text, subdued, line, hover, accent, selected;
     bool   dark = true;
+    QColor pressed{};
 };
 
 class Options
@@ -93,6 +99,7 @@ public:
         ini.setValue ( name, value );
     }
     QStringList recent () const;
+    QString     temporaryRoot () const;
     void        remember ( const QString& path );
     void        reset ();
     bool        sync ()
@@ -104,6 +111,24 @@ public:
     {
         return ini.fileName ();
     }
+};
+
+// Both controls read and save literal ZIP comment text. Only their rendering
+// and editing implementation changes with the compatibility preference.
+class CommentControl final : public QWidget
+{
+    QPlainTextEdit* plain = nullptr;
+    QTextEdit*      rich  = nullptr;
+    const QString   name;
+    const bool      readOnly;
+    QString         hint;
+
+public:
+    CommentControl ( const Options& prefs, const QString& name, const QString& text = {}, bool readOnly = false );
+    void    applyOptions ( const Options& prefs );
+    void    setPlaceholderText ( const QString& text );
+    void    setPlainText ( const QString& text );
+    QString toPlainText () const;
 };
 
 const Colors& colors ();
@@ -130,15 +155,32 @@ class SpinBox final : public QSpinBox
 
 class StartPage : public QWidget
 {
-    QAbstractButton *    open, *create, *recent, *help;
-    QPoint               glowCenter{ -1, -1 };
-    static constexpr int glowRadius = 59;
+    Q_OBJECT
+    QAbstractButton *                      open = nullptr, *create = nullptr, *batch = nullptr, *recent = nullptr;
+    QAbstractButton*                       help        = nullptr;
+    QPushButton*                           clearRecent = nullptr;
+    QWidget*                               recentCard  = nullptr;
+    QListWidget*                           recentList  = nullptr;
+    QLabel*                                recentEmpty = nullptr;
+    Options*                               prefs       = nullptr;
+    std::function<void ( const QString& )> openFileCallback;
+    QPoint                                 glowCenter{ -1, -1 };
+    static constexpr int                   glowRadius = 110;
 
 public:
-    StartPage ( QAction* openAction, QAction* newAction, QMenu* history, QMenu* helpMenu );
+    StartPage (
+        QAction*                               openAction,
+        QAction*                               newAction,
+        QMenu*                                 history,
+        QMenu*                                 helpMenu,
+        QAction*                               batchAction = nullptr,
+        Options*                               options     = nullptr,
+        std::function<void ( const QString& )> openRecent  = {}
+    );
+    void refreshRecent ();
+    void applyTheme ();
 
 protected:
-    void resizeEvent ( QResizeEvent* ) override;
     void paintEvent ( QPaintEvent* ) override;
     bool event ( QEvent* ) override;
 };

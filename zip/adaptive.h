@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QString>
+#include <QHash>
+#include <QStringList>
 
 namespace az::detail
 {
@@ -8,4 +9,7 @@ namespace az::detail
 bool layerName ( const QString& path );
 // Compressed percentage of a bounded sample, or -1 if not available.
 int sampleRatio ( const QString& path, qint64 bytes );
-}
+// Automatic, single-file LZMA2 jobs only. An empty result keeps codec defaults.
+QString sevenMethod ( const QString& path, qint64 bytes, int level, int workers );
+QString documentMethod ( const QHash<qint64, QStringList>& samples, qint64 bytes );
+} // namespace az::detail

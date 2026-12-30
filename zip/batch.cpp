@@ -3,18 +3,26 @@
 #include "window.h"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QHash>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSet>
 #include <QStatusBar>
+#include <QThread>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <thread>
+#include <vector>
 
 namespace az
 {
@@ -74,11 +82,26 @@ void Window::batch ( QStringList paths, const QString& operation )
     files->setHeaderLabels ( { "压缩文件", "压缩后大小", "状态" } );
     files->setRootIsDecorated ( false );
     files->setUniformRowHeights ( true );
+    files->setAlternatingRowColors ( true );
+    files->setIconSize ( { 18, 18 } );
     files->setSelectionMode ( QAbstractItemView::ExtendedSelection );
     files->header ()->setStretchLastSection ( false );
+    files->header ()->setFixedHeight ( std::max ( 30, files->header ()->fontMetrics ().height () + 10 ) );
     files->header ()->setSectionResizeMode ( 0, QHeaderView::Stretch );
     files->setColumnWidth ( 1, 115 );
     files->setColumnWidth ( 2, 225 );
+    files->setStyleSheet ( QString (
+        "QTreeWidget#batchFiles{border:1px solid "
+        "%1;border-radius:8px;background:%2;alternate-background-color:%3;padding:2px;}"
+        "QTreeWidget#batchFiles::item{height:28px;padding:0 6px;border-radius:4px;}"
+        "QHeaderView::section{background:%4;border:0;border-bottom:1px solid %1;padding:3px 8px;}"
+    )
+            .arg (
+                colors ().line.name (),
+                colors ().field.name (),
+                colors ().dark ? "#1E2128" : "#F7F9FC",
+                colors ().raised.name ()
+            ) );
     layout->addWidget ( files, 1 );
     auto* form = new QFormLayout;
     form->setFieldGrowthPolicy ( QFormLayout::AllNonFixedFieldsGrow );
@@ -248,45 +271,128 @@ void Window::batch ( QStringList paths, const QString& operation )
             const auto list = inputs ();
             if ( list.isEmpty () )
                 return;
-            const bool     smartSingle = prefs.enabled ( "smartSingle" ), scan = prefs.enabled ( "scanFirst" );
-            const auto     conflict = policy->currentIndex () == 1 ? Conflict::Skip : Conflict::Rename;
-            const int      codepage = codePages ().value ( prefs.number ( "codeIndex" ) );
-            QList<Outcome> results;
-            QString        secret;
-            const auto     caption = operation == Check ? "批量测试" : "批量解压";
-            // runJob may retry after a password prompt. Keep committed entries outside
-            // that loop, so a retry cannot extract an earlier archive a second time.
+            const bool smartSingle = prefs.enabled ( "smartSingle" ), scan = prefs.enabled ( "scanFirst" );
+            const bool macNfc      = prefs.enabled ( "zipMacNfc" );
+            const auto conflict    = policy->currentIndex () == 1 ? Conflict::Skip : Conflict::Rename;
+            const int  codepage    = codePages ().value ( prefs.number ( "codeIndex" ) );
+            const int  n           = int ( list.size () );
+            const int  cores       = std::max ( 1, QThread::idealThreadCount () );
+            const int  workers     = n >= 2 ? std::clamp ( std::min ( n, cores / 2 ), 2, 8 ) : 1;
+            const int  userThreads = prefs.number ( "threads" );
+            const int  budget      = std::max ( 1, cores / workers );
+            const int  perThreads  = ( userThreads > 0 && userThreads < budget ) ? userThreads : budget;
+
+            QList<std::optional<Outcome>> committed ( n );
+            int                           retryIndex = -1;
+            QString                       secret;
+            const auto                    caption = operation == Check ? "批量测试" : "批量解压";
+            auto                          normKey = [] ( const QString& p )
+            {
+                const QString clean = QDir::cleanPath ( QFileInfo ( p ).absoluteFilePath () );
+#ifdef Q_OS_WIN
+                return clean.toCaseFolded ();
+#else
+                return clean;
+#endif
+            };
+            // runJob may retry after a password prompt. Committed results persist across
+            // retries so no finished archive is extracted twice, and running workers always
+            // drain cleanly before any Error::Password or Error::Cancelled propagates out.
             const bool complete = runJob (
                 &dialog,
                 prefs,
                 caption,
                 [ & ] ( Engine& engine )
                 {
-                    const auto show = engine.progress;
-                    for ( int i = int ( results.size () ); i < list.size (); ++i )
+                    const auto baseShow      = engine.progress;
+                    const auto baseCancelled = engine.cancelled;
+                    const auto templateEng   = engine;
+
+                    QList<int> pending;
+                    pending.reserve ( n );
+                    for ( int i = 0; i < n; ++i )
+                        if ( !committed.at ( i ).has_value () )
+                            pending.append ( i );
+                    if ( pending.isEmpty () )
+                        return;
+
+                    // Pre-pass password supplied for the single archive that requested it.
+                    QString   retrySecret;
+                    const int secretTarget = retryIndex;
+                    if ( secretTarget >= 0 )
                     {
-                        if ( engine.cancelled () )
-                            throw Error{ "操作已取消。", {}, Error::Cancelled };
+                        retrySecret = secret;
+                        secret.clear ();
+                        retryIndex = -1;
+                    }
+
+                    std::atomic_int cursor{ 0 };
+                    std::atomic_int doneCount{ 0 };
+                    for ( int i = 0; i < n; ++i )
+                        if ( committed.at ( i ).has_value () )
+                            doneCount.fetch_add ( 1, std::memory_order_relaxed );
+                    std::atomic_bool stopLaunching{ false };
+                    std::vector<int> percents ( n, 0 );
+                    for ( int i = 0; i < n; ++i )
+                        if ( committed.at ( i ).has_value () )
+                            percents[ i ] = 100;
+
+                    std::mutex                                  stateMutex;
+                    QHash<QString, std::shared_ptr<std::mutex>> targetLocks;
+                    std::optional<Error>                        passwordError;
+                    int                                         passwordIdx = -1;
+                    std::optional<Error>                        fatalError;
+
+                    auto reportOverall = [ & ] ( int idx, int pct, const QString& label )
+                    {
+                        int overall  = 0;
+                        int finished = 0;
+                        {
+                            std::lock_guard guard ( stateMutex );
+                            percents[ idx ] = std::clamp ( pct, 0, 100 );
+                            qint64 sum      = 0;
+                            for ( int v : percents )
+                                sum += v;
+                            overall  = int ( sum / std::max ( 1, n ) );
+                            finished = doneCount.load ( std::memory_order_relaxed );
+                        }
+                        if ( baseShow )
+                            baseShow ( overall, QString ( "[%1/%2] %3" ).arg ( finished ).arg ( n ).arg ( label ) );
+                    };
+
+                    auto runOne = [ & ] ( int i )
+                    {
                         const auto&     source = list.at ( i );
                         const QFileInfo file ( source );
-                        const auto      prefix =
-                            QString ( "%1 / %2   %3" ).arg ( i + 1 ).arg ( list.size () ).arg ( file.fileName () );
-                        engine.progress = [ show, prefix, i, n = list.size () ] ( int percent, const QString& text )
+                        const QString   fileLabel  = file.fileName ();
+                        const QString   itemSecret = ( i == secretTarget ) ? retrySecret : QString{};
+
+                        Engine local    = templateEng;
+                        local.threads   = workers > 1 ? perThreads : templateEng.threads;
+                        local.cancelled = [ & ]
                         {
-                            show (
-                                int ( ( qint64 ( i ) * 100 + std::clamp ( percent, 0, 100 ) ) / n ),
-                                prefix + "   " + text
-                            );
+                            return ( baseCancelled && baseCancelled () )
+                                || stopLaunching.load ( std::memory_order_acquire );
                         };
-                        engine.progress ( 0, {} );
+                        local.progress = [ &reportOverall, i, &fileLabel ] ( int percent, const QString& text )
+                        {
+                            reportOverall ( i, percent, text.isEmpty () ? fileLabel : fileLabel + "   " + text );
+                        };
+
+                        if ( local.cancelled () )
+                        {
+                            stopLaunching.store ( true, std::memory_order_release );
+                            return;
+                        }
+                        local.progress ( 0, {} );
                         Outcome outcome;
                         try
                         {
                             const auto archive =
-                                engine.open ( source, secret, supportsZipCodepage ( source ) ? codepage : 0 );
+                                local.open ( source, itemSecret, supportsZipCodepage ( source ) ? codepage : 0 );
                             if ( operation == Check )
                             {
-                                engine.test ( archive, secret );
+                                local.test ( archive, itemSecret );
                                 outcome.detail = "测试通过";
                             }
                             else
@@ -297,7 +403,19 @@ void Window::batch ( QStringList paths, const QString& operation )
                                     || ( operation == Smart
                                          && archive.extractTo ( true, smartSingle ) != file.absolutePath () );
                                 const auto target = makeDir ? QDir ( root ).filePath ( archive.stem () ) : root;
-                                const auto done   = engine.extract ( archive, { target, {}, conflict, scan }, secret );
+                                std::shared_ptr<std::mutex> targetLock;
+                                {
+                                    std::lock_guard guard ( stateMutex );
+                                    auto&           slot = targetLocks[ normKey ( target ) ];
+                                    if ( !slot )
+                                        slot = std::make_shared<std::mutex> ();
+                                    targetLock = slot;
+                                }
+                                std::lock_guard extractGuard ( *targetLock );
+                                if ( local.cancelled () )
+                                    throw Error{ "操作已取消。", {}, Error::Cancelled };
+                                const auto done =
+                                    local.extract ( archive, { target, {}, conflict, scan, macNfc }, itemSecret );
                                 outcome.directory = target;
                                 outcome.detail    = QString ( "已解压 %1 个" ).arg ( done.written );
                                 if ( done.skipped )
@@ -309,26 +427,89 @@ void Window::batch ( QStringList paths, const QString& operation )
                         catch ( const Error& error )
                         {
                             if ( error.type == Error::Password )
-                                throw Error{ file.fileName () + "\n" + error.message, error.detail, error.type };
+                            {
+                                std::lock_guard guard ( stateMutex );
+                                if ( !passwordError || i < passwordIdx )
+                                {
+                                    passwordIdx   = i;
+                                    passwordError = Error{ fileLabel + "\n" + error.message, error.detail, error.type };
+                                }
+                                stopLaunching.store ( true, std::memory_order_release );
+                                return;
+                            }
                             if ( error.type != Error::General )
-                                throw;
+                            {
+                                std::lock_guard guard ( stateMutex );
+                                if ( !fatalError )
+                                    fatalError = error;
+                                stopLaunching.store ( true, std::memory_order_release );
+                                return;
+                            }
                             outcome.failed = true;
                             outcome.detail = error.message;
                             if ( !error.detail.isEmpty () )
                                 outcome.detail += "\n" + error.detail;
                         }
-                        results.append ( outcome );
-                        secret.clear ();
-                        engine.progress ( 100, outcome.detail );
+                        {
+                            std::lock_guard guard ( stateMutex );
+                            committed[ i ] = outcome;
+                            doneCount.fetch_add ( 1, std::memory_order_relaxed );
+                        }
+                        reportOverall ( i, 100, fileLabel + "   " + outcome.detail.section ( '\n', 0, 0 ) );
+                    };
+
+                    const int poolSize = std::min ( workers, int ( pending.size () ) );
+                    if ( poolSize <= 1 )
+                    {
+                        for ( int idx : pending )
+                        {
+                            if ( stopLaunching.load ( std::memory_order_acquire ) )
+                                break;
+                            runOne ( idx );
+                        }
                     }
+                    else
+                    {
+                        std::vector<std::jthread> pool;
+                        pool.reserve ( poolSize );
+                        for ( int w = 0; w < poolSize; ++w )
+                        {
+                            pool.emplace_back (
+                                [ & ]
+                                {
+                                    for ( ;; )
+                                    {
+                                        if ( stopLaunching.load ( std::memory_order_acquire ) )
+                                            return;
+                                        const int slot = cursor.fetch_add ( 1, std::memory_order_relaxed );
+                                        if ( slot >= pending.size () )
+                                            return;
+                                        runOne ( pending.at ( slot ) );
+                                    }
+                                }
+                            );
+                        }
+                    }
+
+                    // Pool has drained completely before checking deferred exceptions.
+                    if ( passwordError )
+                    {
+                        retryIndex = passwordIdx;
+                        throw *passwordError;
+                    }
+                    if ( fatalError )
+                        throw *fatalError;
                 },
                 &secret
             );
-            int failed = 0;
+            int failed = 0, finishedCount = 0;
             for ( int i = 0; i < list.size (); ++i )
             {
                 auto*      item   = files->topLevelItem ( i );
-                const auto result = results.value ( i, Outcome{ "未完成", {}, false } );
+                const bool done   = committed.at ( i ).has_value ();
+                const auto result = done ? *committed.at ( i ) : Outcome{ "未完成", {}, false };
+                if ( done )
+                    ++finishedCount;
                 if ( result.failed )
                     ++failed;
                 item->setText ( 2, result.detail.section ( '\n', 0, 0 ) );
@@ -345,11 +526,11 @@ void Window::batch ( QStringList paths, const QString& operation )
             }
             const QString msg = QString ( "%1    成功 %2 个，失败 %3 个，未完成 %4 个。" )
                                     .arg ( complete ? "处理结束" : "已停止" )
-                                    .arg ( results.size () - failed )
+                                    .arg ( finishedCount - failed )
                                     .arg ( failed )
-                                    .arg ( list.size () - results.size () );
+                                    .arg ( list.size () - finishedCount );
             note->setText (
-                msg + ( operation != Check && results.size () > failed ? "双击成功的项目可打开输出目录。" : "" )
+                msg + ( operation != Check && finishedCount > failed ? "双击成功的项目可打开输出目录。" : "" )
             );
             statusBar ()->showMessage ( msg, 6500 );
             close->setDefault ( true );

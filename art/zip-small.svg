@@ -1,4 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
-<path fill="#2269ce" d="M4 16a8 8 0 0 1 8-8h12l8 4h20a8 8 0 0 1 8 8v28a8 8 0 0 1-8 8H12a8 8 0 0 1-8-8z"/>
-<path fill="#fff" fill-rule="evenodd" d="M32 16h8v8h-8zm8 8h8v8h-8zM32 32h16l3 14q0 4-4 4H33q-4 0-4-4zM35 40v5h10v-5z"/>
+  <defs>
+    <linearGradient id="azSBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="azSFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#azSBack)" d="M5 17a7 7 0 0 1 7-7h12l7 5h21a7 7 0 0 1 7 7v26a7 7 0 0 1-7 7H12a7 7 0 0 1-7-7z"/>
+  <rect x="5" y="19" width="54" height="36" rx="7" fill="url(#azSFront)"/>
+  <g fill="#EBF3FF">
+    <rect x="38" y="19" width="7" height="6" rx="1"/>
+    <rect x="31" y="25" width="7" height="6" rx="1"/>
+    <rect x="38" y="31" width="7" height="6" rx="1"/>
+  </g>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M32 36h12q3.5 0 4.2 3.8l1.6 8.2q.6 4-3.8 4H30q-4.4 0-3.8-4l1.6-8.2q.7-3.8 4.2-3.8zm2 7.5a2 2 0 1 0 0 4h8a2 2 0 1 0 0-4z"/>
 </svg>

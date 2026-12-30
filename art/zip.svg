@@ -1,5 +1,55 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
-<path fill="#2269ce" d="M3 15a8 8 0 0 1 8-8h12c5 0 7 6 12 6h18a8 8 0 0 1 8 8v28a8 8 0 0 1-8 8H11a8 8 0 0 1-8-8z"/>
-<path fill="#fff" d="M38 17h7v6h-7zm-7 6h7v6h-7zm7 6h7v6h-7z"/>
-<path fill="#fff" fill-rule="evenodd" d="M34 34h8q3 0 4 4l2 8q1 5-5 5H33q-6 0-5-5l2-8q1-4 4-4zM35 42a2.5 2.5 0 1 0 0 5h6a2.5 2.5 0 1 0 0-5z"/>
+  <defs>
+    <linearGradient id="azBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E40AF"/>
+    </linearGradient>
+    <linearGradient id="azFront" x1="0" y1="0" x2="0.15" y2="1">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="38%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="azZip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <linearGradient id="azTrack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0F7FF" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#BFDBFE" stop-opacity="0.92"/>
+    </linearGradient>
+    <clipPath id="azFrontClip">
+      <rect x="6" y="19" width="52" height="36" rx="7"/>
+    </clipPath>
+    <clipPath id="azBackClip">
+      <path d="M6 16a7 7 0 0 1 7-7h11.5c3.4 0 5.3 1.9 7.1 3.7l2.2 2.2c1.2 1.2 2.8 1.9 4.5 1.9H51a7 7 0 0 1 7 7v25a7 7 0 0 1-7 7H13a7 7 0 0 1-7-7z"/>
+    </clipPath>
+  </defs>
+  <!-- Folder back tab -->
+  <path fill="url(#azBack)" d="M6 16a7 7 0 0 1 7-7h11.5c3.4 0 5.3 1.9 7.1 3.7l2.2 2.2c1.2 1.2 2.8 1.9 4.5 1.9H51a7 7 0 0 1 7 7v25a7 7 0 0 1-7 7H13a7 7 0 0 1-7-7z"/>
+  <!-- Inner paper edge neatly clipped inside back tab -->
+  <rect x="10" y="16.5" width="44" height="7" rx="2.5" fill="#93C5FD" opacity="0.65" clip-path="url(#azBackClip)"/>
+  <!-- Folder front body -->
+  <rect x="6" y="19" width="52" height="36" rx="7" fill="url(#azFront)"/>
+  <g clip-path="url(#azFrontClip)">
+    <!-- Top crisp specular highlight -->
+    <rect x="6" y="19" width="52" height="1.6" fill="#FFFFFF" opacity="0.30"/>
+    <!-- Subtle bottom depth bevel -->
+    <rect x="6" y="52.5" width="52" height="2.8" fill="#1E3A8A" opacity="0.28"/>
+    <!-- Recessed zipper channel -->
+    <rect x="33.5" y="19" width="11" height="20" rx="1.4" fill="#1E40AF" opacity="0.22"/>
+    <!-- Crisp alternating zipper teeth -->
+    <g fill="url(#azTrack)">
+      <rect x="39" y="19.3" width="5" height="3" rx="0.75"/>
+      <rect x="34" y="22.8" width="5" height="3" rx="0.75"/>
+      <rect x="39" y="26.3" width="5" height="3" rx="0.75"/>
+      <rect x="34" y="29.8" width="5" height="3" rx="0.75"/>
+      <rect x="39" y="33.3" width="5" height="3" rx="0.75"/>
+    </g>
+    <!-- Soft pull-tab shadow -->
+    <path fill="#0F172A" opacity="0.18" fill-rule="evenodd" d="M35.5 38.4h7c2 0 3.4 1.4 3.7 3.3l1.1 6.6c.4 2.5-1.5 4.8-4.1 4.8h-8.4c-2.6 0-4.5-2.3-4.1-4.8l1.1-6.6c.3-1.9 1.7-3.3 3.7-3.3zm.7 6.8a1.9 1.9 0 1 0 0 3.8h5.6a1.9 1.9 0 1 0 0-3.8z"/>
+    <!-- Slider clasp bridge -->
+    <rect x="35.6" y="33.8" width="6.8" height="4.8" rx="1.6" fill="#FFFFFF"/>
+    <!-- Sculpted pull-tab with cutout -->
+    <path fill="url(#azZip)" fill-rule="evenodd" d="M35.5 37.2h7c2 0 3.4 1.4 3.7 3.3l1.1 6.6c.4 2.5-1.5 4.8-4.1 4.8h-8.4c-2.6 0-4.5-2.3-4.1-4.8l1.1-6.6c.3-1.9 1.7-3.3 3.7-3.3zm.7 6.8a1.9 1.9 0 1 0 0 3.8h5.6a1.9 1.9 0 1 0 0-3.8z"/>
+  </g>
 </svg>

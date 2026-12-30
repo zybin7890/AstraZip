@@ -147,7 +147,8 @@ FindResult findEntries (
     const Archive&                                        archive,
     const QString&                                        folder,
     bool                                                  allowDelete,
-    const std::function<bool ( QWidget*, const Entry& )>& preview
+    const std::function<bool ( QWidget*, const Entry& )>& preview,
+    Options*                                              options
 )
 {
     QDialog dialog ( parent );
@@ -290,25 +291,45 @@ FindResult findEntries (
     table->setSelectionBehavior ( QAbstractItemView::SelectRows );
     table->setWordWrap ( false );
     table->setShowGrid ( false );
-    table->setIconSize ( { 16, 16 } );
+    table->setAlternatingRowColors ( true );
+    table->setIconSize ( { 18, 18 } );
     table->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
     table->setTextElideMode ( Qt::ElideMiddle );
     table->verticalHeader ()->hide ();
-    table->verticalHeader ()->setMinimumSectionSize ( 18 );
-    table->verticalHeader ()->setDefaultSectionSize ( std::max ( 19, table->fontMetrics ().height () + 3 ) );
+    table->verticalHeader ()->setMinimumSectionSize ( 26 );
+    table->verticalHeader ()->setDefaultSectionSize ( std::max ( 28, table->fontMetrics ().height () + 10 ) );
     auto* header = table->horizontalHeader ();
     header->setMinimumSectionSize ( 58 );
-    header->setFixedHeight ( std::max ( 22, header->fontMetrics ().height () + 6 ) );
+    header->setFixedHeight ( std::max ( 30, header->fontMetrics ().height () + 10 ) );
     header->setDefaultAlignment ( Qt::AlignLeft | Qt::AlignVCenter );
     header->setSortIndicator ( -1, Qt::AscendingOrder );
     table->setSortingEnabled ( true );
-    const int widths[] = { 300, 100, 100, 150, 154 };
+    const int widths[] =
+        { options ? std::clamp ( options->number ( "findNameWidth", 300 ), 58, 4096 ) : 300, 100, 100, 150, 154 };
     for ( int c = 0; c < results->columnCount (); ++c )
         table->setColumnWidth ( c, widths[ c ] );
-    table->setStyleSheet (
-        "QTableView#findResults{border:1px solid " + colors ().line.name ()
-        + ";border-radius:4px;}QHeaderView::section{padding:1px 5px;}"
-    );
+    if ( options )
+        QObject::connect (
+            header,
+            &QHeaderView::sectionResized,
+            table,
+            [ options ] ( int col, int, int width )
+            {
+                if ( !col && width >= 58 )
+                    options->set ( "findNameWidth", width );
+            }
+        );
+    table->setStyleSheet ( QString (
+        "QTableView#findResults{border:1px solid %1;border-radius:8px;background:%2;alternate-background-color:%3;}"
+        "QTableView#findResults::item{padding:0 8px;border:none;}"
+        "QHeaderView::section{background:%4;border:0;border-bottom:1px solid %1;padding:3px 8px;}"
+    )
+            .arg (
+                colors ().line.name (),
+                colors ().field.name (),
+                colors ().dark ? "#1E2128" : "#F7F9FC",
+                colors ().raised.name ()
+            ) );
     layout->addWidget ( table, 1 );
 
     auto* bottom = new QHBoxLayout;

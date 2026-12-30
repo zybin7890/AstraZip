@@ -1,5 +1,7 @@
 #include "navigator.h"
 
+#include "zip_index.h"
+
 #include <algorithm>
 #include <QAbstractButton>
 #include <QAction>
@@ -11,13 +13,14 @@
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListView>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
-#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSplitter>
@@ -25,6 +28,7 @@
 #include <QStyleOptionHeader>
 #include <QTableView>
 #include <QtConcurrentRun>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <type_traits>
@@ -42,8 +46,8 @@ bool isPicture ( const QString& name )
     return QStringLiteral ( " jpg jpeg png webp bmp gif avif tiff tif ico " )
         .contains ( " " + name.section ( '.', -1 ).toLower () + " " );
 }
-// Leave the full text width to the column label. Keep native hit testing,
-// section movement, keyboard sorting and header menus.
+// Keep native hit testing, section movement, keyboard sorting and header menus.
+// Paint a crisp trailing chevron on the active sorted column without colliding with text.
 class ArchiveHeader final : public QHeaderView
 {
 public:
@@ -60,17 +64,36 @@ protected:
     }
     void paintSection ( QPainter* p, const QRect& area, int index ) const override
     {
+        const bool sorted = isSortIndicatorShown () && index == sortIndicatorSection ();
         p->save ();
-        QHeaderView::paintSection ( p, area, index );
+        QStyleOptionHeader opt;
+        initStyleOptionForIndex ( &opt, index );
+        opt.rect = area;
+        style ()->drawControl ( QStyle::CE_HeaderSection, &opt, p, this );
+        // Draw text manually with clean trailing clearance when sort chevron is visible.
+        QRect textRect = area.adjusted ( 10, 0, sorted ? -22 : -10, 0 );
+        QFont f        = font ();
+        f.setWeight ( sorted ? QFont::DemiBold : QFont::Medium );
+        p->setFont ( f );
+        p->setPen ( sorted ? colors ().text : colors ().subdued );
+        const QString label = opt.text;
+        const auto    align = Qt::Alignment ( opt.textAlignment );
+        const QString elided =
+            p->fontMetrics ().elidedText ( label, Qt::ElideRight, std::max ( 0, textRect.width () ) );
+        p->drawText ( textRect, align | Qt::AlignVCenter, elided );
+        // Subtle vertical column hairline
+        p->setPen ( colors ().dark ? QColor ( 255, 255, 255, 14 ) : QColor ( 0, 0, 0, 16 ) );
+        p->drawLine ( area.right (), area.top () + 6, area.right (), area.bottom () - 6 );
         p->restore ();
-        if ( !isSortIndicatorShown () || index != sortIndicatorSection () )
+
+        if ( !sorted )
             return;
         p->save ();
-        p->setRenderHint ( QPainter::Antialiasing );
-        p->setPen ( QPen ( colors ().subdued, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
-        p->translate ( area.center ().x (), area.top () + 2 );
-        const qreal dy = sortIndicatorOrder () == Qt::AscendingOrder ? 1.25 : -1.25;
-        p->drawPolyline ( QPolygonF{ { -3, dy }, { 0, -dy }, { 3, dy } } );
+        p->setRenderHint ( QPainter::Antialiasing, true );
+        p->setPen ( QPen ( colors ().accent, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+        p->translate ( area.right () - 12.0, area.center ().y () + 0.5 );
+        const qreal dy = sortIndicatorOrder () == Qt::AscendingOrder ? 1.8 : -1.8;
+        p->drawPolyline ( QPolygonF{ { -3.5, dy }, { 0, -dy }, { 3.5, dy } } );
         p->restore ();
     }
 };
@@ -199,6 +222,33 @@ protected:
         }
     }
 };
+class PreviewLabel final : public QLabel
+{
+    QImage original;
+    void   fit ()
+    {
+        if ( original.isNull () || width () < 1 || height () < 1 )
+            return;
+        const auto dpr = devicePixelRatioF ();
+        auto       pixmap =
+            QPixmap::fromImage ( original.scaled ( size () * dpr, Qt::KeepAspectRatio, Qt::SmoothTransformation ) );
+        pixmap.setDevicePixelRatio ( dpr );
+        setPixmap ( pixmap );
+    }
+    void resizeEvent ( QResizeEvent* event ) override
+    {
+        QLabel::resizeEvent ( event );
+        fit ();
+    }
+
+public:
+    void display ( QImage data )
+    {
+        original = std::move ( data );
+        fit ();
+    }
+};
+
 QVariant sortField ( const Entry& e, int col )
 {
     switch ( col )
@@ -226,6 +276,27 @@ QVariant sortField ( const Entry& e, int col )
         return e.comment;
     case 10:
         return e.path;
+    case 11:
+    {
+        const auto name = e.name ();
+        const auto dot  = name.lastIndexOf ( '.' );
+        return !e.folder && dot > 0 ? name.mid ( dot + 1 ) : QString{};
+    }
+    case 12:
+    {
+        QStringList flags;
+        if ( e.zipMetadata & AZ_META_ZIP64 )
+            flags << "ZIP64";
+        if ( e.zipMetadata & AZ_META_UTF8 )
+            flags << "UTF-8";
+        if ( e.zipMetadata & AZ_META_UNICODE_PATH )
+            flags << "Unicode 路径";
+        if ( e.zipMetadata & AZ_META_NTFS )
+            flags << "NTFS";
+        if ( e.zipMetadata & AZ_META_UNIX_TIME )
+            flags << "Unix 时间";
+        return flags.join ( " · " );
+    }
     }
     return {};
 }
@@ -248,39 +319,108 @@ QStringList Listing::columns ()
         "CRC 校验",
         "属性",
         "注释",
-        "路径"
+        "路径",
+        "扩展名",
+        "附加信息"
     };
 }
 void Listing::showFolder ( const Archive* a, const QString& path, const Options& prefs )
 {
-    beginResetModel ();
-    archive = a;
-    rows.clear ();
-    fullPaths = false;
-    thumbnails.clear ();
+    archive    = a;
+    fullPaths  = false;
     folderSize = prefs.enabled ( "folderSize" );
+    thumbnails.clear ();
+    allRows.clear ();
     if ( a )
     {
-        rows = a->children.value ( path );
+        allRows = a->children.value ( path );
         if ( !path.isEmpty () && prefs.enabled ( "dots", true ) )
-            rows.prepend ( -1 );
+            allRows.prepend ( -1 );
     }
-    endResetModel ();
-    sort ( column, order );
+    rebuildFilter ();
 }
 void Listing::showMatches ( const Archive* a, QList<int> matches )
 {
-    beginResetModel ();
     archive    = a;
-    rows       = std::move ( matches );
+    allRows    = std::move ( matches );
     folderSize = fullPaths = true;
     thumbnails.clear ();
+    rebuildFilter ();
+}
+void Listing::setFilter ( const QString& text )
+{
+    const QString trimmed = text.trimmed ();
+    if ( filterText == trimmed )
+        return;
+    filterText = trimmed;
+    rebuildFilter ();
+}
+void Listing::rebuildFilter ()
+{
+    beginResetModel ();
+    rows.clear ();
+    if ( !archive || filterText.isEmpty () )
+    {
+        rows = allRows;
+    }
+    else
+    {
+        QList<QRegularExpression> masks;
+        const bool                isGlob = filterText.contains ( '*' ) || filterText.contains ( '?' );
+        if ( isGlob )
+        {
+            for ( const auto& part : filterText.split ( ';', Qt::SkipEmptyParts ) )
+            {
+                auto expr = QRegularExpression::escape ( part.trimmed () );
+                expr.replace ( "\\*", ".*" ).replace ( "\\?", "." );
+                QRegularExpression re (
+                    QRegularExpression::anchoredPattern ( expr ),
+                    QRegularExpression::CaseInsensitiveOption
+                );
+                if ( re.isValid () )
+                    masks.append ( std::move ( re ) );
+            }
+        }
+        for ( int id : std::as_const ( allRows ) )
+        {
+            if ( id < 0 )
+            {
+                rows.append ( id );
+                continue;
+            }
+            const QString name = archive->entries.at ( id ).name ();
+            bool          hit  = false;
+            if ( isGlob )
+            {
+                hit = std::any_of (
+                    masks.cbegin (),
+                    masks.cend (),
+                    [ & ] ( const auto& re )
+                    {
+                        return re.match ( name ).hasMatch ();
+                    }
+                );
+            }
+            else
+                hit = name.contains ( filterText, Qt::CaseInsensitive );
+            if ( hit )
+                rows.append ( id );
+        }
+    }
     endResetModel ();
+    if ( !fullPaths )
+        sort ( column, order );
 }
 void Listing::applyOptions ( const QString& path, const Options& prefs )
 {
     const bool wantParent = archive && !path.isEmpty () && prefs.enabled ( "dots", true );
-    const bool hasParent  = !rows.isEmpty () && rows.first () < 0;
+    const bool hasAll     = !allRows.isEmpty () && allRows.first () < 0;
+    if ( wantParent && !hasAll )
+        allRows.prepend ( -1 );
+    else if ( !wantParent && hasAll )
+        allRows.removeFirst ();
+
+    const bool hasParent = !rows.isEmpty () && rows.first () < 0;
     if ( wantParent && !hasParent )
     {
         beginInsertRows ( {}, 0, 0 );
@@ -307,7 +447,7 @@ int Listing::rowCount ( const QModelIndex& idx ) const
 }
 int Listing::columnCount ( const QModelIndex& idx ) const
 {
-    return idx.isValid () ? 0 : fullPaths ? 5 : 11;
+    return idx.isValid () ? 0 : fullPaths ? 5 : 13;
 }
 QVariant Listing::headerData ( int col, Qt::Orientation orient, int role ) const
 {
@@ -378,16 +518,24 @@ QVariant Listing::data ( const QModelIndex& idx, int role ) const
     }
     if ( role == Qt::TextAlignmentRole && ( col == 1 || col == 2 ) )
         return int ( Qt::AlignRight | Qt::AlignVCenter );
+    if ( role == Qt::FontRole && ( col == 1 || col == 2 ) )
+    {
+        QFont f;
+        f.setFeature ( QFont::Tag ( "tnum" ), 1 );
+        return f;
+    }
     if ( role == Qt::ForegroundRole && e->encrypted )
         return colors ().accent;
     return {};
 }
 void Listing::sort ( int col, Qt::SortOrder sortOrder )
 {
-    if ( col < 0 || !archive )
+    if ( col < 0 || col >= columnCount () )
         return;
     column = col;
     order  = sortOrder;
+    if ( !archive )
+        return;
     QCollator collator;
     collator.setNumericMode ( true );
     collator.setCaseSensitivity ( Qt::CaseInsensitive );
@@ -452,6 +600,8 @@ Navigator::Navigator ( Options& settings )
     split->setHandleWidth ( 3 );
     layout->addWidget ( split, 1 );
     sidebar = new QSplitter ( Qt::Vertical );
+    sidebar->setObjectName ( "previewSplit" );
+    sidebar->setChildrenCollapsible ( false );
     sidebar->setHandleWidth ( 2 );
     tree = new QTreeWidget;
     tree->setObjectName ( "folderTree" );
@@ -460,31 +610,55 @@ Navigator::Navigator ( Options& settings )
     tree->setIndentation ( 16 );
     tree->setIconSize ( { 16, 16 } );
     tree->setUniformRowHeights ( true );
-    tree->setMinimumWidth ( 95 );
+    tree->setMinimumWidth ( 110 );
     tree->setSelectionMode ( QAbstractItemView::SingleSelection );
     tree->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
-    tree->setStyleSheet (
-        "QTreeWidget{border:none;border-radius:0;}QTreeWidget::item{min-height:18px;padding:0 2px;}"
-        "QTreeWidget::item:selected:!active{background:rgba(145,145,145,51);}"
-    );
-    image = new QLabel;
+    tree->setVerticalScrollMode ( QAbstractItemView::ScrollPerPixel );
+    tree->setRootIsDecorated ( true );
+    tree->setAnimated ( true );
+    image = new PreviewLabel;
+    image->setMinimumHeight ( 32 );
     image->setObjectName ( "sidebarPreview" );
     image->setSizePolicy ( QSizePolicy::Ignored, QSizePolicy::Ignored );
     image->setAlignment ( Qt::AlignCenter );
     image->setVisible ( false );
     sidebar->addWidget ( tree );
     sidebar->addWidget ( image );
+    sidebar->setStretchFactor ( 0, 1 );
+    sidebar->setStretchFactor ( 1, 0 );
     split->addWidget ( sidebar );
     auto* main = new QSplitter ( Qt::Vertical );
+    main->setObjectName ( "commentSplit" );
+    main->setChildrenCollapsible ( false );
     main->setHandleWidth ( 2 );
     pages = new QStackedWidget;
     main->addWidget ( pages );
-    comment = new QPlainTextEdit;
-    comment->setReadOnly ( true );
+    comment = new CommentControl ( prefs, "archiveComment", {}, true );
     comment->setPlaceholderText ( "压缩文件没有注释" );
-    comment->setObjectName ( "archiveComment" );
     main->addWidget ( comment );
-    main->setSizes ( { 390, 80 } );
+    main->setStretchFactor ( 0, 1 );
+    main->setStretchFactor ( 1, 0 );
+    main->setSizes ( { 390, std::clamp ( prefs.number ( "commentHeight", 100 ), 48, 4096 ) } );
+    connect (
+        main,
+        &QSplitter::splitterMoved,
+        this,
+        [ this ]
+        {
+            if ( comment->isVisible () )
+                prefs.set ( "commentHeight", comment->height () );
+        }
+    );
+    connect (
+        sidebar,
+        &QSplitter::splitterMoved,
+        this,
+        [ this ]
+        {
+            if ( image->isVisible () )
+                prefs.set ( "previewHeight", image->height () );
+        }
+    );
     split->addWidget ( main );
     split->setStretchFactor ( 0, 0 );
     split->setStretchFactor ( 1, 1 );
@@ -512,14 +686,15 @@ Navigator::Navigator ( Options& settings )
     icons->setUniformItemSizes ( true );
     icons->setWrapping ( true );
     icons->setWordWrap ( true );
-    table->setIconSize ( { 16, 16 } );
+    table->setIconSize ( { 18, 18 } );
     table->setWordWrap ( false );
+    table->setAlternatingRowColors ( true );
     table->setTabKeyNavigation ( false );
     table->setSelectionBehavior ( QAbstractItemView::SelectRows );
     table->verticalHeader ()->hide ();
-    table->verticalHeader ()->setMinimumSectionSize ( 18 );
-    table->verticalHeader ()->setDefaultSectionSize ( 19 );
-    icons->setStyleSheet ( "QListView{border:none;}" );
+    table->verticalHeader ()->setMinimumSectionSize ( 24 );
+    table->verticalHeader ()->setDefaultSectionSize ( 28 );
+    icons->setStyleSheet ( "QListView{border:none;border-radius:0;padding:6px;}" );
     for ( auto* v : { static_cast<QAbstractItemView*> ( table ), static_cast<QAbstractItemView*> ( icons ) } )
     {
         v->setModel ( listing );
@@ -579,7 +754,23 @@ Navigator::Navigator ( Options& settings )
         }
     );
     table->setSortingEnabled ( true );
-    table->sortByColumn ( 0, Qt::AscendingOrder );
+    table->sortByColumn (
+        std::clamp ( prefs.number ( "sortColumn" ), 0, header->count () - 1 ),
+        prefs.enabled ( "sortDescending" ) ? Qt::DescendingOrder : Qt::AscendingOrder
+    );
+    connect (
+        header,
+        &QHeaderView::sortIndicatorChanged,
+        this,
+        [ this ] ( int col, Qt::SortOrder order )
+        {
+            if ( col >= 0 )
+            {
+                prefs.set ( "sortColumn", col );
+                prefs.set ( "sortDescending", order == Qt::DescendingOrder );
+            }
+        }
+    );
     connect (
         header,
         &QHeaderView::sectionResized,
@@ -648,16 +839,12 @@ Navigator::Navigator ( Options& settings )
                 if ( row < 0 && prefs.enabled ( "imagePreview", true ) && selection ().value ( 0 ) == pending
                      && !result.isNull () )
                 {
-                    image->setPixmap (
-                        QPixmap::fromImage ( result.scaled (
-                            std::max ( 90, sidebar->width () - 6 ),
-                            std::max ( 100, sidebar->height () / 2 ),
-                            Qt::KeepAspectRatio,
-                            Qt::SmoothTransformation
-                        ) )
-                    );
+                    const auto height = std::clamp ( prefs.number ( "previewHeight", 100 ), 32, 4096 );
+                    static_cast<PreviewLabel*> ( image )->display ( std::move ( result ) );
                     image->show ();
-                    sidebar->setSizes ( { sidebar->height () * 2 / 3, sidebar->height () / 3 } );
+                    sidebar->setSizes (
+                        { std::max ( 32, sidebar->height () - sidebar->handleWidth () - height ), height }
+                    );
                 }
                 else if ( row >= 0 && listing->entry ( row ) && listing->entry ( row )->path == pending )
                 {
@@ -681,7 +868,7 @@ void Navigator::applyColumns ( bool reset )
     if ( reset )
         prefs.set ( "columnOrder", QVariantList{} );
     const auto    order = prefs.get ( "columnOrder" ).toList ();
-    constexpr int widths[]{ 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270 };
+    constexpr int widths[]{ 300, 100, 100, 118, 151, 110, 100, 98, 60, 150, 270, 100, 100 };
     for ( int i = 0; i < header->count (); ++i )
     {
         bool      ok      = false;
@@ -707,34 +894,56 @@ void Navigator::applyColumns ( bool reset )
 void Navigator::applyOptions ()
 {
     sidebar->setVisible ( prefs.enabled ( "tree", true ) );
+    comment->applyOptions ( prefs );
     comment->setVisible ( prefs.enabled ( "comment" ) );
+    const auto& c = colors ();
+    tree->setStyleSheet ( QString (
+        "QTreeWidget{border:none;border-radius:0;background:%1;padding:4px 4px;}"
+        "QTreeWidget::item{height:26px;padding:0 6px;border-radius:5px;margin:1px 0;}"
+        "QTreeWidget::item:hover:!selected{background:%2;}"
+        "QTreeWidget::item:selected{background:%3;color:%4;}"
+        "QTreeWidget::item:selected:!active{background:%2;color:%4;}"
+        "QTreeWidget::branch:selected{background:transparent;}"
+    )
+            .arg ( c.field.name (), c.hover.name (), c.selected.name (), c.text.name () ) );
     table->setShowGrid ( prefs.enabled ( "grid" ) );
-    table->setStyleSheet (
-        "QTableView{border:none;border-radius:0;gridline-color:" + colors ().line.name ()
-        + ";}"
-          "QHeaderView{border:0;border-radius:0;}QHeaderView::section{padding:1px 4px 0px;border-color:"
-        + colors ().field.name ()
-        + ";}QTableView::item{padding:0px 5px 0px 1px;}"
-          "QScrollBar:horizontal{height:16px;margin:0 17px;}"
-          "QScrollBar::handle:horizontal{margin:6px 0;}"
-          "QScrollBar::handle:horizontal:hover{margin:5px 0;}"
-    );
+    table->setStyleSheet ( QString (
+        "QTableView{border:none;border-radius:0;background:%1;alternate-background-color:%2;gridline-color:%3;}"
+        "QHeaderView{border:0;border-radius:0;background:%4;}"
+        "QHeaderView::section{background:%4;border:0;border-bottom:1px solid %3;}"
+        "QTableView::item{padding:0px 8px 0px 4px;border:none;}"
+        "QTableView::item:hover:!selected{background:%5;}"
+        "QTableView::item:selected{background:%6;color:%7;}"
+        "QTableView::item:selected:!active{background:%5;color:%7;}"
+    )
+            .arg (
+                c.field.name (),
+                c.dark ? "#1E2128" : "#F7F9FC",
+                c.line.name (),
+                c.raised.name (),
+                c.hover.name (),
+                c.selected.name (),
+                c.text.name ()
+            ) );
     table->setSelectionBehavior (
         prefs.enabled ( "fullRow", true ) ? QAbstractItemView::SelectRows : QAbstractItemView::SelectItems
     );
     applyColumns ();
-    QFont listFont = font (), treeFont = font ();
+    QFont listFont = font (), treeFont = font (), commentFont = font ();
     if ( prefs.enabled ( "fontCustom" ) )
         listFont.fromString ( prefs.get ( "fileFont" ).toString () );
     if ( prefs.enabled ( "treeFontCustom" ) )
         treeFont.fromString ( prefs.get ( "treeFont" ).toString () );
+    if ( prefs.enabled ( "commentFontCustom" ) )
+        commentFont.fromString ( prefs.get ( "commentFont" ).toString () );
+    comment->focusProxy ()->setFont ( commentFont );
     table->setFont ( listFont );
     icons->setFont ( listFont );
     tree->setFont ( treeFont );
     table->horizontalHeader ()->setFixedHeight (
-        std::max ( 20, table->horizontalHeader ()->fontMetrics ().height () + 3 )
+        std::max ( 30, table->horizontalHeader ()->fontMetrics ().height () + 10 )
     );
-    table->verticalHeader ()->setDefaultSectionSize ( std::max ( 19, QFontMetrics ( listFont ).height () + 2 ) );
+    table->verticalHeader ()->setDefaultSectionSize ( std::max ( 28, QFontMetrics ( listFont ).height () + 10 ) );
     if ( !prefs.enabled ( "imagePreview", true ) )
         image->hide ();
     listing->applyOptions ( dir, prefs );
@@ -768,6 +977,8 @@ void Navigator::display ( const Archive* archive, QString folder )
     ++previewGeneration;
     a = archive;
     dir.clear ();
+    folderHistory.clear ();
+    folderIndex = -1;
     comment->setPlainText ( a ? a->comment : QString{} );
     image->hide ();
     expandTree ();
@@ -826,6 +1037,12 @@ void Navigator::changeDirectory ( QString path )
         return;
     while ( !path.isEmpty () && !items.contains ( path ) )
         path = path.section ( '/', 0, -2 );
+    if ( folderIndex < 0 || folderHistory.at ( folderIndex ) != path )
+    {
+        // A fresh navigation after Back replaces the forward branch.
+        folderHistory.resize ( ++folderIndex );
+        folderHistory.append ( path );
+    }
     dir = std::move ( path );
     ++previewGeneration;
     image->hide ();
@@ -846,7 +1063,25 @@ void Navigator::changeDirectory ( QString path )
     }
     thumbRow = 0;
     QTimer::singleShot ( 1, this, &Navigator::nextThumb );
+    emit directoryChanged ( dir );
     emit selectionUpdated ();
+}
+void Navigator::setFilter ( const QString& text )
+{
+    listing->setFilter ( text );
+    emit selectionUpdated ();
+}
+void Navigator::focusView ()
+{
+    view ()->setFocus ();
+}
+void Navigator::moveInHistory ( int delta )
+{
+    const auto next = folderIndex + delta;
+    if ( next < 0 || next >= folderHistory.size () )
+        return;
+    folderIndex = next;
+    changeDirectory ( folderHistory.at ( next ) );
 }
 void Navigator::selectPath ( const QString& path )
 {
@@ -913,6 +1148,25 @@ QAbstractItemView* Navigator::view () const
     return pages->currentWidget () == table ? static_cast<QAbstractItemView*> ( table )
                                             : static_cast<QAbstractItemView*> ( icons );
 }
+void Navigator::stepView ( int delta )
+{
+    const int mode = view () == table ? 0 : largeIcons ? 3 : icons->viewMode () == QListView::ListMode ? 1 : 2;
+    const int size = qBound ( 64, prefs.number ( "previewSize", 128 ), 256 );
+    if ( mode == 3 && ( delta > 0 || size > 64 ) )
+    {
+        const int next = qBound ( 64, size + delta * 16, 256 );
+        if ( size != next )
+        {
+            prefs.set ( "previewSize", next );
+            setView ( 3 );
+        }
+    }
+    else if ( mode + delta >= 0 )
+    {
+        prefs.set ( "view", mode + delta );
+        setView ( mode + delta );
+    }
+}
 void Navigator::setView ( int type )
 {
     largeIcons = type == 3;
@@ -925,8 +1179,13 @@ void Navigator::setView ( int type )
         icons->setMovement ( QListView::Static );
         icons->setWrapping ( true );
         icons->setDragDropMode ( QAbstractItemView::DragOnly );
-        icons->setIconSize ( type == 1 ? QSize ( 16, 16 ) : largeIcons ? QSize ( 98, 80 ) : QSize ( 40, 40 ) );
-        icons->setGridSize ( type == 1 ? QSize ( 200, 23 ) : largeIcons ? QSize ( 136, 120 ) : QSize ( 100, 81 ) );
+        const int size = qBound ( 64, prefs.number ( "previewSize", 128 ), 256 );
+        icons->setIconSize ( type == 1 ? QSize ( 16, 16 ) : largeIcons ? QSize ( size, size ) : QSize ( 40, 40 ) );
+        icons->setGridSize (
+            type == 1    ? QSize ( 200, 23 )
+            : largeIcons ? QSize ( size + 38, size + 40 )
+                         : QSize ( 100, 81 )
+        );
         pages->setCurrentWidget ( icons );
     }
     setFocusProxy ( view () );
@@ -1083,100 +1342,6 @@ void Navigator::startImage ( const Entry& e, int row )
 
 namespace
 {
-void toolArt ( QPainter& p, Glyph g, QColor color )
-{
-    p.setRenderHint ( QPainter::Antialiasing );
-    p.setBrush ( Qt::NoBrush );
-    p.setPen ( QPen ( color, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
-    auto line = [ & ] ( qreal x, qreal y, qreal a, qreal b )
-    {
-        p.drawLine ( QPointF ( x, y ), QPointF ( a, b ) );
-    };
-    auto round = [ & ] ( qreal x, qreal y, qreal w, qreal h, qreal r )
-    {
-        p.drawRoundedRect ( QRectF ( x, y, w, h ), r, r );
-    };
-    auto points = [ & ] ( QPolygonF poly )
-    {
-        p.drawPolyline ( poly );
-    };
-    switch ( g )
-    {
-    case Glyph::Open:
-        round ( 2, 2, 17, 20, 2 );
-        points ( { { 20, 5 }, { 22, 6 }, { 22, 18 }, { 20, 19 } } );
-        line ( 7, 12, 14, 12 );
-        points ( { { 11, 9 }, { 14, 12 }, { 11, 15 } } );
-        break;
-    case Glyph::Extract:
-        points (
-            { { 6, 2 },
-                { 4, 2 },
-                { 2, 4 },
-                { 2, 20 },
-                { 4, 22 },
-                { 20, 22 },
-                { 22, 20 },
-                { 22, 4 },
-                { 20, 2 },
-                { 18, 2 } }
-        );
-        line ( 8, 3, 9, 5 );
-        line ( 16, 3, 15, 5 );
-        line ( 10, 7, 11, 9 );
-        line ( 14, 7, 13, 9 );
-        round ( 10, 11, 4, 7, 1 );
-        line ( 11, 14, 13, 14 );
-        break;
-    case Glyph::New:
-        round ( 2, 2, 20, 20, 3 );
-        round ( 10.5, 5, 3, 6, 1 );
-        for ( int i = 0; i < 4; ++i )
-            line ( 10.5 + ( i % 2 ) * 2, 13 + i * 2, 11.5 + ( i % 2 ) * 2, 13 + i * 2 );
-        break;
-    case Glyph::Add:
-    case Glyph::Delete:
-        points ( { { 5, 2 }, { 14, 2 }, { 21, 9 }, { 21, 20 }, { 19, 22 }, { 5, 22 }, { 3, 20 }, { 3, 4 }, { 5, 2 } } );
-        points ( { { 14, 3 }, { 14, 9 }, { 20, 9 } } );
-        line ( 9, 15, 15, 15 );
-        if ( g == Glyph::Add )
-            line ( 12, 12, 12, 18 );
-        break;
-    case Glyph::Test:
-        for ( int i = 0; i < 3; ++i )
-            line ( 10, 5 + 7 * i, 22, 5 + 7 * i );
-        points ( { { 2, 4 }, { 4, 6 }, { 7, 2 } } );
-        points ( { { 2, 11 }, { 4, 13 }, { 7, 9 } } );
-        line ( 2, 17, 6, 21 );
-        line ( 2, 21, 6, 17 );
-        break;
-    case Glyph::View:
-        round ( 2, 4, 20, 16, 3 );
-        line ( 9, 5, 9, 19 );
-        line ( 3, 10, 21, 10 );
-        line ( 3, 15, 21, 15 );
-        break;
-    case Glyph::Codepage:
-        p.drawEllipse ( QPointF ( 12, 12 ), 9.5, 9.5 );
-        p.drawEllipse ( QPointF ( 12, 12 ), 4, 9.5 );
-        line ( 4, 9, 20, 9 );
-        line ( 4, 15, 20, 15 );
-        break;
-    case Glyph::Scan:
-        points (
-            { { 12, 1 }, { 22, 5 }, { 21, 15 }, { 18, 20 }, { 12, 23 }, { 6, 20 }, { 3, 15 }, { 2, 5 }, { 12, 1 } }
-        );
-        points ( { { 8, 12 }, { 11, 15 }, { 16, 9 } } );
-        break;
-    case Glyph::Star:
-        points ( { { 2, 10 }, { 12, 2 }, { 22, 10 }, { 22, 22 }, { 2, 22 }, { 2, 10 } } );
-        points ( { { 9, 21 }, { 9, 13 }, { 15, 13 }, { 15, 21 } } );
-        break;
-    default:
-        az::icon ( g, 26, color ).paint ( &p, -1, -1, 26, 26 );
-        break;
-    }
-}
 class Command final : public QAbstractButton
 {
     Glyph g;
@@ -1187,6 +1352,7 @@ public:
         , g ( glyph )
     {
         setFocusPolicy ( Qt::NoFocus );
+        setCursor ( Qt::PointingHandCursor );
         setText ( text );
         setAccessibleName ( text );
         if ( action )
@@ -1224,7 +1390,7 @@ public:
                 this,
                 [ this, menu ]
                 {
-                    menu->popup ( mapToGlobal ( QPoint ( 0, height () ) ) );
+                    menu->popup ( mapToGlobal ( QPoint ( 0, height () + 2 ) ) );
                 }
             );
         }
@@ -1232,31 +1398,398 @@ public:
     void paintEvent ( QPaintEvent* ) override
     {
         QPainter p ( this );
-        p.setRenderHint ( QPainter::Antialiasing );
-        if ( underMouse () && isEnabled () )
+        p.setRenderHint ( QPainter::Antialiasing, true );
+        const bool enabled = isEnabled ();
+        if ( underMouse () && enabled )
         {
-            p.setPen ( Qt::NoPen );
-            p.setBrush ( QColor ( 135, 151, 175, isDown () ? 60 : 35 ) );
-            p.drawRoundedRect ( QRectF ( rect () ).adjusted ( 1, 1, -1, -1 ), 5, 5 );
+            p.setPen ( QPen ( colors ().line, 0.8 ) );
+            p.setBrush ( isDown () ? colors ().pressed : colors ().hover );
+            p.drawRoundedRect ( QRectF ( rect () ).adjusted ( 1.0, 2.0, -1.0, -2.0 ), 6.0, 6.0 );
         }
         const bool showText = height () > 50 && g != Glyph::Down;
-        const auto color    = isEnabled () ? colors ().text : colors ().subdued;
-        p.setPen ( color );
-        if ( showText )
-            p.drawText ( QRect ( 0, height () - 31, width (), 22 ), Qt::AlignCenter, text () );
+        const auto textCol  = enabled ? colors ().text : colors ().subdued;
         if ( g == Glyph::Down )
         {
-            az::icon ( Glyph::Down, 11, color )
-                .paint ( &p, ( width () - 11 ) / 2, ( height () - 11 ) / 2 - ( height () > 50 ? 8 : 0 ), 11, 11 );
+            az::icon ( Glyph::Down, 12, enabled ? colors ().subdued : colors ().line )
+                .paint ( &p, ( width () - 12 ) / 2, ( height () - 12 ) / 2 - ( height () > 50 ? 7 : 0 ), 12, 12 );
             return;
         }
-        const int size = g == Glyph::Star ? 17 : showText ? 26 : 21;
-        p.translate ( ( width () - size ) / 2., showText ? 11. : ( height () - size ) / 2. );
-        p.scale ( size / 24., size / 24. );
-        toolArt ( p, g, color );
+        if ( showText )
+        {
+            QFont f = font ();
+            f.setPointSizeF ( 8.5 );
+            f.setWeight ( QFont::Medium );
+            p.setFont ( f );
+            p.setPen ( textCol );
+            p.drawText ( QRect ( 0, height () - 27, width (), 20 ), Qt::AlignCenter, text () );
+        }
+        const int size = g == Glyph::Star ? 18 : showText ? 28 : 22;
+        const int ix   = ( width () - size ) / 2;
+        const int iy   = showText ? 11 : ( height () - size ) / 2;
+        QIcon     ic   = az::icon ( g, size );
+        ic.paint ( &p, ix, iy, size, size, Qt::AlignCenter, enabled ? QIcon::Normal : QIcon::Disabled );
     }
 };
 } // namespace
+
+AddressBar::AddressBar ( QWidget* parent )
+    : QWidget ( parent )
+{
+    setObjectName ( "addressBar" );
+    setFixedHeight ( 40 );
+    auto* root = new QHBoxLayout ( this );
+    root->setContentsMargins ( 8, 5, 8, 5 );
+    root->setSpacing ( 6 );
+
+    auto makeNav = [ this ] ( const QString& name, Glyph g, const QString& tip )
+    {
+        auto* btn = new QToolButton;
+        btn->setObjectName ( name );
+        btn->setIconSize ( { 15, 15 } );
+        btn->setFixedSize ( 28, 28 );
+        btn->setToolTip ( tip );
+        btn->setAccessibleName ( tip );
+        btn->setCursor ( Qt::PointingHandCursor );
+        btn->setFocusPolicy ( Qt::NoFocus );
+        btn->setProperty ( "glyph", int ( g ) );
+        return btn;
+    };
+    backBtn    = makeNav ( "navBack", Glyph::Back, "后退 (Alt+←)" );
+    forwardBtn = makeNav ( "navForward", Glyph::Next, "前进 (Alt+→)" );
+    upBtn      = makeNav ( "navUp", Glyph::Up, "上一级 (Backspace)" );
+    connect ( backBtn, &QToolButton::clicked, this, &AddressBar::backRequested );
+    connect ( forwardBtn, &QToolButton::clicked, this, &AddressBar::forwardRequested );
+    connect ( upBtn, &QToolButton::clicked, this, &AddressBar::upRequested );
+    root->addWidget ( backBtn );
+    root->addWidget ( forwardBtn );
+    root->addWidget ( upBtn );
+
+    // Breadcrumb / editable address box
+    addressBox = new QFrame;
+    addressBox->setObjectName ( "addressBox" );
+    addressBox->setCursor ( Qt::IBeamCursor );
+    addressBox->installEventFilter ( this );
+    auto* boxLayout = new QHBoxLayout ( addressBox );
+    boxLayout->setContentsMargins ( 6, 2, 6, 2 );
+    boxLayout->setSpacing ( 4 );
+
+    formatBadge = new QLabel;
+    formatBadge->setObjectName ( "archiveTypeBadge" );
+    QFont bf = formatBadge->font ();
+    bf.setPointSizeF ( 7.6 );
+    bf.setWeight ( QFont::Bold );
+    formatBadge->setFont ( bf );
+    formatBadge->setAlignment ( Qt::AlignCenter );
+    boxLayout->addWidget ( formatBadge );
+
+    crumbHost = new QWidget;
+    crumbHost->setObjectName ( "addressCrumbs" );
+    crumbHost->installEventFilter ( this );
+    crumbLayout = new QHBoxLayout ( crumbHost );
+    crumbLayout->setContentsMargins ( 2, 0, 2, 0 );
+    crumbLayout->setSpacing ( 2 );
+    boxLayout->addWidget ( crumbHost, 1 );
+
+    pathEdit = new QLineEdit;
+    pathEdit->setObjectName ( "addressInput" );
+    pathEdit->setPlaceholderText ( "输入压缩包内路径，按 Enter 跳转" );
+    pathEdit->setFrame ( false );
+    pathEdit->hide ();
+    pathEdit->installEventFilter ( this );
+    boxLayout->addWidget ( pathEdit, 1 );
+    connect (
+        pathEdit,
+        &QLineEdit::returnPressed,
+        this,
+        [ this ]
+        {
+            QString target = QDir::fromNativeSeparators ( pathEdit->text ().trimmed () );
+            while ( target.startsWith ( '/' ) )
+                target.remove ( 0, 1 );
+            while ( target.endsWith ( '/' ) )
+                target.chop ( 1 );
+            setEditing ( false );
+            emit pathRequested ( target );
+        }
+    );
+    connect (
+        pathEdit,
+        &QLineEdit::editingFinished,
+        this,
+        [ this ]
+        {
+            if ( editing && !pathEdit->hasFocus () )
+                setEditing ( false );
+        }
+    );
+    root->addWidget ( addressBox, 1 );
+
+    // Compact quick filter box
+    filterEdit = new QLineEdit;
+    filterEdit->setObjectName ( "quickFilter" );
+    filterEdit->setPlaceholderText ( "筛选当前目录..." );
+    filterEdit->setClearButtonEnabled ( true );
+    filterEdit->setFixedWidth ( 196 );
+    filterEdit->setFixedHeight ( 28 );
+    filterEdit->addAction ( icon ( Glyph::Find, 14, colors ().subdued ), QLineEdit::LeadingPosition );
+    filterEdit->installEventFilter ( this );
+    connect ( filterEdit, &QLineEdit::textChanged, this, &AddressBar::filterChanged );
+    root->addWidget ( filterEdit );
+
+    applyTheme ();
+}
+
+void AddressBar::setEditing ( bool on )
+{
+    editing = on;
+    crumbHost->setVisible ( !on );
+    pathEdit->setVisible ( on );
+    if ( on )
+    {
+        pathEdit->setText ( QDir::toNativeSeparators ( currentDir ) );
+        pathEdit->setFocus ();
+        pathEdit->selectAll ();
+    }
+    applyTheme ();
+}
+
+void AddressBar::focusPathEdit ()
+{
+    setEditing ( true );
+}
+
+void AddressBar::focusFilter ()
+{
+    if ( filterEdit->isVisible () )
+    {
+        filterEdit->setFocus ();
+        filterEdit->selectAll ();
+    }
+}
+
+void AddressBar::clearFilter ()
+{
+    if ( filterEdit && !filterEdit->text ().isEmpty () )
+        filterEdit->clear ();
+}
+
+void AddressBar::updateState (
+    const QString& name,
+    const QString& format,
+    const QString& directory,
+    bool           canBack,
+    bool           canForward,
+    bool           canUp
+)
+{
+    archiveName   = name;
+    archiveFormat = format.toUpper ();
+    currentDir    = directory;
+    backBtn->setEnabled ( canBack );
+    forwardBtn->setEnabled ( canForward );
+    upBtn->setEnabled ( canUp );
+    formatBadge->setText ( archiveFormat.isEmpty () ? QStringLiteral ( "ARC" ) : archiveFormat );
+    formatBadge->setVisible ( !archiveName.isEmpty () );
+    if ( !editing )
+        rebuildCrumbs ();
+    else
+        pathEdit->setText ( QDir::toNativeSeparators ( currentDir ) );
+    applyTheme ();
+}
+
+void AddressBar::rebuildCrumbs ()
+{
+    while ( auto* item = crumbLayout->takeAt ( 0 ) )
+    {
+        if ( auto* w = item->widget () )
+            w->deleteLater ();
+        delete item;
+    }
+    if ( archiveName.isEmpty () )
+    {
+        crumbLayout->addStretch ( 1 );
+        return;
+    }
+    const auto& c      = colors ();
+    auto        addSeg = [ this, &c ] ( const QString& label, const QString& target, bool current )
+    {
+        auto* btn = new QToolButton;
+        btn->setText ( label );
+        btn->setCursor ( Qt::PointingHandCursor );
+        btn->setFocusPolicy ( Qt::NoFocus );
+        btn->setAutoRaise ( true );
+        btn->setStyleSheet ( QString (
+            "QToolButton{border:0;border-radius:4px;padding:2px 6px;color:%1;font-weight:%2;background:transparent;}"
+            "QToolButton:hover{background:%3;color:%4;}"
+        )
+                .arg (
+                    current ? c.text.name () : c.subdued.name (),
+                    current ? "600" : "400",
+                    c.hover.name (),
+                    c.text.name ()
+                ) );
+        connect (
+            btn,
+            &QToolButton::clicked,
+            this,
+            [ this, target ]
+            {
+                emit pathRequested ( target );
+            }
+        );
+        crumbLayout->addWidget ( btn );
+    };
+    auto addSep = [ this, &c ]
+    {
+        auto* sep = new QLabel ( "›" );
+        sep->setStyleSheet ( QString ( "color:%1;padding:0 1px;" ).arg ( c.subdued.name () ) );
+        crumbLayout->addWidget ( sep );
+    };
+
+    const QStringList parts = currentDir.split ( '/', Qt::SkipEmptyParts );
+    addSeg ( archiveName, QString{}, parts.isEmpty () );
+    QString accum;
+    for ( int i = 0; i < parts.size (); ++i )
+    {
+        addSep ();
+        accum = accum.isEmpty () ? parts.at ( i ) : accum + '/' + parts.at ( i );
+        addSeg ( parts.at ( i ), accum, i + 1 == parts.size () );
+    }
+    crumbLayout->addStretch ( 1 );
+}
+
+void AddressBar::applyTheme ()
+{
+    const auto& c = colors ();
+    for ( auto* btn : { backBtn, forwardBtn, upBtn } )
+    {
+        const auto g = static_cast<Glyph> ( btn->property ( "glyph" ).toInt () );
+        btn->setIcon ( icon ( g, 15, c.text ) );
+        btn->setStyleSheet ( QString (
+            "QToolButton{background:transparent;border:0;border-radius:6px;padding:0;}"
+            "QToolButton:hover{background:%1;}"
+            "QToolButton:pressed{background:%2;}"
+        )
+                .arg ( c.hover.name (), c.pressed.name () ) );
+    }
+    if ( addressBox )
+        addressBox->setStyleSheet (
+            QString ( "QFrame#addressBox{background:%1;border:1px solid %2;border-radius:6px;}" )
+                .arg ( c.field.name (), editing ? c.accent.name () : c.line.name () )
+        );
+    if ( formatBadge )
+    {
+        QColor badgeBg ( c.dark ? "#1E3A5F" : "#DBEAFE" );
+        QColor badgeFg ( c.dark ? "#60A5FA" : "#1D4ED8" );
+        if ( archiveFormat == "7Z" || archiveFormat == "XZ" )
+        {
+            badgeBg = QColor ( c.dark ? "#1F3B2F" : "#DCFCE7" );
+            badgeFg = QColor ( c.dark ? "#34D399" : "#047857" );
+        }
+        else if ( archiveFormat == "RAR" )
+        {
+            badgeBg = QColor ( c.dark ? "#3A264A" : "#F3E8FF" );
+            badgeFg = QColor ( c.dark ? "#C084FC" : "#7E22CE" );
+        }
+        else if ( archiveFormat.startsWith ( "TAR" ) || archiveFormat == "GZ" || archiveFormat == "BZ2" )
+        {
+            badgeBg = QColor ( c.dark ? "#3B2F1B" : "#FEF3C7" );
+            badgeFg = QColor ( c.dark ? "#FBBF24" : "#B45309" );
+        }
+        formatBadge->setStyleSheet (
+            QString ( "QLabel#archiveTypeBadge{background:%1;color:%2;border-radius:4px;padding:1px 6px;}" )
+                .arg ( badgeBg.name (), badgeFg.name () )
+        );
+    }
+    if ( pathEdit )
+        pathEdit->setStyleSheet ( "QLineEdit#addressInput{background:transparent;border:0;padding:1px 2px;}" );
+    if ( filterEdit )
+    {
+        filterEdit->setStyleSheet ( QString (
+            "QLineEdit#quickFilter{background:%1;border:1px solid %2;border-radius:6px;padding:2px 8px;}"
+            "QLineEdit#quickFilter:focus{border:1px solid %3;}"
+        )
+                .arg ( c.field.name (), c.line.name (), c.accent.name () ) );
+        const auto acts = filterEdit->actions ();
+        if ( !acts.isEmpty () )
+            acts.first ()->setIcon ( icon ( Glyph::Find, 14, c.subdued ) );
+    }
+    if ( !editing )
+        rebuildCrumbs ();
+    update ();
+}
+
+bool AddressBar::eventFilter ( QObject* obj, QEvent* event )
+{
+    if ( ( obj == addressBox || obj == crumbHost ) && event->type () == QEvent::MouseButtonPress && !editing )
+    {
+        auto* me = static_cast<QMouseEvent*> ( event );
+        if ( me->button () == Qt::LeftButton )
+        {
+            setEditing ( true );
+            return true;
+        }
+    }
+    if ( obj == pathEdit && event->type () == QEvent::ShortcutOverride )
+    {
+        auto* ke = static_cast<QKeyEvent*> ( event );
+        if ( ke->key () == Qt::Key_Escape )
+        {
+            ke->accept ();
+            return true;
+        }
+    }
+    if ( obj == pathEdit && event->type () == QEvent::KeyPress )
+    {
+        auto* ke = static_cast<QKeyEvent*> ( event );
+        if ( ke->key () == Qt::Key_Escape )
+        {
+            setEditing ( false );
+            emit escapeToView ();
+            return true;
+        }
+    }
+    if ( obj == filterEdit && event->type () == QEvent::ShortcutOverride )
+    {
+        auto* ke = static_cast<QKeyEvent*> ( event );
+        if ( ke->key () == Qt::Key_Escape )
+        {
+            ke->accept ();
+            return true;
+        }
+    }
+    if ( obj == filterEdit && event->type () == QEvent::KeyPress )
+    {
+        auto* ke = static_cast<QKeyEvent*> ( event );
+        if ( ke->key () == Qt::Key_Escape )
+        {
+            if ( !filterEdit->text ().isEmpty () )
+                filterEdit->clear ();
+            emit escapeToView ();
+            return true;
+        }
+    }
+    return QWidget::eventFilter ( obj, event );
+}
+
+void AddressBar::resizeEvent ( QResizeEvent* event )
+{
+    QWidget::resizeEvent ( event );
+    if ( filterEdit )
+    {
+        const bool show = width () >= 640;
+        filterEdit->setVisible ( show );
+        filterEdit->setFixedWidth ( width () < 780 ? 150 : 196 );
+    }
+}
+
+void AddressBar::paintEvent ( QPaintEvent* )
+{
+    QPainter p ( this );
+    p.fillRect ( rect (), colors ().raised );
+    p.setPen ( colors ().line );
+    p.drawLine ( 0, height () - 1, width (), height () - 1 );
+}
 
 Toolbar::Toolbar ( QWidget* parent )
     : QWidget ( parent )
@@ -1284,7 +1817,7 @@ void Toolbar::build (
         auto* cmd = new Command ( this, g, label, act, menu );
         cmd->setObjectName ( "tool-" + label );
         pieces.append ( cmd );
-        rects.append ( QRect ( x, 3, w, 70 ) );
+        rects.append ( QRect ( x, 3, w, 68 ) );
     };
     push ( 2, 64, Glyph::Open, "打开", open );
     push ( 66, 16, Glyph::Down, "最近的文件", nullptr, history );
@@ -1303,7 +1836,7 @@ void Toolbar::build (
 void Toolbar::setSize ( bool small )
 {
     compact = small;
-    setFixedHeight ( small ? 39 : 76 );
+    setFixedHeight ( small ? 40 : 74 );
     resizeEvent ( nullptr );
 }
 void Toolbar::showButtons ( const QStringList& hidden )
@@ -1322,14 +1855,12 @@ void Toolbar::showButtons ( const QStringList& hidden )
 void Toolbar::resizeEvent ( QResizeEvent* )
 {
     // Reserve the unscaled Home button before rounding shared edges.
-    const double scale = std::min ( compact ? .76 : 1., std::max ( 0, width () - 32 ) / 772. );
+    const double scale = std::min ( compact ? .76 : 1., std::max ( 0, width () - 34 ) / 772. );
     if ( pieces.isEmpty () )
         return;
-    // Retain the original inter-group spacing, packing hidden controls out
-    // so that a customized toolbar doesn't leave unclickable gaps.
     constexpr int group[]{ 0, 0, 0, 0, 1, 2, 2, 3, 3, 4, 4 };
     separators.clear ();
-    int last = -1, x = 2;
+    int last = -1, x = 4;
     for ( int i = 0; i < pieces.size () - 1; ++i )
     {
         if ( pieces.at ( i )->isHidden () )
@@ -1337,37 +1868,26 @@ void Toolbar::resizeEvent ( QResizeEvent* )
         const auto& r = rects.at ( i );
         if ( last >= 0 && group[ i ] != group[ last ] )
         {
-            const int gap = group[ last ] == 0 ? 20 : 26;
+            const int gap = group[ last ] == 0 ? 20 : 24;
             separators << qRound ( ( x + gap / 2 ) * scale );
             x += gap;
         }
         else if ( last >= 0 && group[ i ] != 0 )
-            x += 12;
+            x += 10;
         const int left = qRound ( scale * x ), right = qRound ( scale * ( x + r.width () ) );
-        pieces[ i ]->setGeometry ( left, compact ? 2 : r.y (), right - left, compact ? 35 : r.height () );
+        pieces[ i ]->setGeometry ( left, compact ? 3 : r.y (), right - left, compact ? 34 : r.height () );
         x += r.width ();
         last = i;
     }
-    pieces.last ()->setGeometry ( width () - 30, 2, 28, 28 );
+    pieces.last ()->setGeometry ( width () - 32, compact ? 6 : 6, 28, 28 );
 }
 void Toolbar::paintEvent ( QPaintEvent* )
 {
-    QPainter        p ( this );
-    QLinearGradient fill ( 0, 0, width (), height () );
-    if ( colors ().dark )
-    {
-        fill.setColorAt ( 0, QColor ( "#1c2028" ) );
-        fill.setColorAt ( .5, QColor ( "#1f222b" ) );
-        fill.setColorAt ( 1, QColor ( "#1c2029" ) );
-    }
-    else
-    {
-        fill.setColorAt ( 0, QColor ( "#f2f6ff" ) );
-        fill.setColorAt ( 1, QColor ( "#edf1fa" ) );
-    }
-    p.fillRect ( rect (), fill );
+    QPainter p ( this );
+    p.fillRect ( rect (), colors ().raised );
     p.setPen ( colors ().line );
     for ( int x : std::as_const ( separators ) )
-        p.drawLine ( x, compact ? 6 : 16, x, compact ? 32 : 47 );
+        p.drawLine ( x, compact ? 9 : 16, x, compact ? 31 : 54 );
+    p.drawLine ( 0, height () - 1, width (), height () - 1 );
 }
 } // namespace az

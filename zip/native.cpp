@@ -3,6 +3,7 @@
 #endif
 #include "archive.h"
 #include "zip_index.h"
+#include "zipx_names.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,10 +17,11 @@
 #include <thread>
 #include <vector>
 #include <zlib.h>
+// clang-format off
 #ifdef Q_OS_WIN
 #include <windows.h>
-#include <io.h>
 #endif
+// clang-format on
 
 namespace az::detail
 {
@@ -86,8 +88,15 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
     );
     if ( f == INVALID_HANDLE_VALUE )
         throw Error{ "无法创建文件。", path };
-    const auto mapping = CreateFileMappingW ( f, nullptr, PAGE_READWRITE, 0, DWORD ( item.size ), nullptr );
-    void*      out     = mapping ? MapViewOfFile ( mapping, FILE_MAP_WRITE, 0, 0, size_t ( item.size ) ) : nullptr;
+    const auto mapping = CreateFileMappingW (
+        f,
+        nullptr,
+        PAGE_READWRITE,
+        DWORD ( quint64 ( item.size ) >> 32 ),
+        DWORD ( quint64 ( item.size ) ),
+        nullptr
+    );
+    void* out = mapping ? MapViewOfFile ( mapping, FILE_MAP_WRITE, 0, 0, size_t ( item.size ) ) : nullptr;
     if ( !out )
     {
         if ( mapping )
@@ -136,7 +145,14 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
 // Entries larger than the decode budget stay local and use bounded buffers.
 // An empty output path requests verification only, with no temporary files.
 template <typename Report>
-void streamFile ( const QString& path, const QString& archive, const uchar* data, const Entry& item, Report report )
+void streamFile (
+    const QString&        path,
+    const QString&        archive,
+    const uchar*          data,
+    const Entry&          item,
+    [[maybe_unused]] bool preallocate,
+    Report                report
+)
 {
 #ifdef Q_OS_LINUX
     // Keep recently inflated bytes hot for both the kernel copy and the CRC
@@ -150,13 +166,8 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
     if ( !verify && !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
 #ifdef Q_OS_WIN
-    if ( !verify && item.size >= 64 * chunk )
-    {
-        FILE_ALLOCATION_INFO hint{};
-        hint.AllocationSize.QuadPart = item.size;
-        SetFileInformationByHandle ( reinterpret_cast<HANDLE> ( _get_osfhandle ( out.handle () ) ),
-                                     FileAllocationInfo, &hint, sizeof ( hint ) );
-    }
+    if ( !verify && preallocate )
+        reserveOutput ( out, item.size );
 #endif
     qint64  left  = item.size;
     quint32 crc   = 0;
@@ -250,6 +261,33 @@ void streamFile ( const QString& path, const QString& archive, const uchar* data
 
 } // namespace
 
+#ifdef Q_OS_WIN
+void reserveOutput ( QFile& file, qint64 bytes )
+{
+    if ( bytes < 64 * chunk )
+        return;
+    // Qt and the application can use distinct CRT descriptor tables. Open
+    // a short-lived handle on the newly created private staging file.
+    const auto name   = winName ( file.fileName () );
+    const auto handle = CreateFileW (
+        reinterpret_cast<LPCWSTR> ( name.utf16 () ),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+    );
+    if ( handle == INVALID_HANDLE_VALUE )
+        return;
+    // A hint that leaves EOF unchanged. Unsupported volumes can write normally.
+    FILE_ALLOCATION_INFO hint{};
+    hint.AllocationSize.QuadPart = bytes;
+    SetFileInformationByHandle ( handle, FileAllocationInfo, &hint, sizeof ( hint ) );
+    CloseHandle ( handle );
+}
+#endif
+
 void writeData ( const QString& path, const void* p, const Entry& item )
 {
 #ifdef Q_OS_WIN
@@ -267,8 +305,8 @@ void writeData ( const QString& path, const void* p, const Entry& item )
         throw Error{ "无法创建文件", path + "  (Win32 " + QString::number ( GetLastError () ) + ")" };
     DWORD bytes = 0;
     bool  ok    = !item.size || ( WriteFile ( f, p, DWORD ( item.size ), &bytes, nullptr ) && bytes == item.size );
-    ok = stamp ( f, item ) && ok;
-    ok = CloseHandle ( f ) && ok;
+    ok          = stamp ( f, item ) && ok;
+    ok          = CloseHandle ( f ) && ok;
     if ( !ok )
         throw Error{ "写入文件失败，请检查可用空间。", path };
 #else
@@ -287,6 +325,61 @@ void writeData ( const QString& path, const void* p, const Entry& item )
 #endif
 }
 
+// The 7-Zip library decodes comments itself. Its CLI also splits multiline
+// text. Read original bytes to handle both the same as the native reader.
+void readExternalZipComments ( Archive& a, const Engine& engine )
+{
+    Archive original;
+    original.path = a.path;
+    original.size = a.size;
+    ZipMap       map ( original );
+    az_directory d{};
+    if ( !map.data || az_directory_read ( map.data, size_t ( a.size ), &d ) != AZ_OK )
+        return;
+    const auto comment = qsizetype ( d.eocd + 22 );
+    if ( comment < a.size )
+        a.comment = ZipxNames::decodeComment (
+            QByteArrayView ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment ),
+            a.codepage
+        );
+    if ( d.count != quint64 ( a.entries.size () ) || d.end - d.begin > 256u * 1024 * 1024
+         || std::none_of (
+             a.entries.cbegin (),
+             a.entries.cend (),
+             [] ( const Entry& e )
+             {
+                 return !e.comment.isEmpty ();
+             }
+         ) )
+        return;
+    quint64 pos = d.begin;
+    for ( qsizetype i = 0; i < a.entries.size (); ++i )
+    {
+        if ( !( i % 256 ) && engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        az_record r{};
+        if ( az_central_read ( map.data, &d, pos, &r ) != AZ_OK )
+            return;
+        pos = r.next;
+        if ( !r.comment_len )
+            continue;
+        auto&     entry = a.entries[ i ];
+        const int cp    = ( r.flags & 0x800 ) ? 65001 : a.codepage;
+        auto      name  = ZipxNames::decodeComment (
+            QByteArrayView ( reinterpret_cast<const char*> ( r.name ), qsizetype ( r.name_len ) ),
+            cp
+        );
+        name.replace ( '\\', '/' );
+        if ( entry.folder && name.endsWith ( '/' ) )
+            name.chop ( 1 );
+        if ( name == QString ( entry.path ).replace ( '\\', '/' ) )
+            entry.comment = ZipxNames::decodeComment (
+                QByteArrayView ( reinterpret_cast<const char*> ( r.comment ), qsizetype ( r.comment_len ) ),
+                cp
+            );
+    }
+}
+
 bool readZip ( Archive& a, const Engine& engine )
 {
     ZipMap map ( a );
@@ -300,9 +393,14 @@ bool readZip ( Archive& a, const Engine& engine )
         throw Error{ "ZIP 中央目录损坏。" };
     // Archive comments belong to the end record, even if a later member
     // needs a different decoder (for example LZMA in a ZIPX file).
-    const auto comment = qsizetype ( d.eocd + 22 );
+    const auto comment       = qsizetype ( d.eocd + 22 );
+    const auto decodeComment = [] ( const uchar* data, qsizetype length, int cp = 0 )
+    {
+        const QByteArrayView bytes ( reinterpret_cast<const char*> ( data ), length );
+        return ZipxNames::decodeComment ( bytes, cp );
+    };
     if ( comment < a.size )
-        a.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( map.data + comment ), a.size - comment );
+        a.comment = decodeComment ( map.data + comment, a.size - comment );
     // Limit allocations before converting the on-disk count to a Qt index.
     // Apply the external listing budget to the central directory as well.
     if ( d.count > 1'000'000 || d.end - d.begin > 256u * 1024 * 1024 )
@@ -311,6 +409,7 @@ bool readZip ( Archive& a, const Engine& engine )
     ranges.reserve ( d.count );
     QList<Entry> items;
     items.reserve ( d.count );
+    bool macNames = false;
     // Bind the local zone once per archive. Resolving the system zone for
     // every DOS timestamp dominates indexing large directories.
     const auto zone    = QTimeZone::systemTimeZone ();
@@ -330,7 +429,10 @@ bool readZip ( Archive& a, const Engine& engine )
         ranges.emplace_back ( r.start, r.end );
         pos = r.next;
         QByteArrayView name ( reinterpret_cast<const char*> ( r.name ), qsizetype ( r.name_len ) );
-        if ( !( r.flags & 0x800 )
+        // Legacy Unix tools can omit bit 11 despite writing valid UTF-8.
+        // Never reinterpret DOS/Windows names or accept malformed UTF-8.
+        const bool mac = r.host == 7 || r.host == 19;
+        if ( !( r.flags & 0x800 ) && !( engine.zipUnixUtf8 && ( r.host == 3 || mac ) )
              && std::any_of (
                  name.cbegin (),
                  name.cend (),
@@ -343,24 +445,26 @@ bool readZip ( Archive& a, const Engine& engine )
         if ( !name.isValidUtf8 () )
             return false;
         Entry e;
-        e.path = QStringDecoder ( QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom )( name );
+        e.path = QStringDecoder ( QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom ) ( name );
         e.path.replace ( '\\', '/' );
+        macNames |= mac || e.path.startsWith ( QLatin1String ( "__MACOSX/" ) );
         e.folder = e.path.endsWith ( '/' ) || ( r.attributes & 16 ) || ( r.attributes >> 28 ) == 4;
         e.link   = ( r.attributes >> 28 ) == 10 || ( r.attributes & 0x400 );
         if ( e.folder && e.path.endsWith ( '/' ) )
             e.path.chop ( 1 );
         if ( e.folder && r.size != 0 )
             throw Error{ "目录条目含有文件数据。", e.path };
-        e.packed     = r.packed;
-        e.size       = r.size;
-        e.deflated   = r.method == 8;
-        e.method     = e.deflated ? QStringLiteral ( "Deflate" ) : QStringLiteral ( "Store" );
-        e.dataOffset = r.offset;
-        e.dataCrc    = r.crc;
+        e.packed      = r.packed;
+        e.size        = r.size;
+        e.deflated    = r.method == 8;
+        e.method      = e.deflated ? QStringLiteral ( "Deflate" ) : QStringLiteral ( "Store" );
+        e.dataOffset  = r.offset;
+        e.dataCrc     = r.crc;
+        e.zipMetadata = r.metadata;
         if ( !e.folder )
             e.crc = QString::asprintf ( "%08X", unsigned ( r.crc ) );
         if ( r.comment_len )
-            e.comment = QString::fromUtf8 ( reinterpret_cast<const char*> ( r.comment ), qsizetype ( r.comment_len ) );
+            e.comment = decodeComment ( r.comment, qsizetype ( r.comment_len ), ( r.flags & 0x800 ) ? 65001 : 0 );
         const quint32 dos = r.mtime_ms || !r.date ? 0 : ( quint32 ( r.date ) << 16 ) | r.time;
         if ( !items.isEmpty () && r.mtime_ms == lastUtc && dos == lastDos )
         {
@@ -408,6 +512,7 @@ bool readZip ( Archive& a, const Engine& engine )
     a.entries   = std::move ( items );
     a.format    = "zip";
     a.nativeZip = true;
+    a.macNames  = macNames;
     return true;
 }
 
@@ -447,9 +552,15 @@ QByteArray readMember ( const Archive& a, const Entry& e )
     return bytes;
 }
 
-void setComment ( const QString& path, const QString& text )
+void setComment ( const QString& path, const QString& text, bool utf8 )
 {
-    const auto bytes = text.toUtf8 ();
+    auto bytes = utf8 ? text.toUtf8 () : text.toLocal8Bit ();
+    // ZIP has no encoding flag for the archive comment. Never silently
+    // replace characters or create legacy bytes ambiguous with valid UTF-8.
+    if ( !utf8
+         && ( QString::fromLocal8Bit ( bytes ) != text
+              || ( bytes.isValidUtf8 () && QString::fromUtf8 ( bytes ) != text ) ) )
+        bytes = text.toUtf8 ();
     if ( bytes.size () > 65535 || bytes.contains ( "PK\x05\x06" ) )
         throw Error{ "注释过长或包含非法控制字符。" };
     QFile file ( path );
@@ -490,10 +601,9 @@ static void verifyIndex ( const Archive& a, const uchar* data, const Engine& eng
         if ( item.synthetic )
             continue;
         az_record r{};
-        if ( az_record_read ( data, &directory, pos, &r ) != AZ_OK
-             || item.dataOffset != r.offset || item.dataCrc != r.crc || item.deflated != ( r.method == 8 )
-             || ( item.folder ? r.size != 0
-                              : quint64 ( item.size ) != r.size || quint64 ( item.packed ) != r.packed ) )
+        if ( az_record_read ( data, &directory, pos, &r ) != AZ_OK || item.dataOffset != r.offset
+             || item.dataCrc != r.crc || item.deflated != ( r.method == 8 )
+             || ( item.folder ? r.size != 0 : quint64 ( item.size ) != r.size || quint64 ( item.packed ) != r.packed ) )
             throw Error{ "ZIP 文件头或目录已更改。", item.path };
         pos = r.next;
         if ( item.folder && ( r.method || r.crc ) )
@@ -544,6 +654,14 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                 memberLimit = only.size;
         }
     }
+    // Single-file verify can use libdeflate up to the configured memory budget
+    // instead of falling back to single-threaded zlib streaming above 64 MiB.
+    if ( verify && jobs == 1 && sizeof ( void* ) == 8 )
+    {
+        const auto& only = a.entries.at ( 0 );
+        if ( only.deflated && only.size > memberLimit && only.size <= memory )
+            memberLimit = only.size;
+    }
 #endif
 #endif
     auto needed = [ & ] ( int i )
@@ -573,13 +691,59 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
         if ( !parent.isEmpty () )
             folders.insert ( parent );
     }
-    for ( const auto& folder : std::as_const ( folders ) )
+    QList<QString> sortedFolders = folders.values ();
+    std::sort ( sortedFolders.begin (), sortedFolders.end () );
+#ifdef Q_OS_WIN
+    QSet<QString> madeDirs;
+    madeDirs.reserve ( sortedFolders.size () * 2 );
+    auto createFast = [ & ] ( const QString& rel )
+    {
+        if ( madeDirs.contains ( rel ) )
+            return;
+        const auto slash = rel.lastIndexOf ( '/' );
+        if ( slash > 0 )
+        {
+            const auto parent = rel.left ( slash );
+            if ( !madeDirs.contains ( parent ) )
+            {
+                if ( !QDir ().mkpath ( base + parent ) )
+                    throw Error{ "无法创建文件夹。", base + parent };
+                QString cur = parent;
+                while ( !cur.isEmpty () && !madeDirs.contains ( cur ) )
+                {
+                    madeDirs.insert ( cur );
+                    const auto s = cur.lastIndexOf ( '/' );
+                    cur          = s > 0 ? cur.left ( s ) : QString{};
+                }
+            }
+        }
+        const auto nativeDir = winName ( base + rel );
+        if ( !CreateDirectoryW ( reinterpret_cast<LPCWSTR> ( nativeDir.utf16 () ), nullptr ) )
+        {
+            const DWORD err = GetLastError ();
+            if ( err != ERROR_ALREADY_EXISTS )
+            {
+                if ( !QDir ().mkpath ( base + rel ) )
+                    throw Error{ "无法创建文件夹。", base + rel };
+            }
+        }
+        madeDirs.insert ( rel );
+    };
+    for ( const auto& folder : sortedFolders )
+    {
+        if ( engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        createFast ( folder );
+    }
+#else
+    for ( const auto& folder : sortedFolders )
     {
         if ( engine.cancelled && engine.cancelled () )
             throw Error{ "已取消", {}, Error::Cancelled };
         if ( !QDir ().mkpath ( base + folder ) )
             throw Error{ "无法创建文件夹。", base + folder };
     }
+#endif
     if ( files.isEmpty () )
     {
         if ( verify && engine.progress )
@@ -701,7 +865,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     std::mutex           lock;
     std::exception_ptr   failure;
     std::atomic<int>     previous{ -1 };
-    auto                 advance  = [ & ] ( quint64 add, const QString& name )
+    auto                 advance = [ & ] ( quint64 add, const QString& name )
     {
         if ( !engine.progress )
             return;
@@ -764,6 +928,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                         a.source (),
                         src,
                         e,
+                        engine.preallocate,
                         [ & ] ( qint64 n )
                         {
                             if ( failed.load ( std::memory_order_relaxed )
@@ -777,7 +942,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                 }
                 const void* data = src;
 #ifdef Q_OS_WIN
-                if ( !verify && e.deflated && e.size >= 64 * 1024 * 1024 )
+                if ( !verify && engine.preallocate && e.deflated && e.size >= 64 * 1024 * 1024 )
                 {
                     inflateMapped ( base + e.path, data, e, codec.get () );
                 }

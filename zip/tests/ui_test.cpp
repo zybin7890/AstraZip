@@ -1,4 +1,5 @@
 #include "dialogs.h"
+#include "jobs.h"
 #include "navigator.h"
 #include "window.h"
 #include "zipx_fixture.h"
@@ -10,9 +11,12 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QCryptographicHash>
 #include <QDateEdit>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileSystemModel>
@@ -28,22 +32,29 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScopeGuard>
+#include <QScrollArea>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QSettings>
+#include <QSpinBox>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QToolTip>
 #include <QTreeWidget>
+#include <QUuid>
 #include <QWindow>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -58,8 +69,26 @@ class InterfaceTest final : public QObject
     QString                 pictures, sample, fixture;
     QByteArray              original = "Test data for AstraZip.\n";
     std::unique_ptr<Window> window;
-    QString                 externalFile;
-    Q_INVOKABLE void        openFixture ( QUrl url )
+    QStringList             oldFiles;
+    static void             answer ( QMessageBox* box, bool allow )
+    {
+        QVERIFY ( box && box->defaultButton () );
+        QCOMPARE ( box->buttonRole ( box->defaultButton () ), QMessageBox::RejectRole );
+        if ( !allow )
+        {
+            box->defaultButton ()->click ();
+            return;
+        }
+        for ( auto* action : box->buttons () )
+            if ( box->buttonRole ( action ) == QMessageBox::AcceptRole )
+            {
+                action->click ();
+                return;
+            }
+        QFAIL ( "Missing affirmative button" );
+    }
+    QString          externalFile;
+    Q_INVOKABLE void openFixture ( QUrl url )
     {
         externalFile = url.toLocalFile ();
     }
@@ -166,7 +195,17 @@ private slots:
             QFontDatabase::addApplicationFont ( qEnvironmentVariable ( "WINDIR" ) + "/Fonts/msyh.ttc" );
 #endif
         installStyle ();
-        window = std::make_unique<Window> ( temp.filePath ( "prefs.ini" ) );
+        window = std::make_unique<Window> (
+            temp.filePath ( "prefs.ini" ),
+            QString{},
+            [ this ] ( const QString& file, bool permanent )
+            {
+                if ( permanent || !file.startsWith ( temp.path () + "/" ) || !file.endsWith ( ".old" ) )
+                    return false;
+                oldFiles.append ( file );
+                return true;
+            }
+        );
         window->show ();
         window->activateWindow ();
         QTRY_VERIFY ( window->isVisible () );
@@ -400,6 +439,48 @@ private slots:
         QVERIFY ( seen );
         QVERIFY ( window->findChild<QTableView*> ( "fileTable" )->showGrid () );
     }
+    void codecPreferences ()
+    {
+        const auto file = temp.filePath ( "codecs.ini" );
+        {
+            Options        prefs ( file );
+            SettingsDialog dialog ( window.get (), prefs, 0 );
+            auto*          value = dialog.findChild<QSpinBox*> ( "opt-maxDictionaryGiB" );
+            QVERIFY ( value );
+            QCOMPARE ( value->value (), 12 );
+            value->setValue ( 5 );
+            auto* skip = dialog.findChild<QCheckBox*> ( "opt-skipIncompressible" );
+            QVERIFY ( skip && skip->isChecked () );
+            skip->click ();
+            auto* combine = dialog.findChild<QCheckBox*> ( "opt-combineTar" );
+            auto* big     = dialog.findChild<QCheckBox*> ( "opt-combineLargeTar" );
+            QVERIFY ( combine && big && combine->isChecked () && big->isChecked () && big->isEnabled () );
+            big->click ();
+            combine->click ();
+            QVERIFY ( !big->isEnabled () );
+#ifdef Q_OS_WIN
+            for ( auto key : { "opt-tarUtf8", "opt-sharedSources", "opt-fastDrag" } )
+            {
+                auto* toggle = dialog.findChild<QCheckBox*> ( key );
+                QVERIFY ( toggle && toggle->isChecked () );
+                toggle->click ();
+            }
+#endif
+            dialog.findChild<QPushButton*> ( "settingsOk" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+        }
+        Options saved ( file );
+        Engine  configured;
+        configure ( configured, saved );
+        QCOMPARE ( configured.maxDictionaryGiB, 5 );
+        QCOMPARE ( configured.memoryMiB, 384 );
+        QVERIFY ( !configured.combineTar && !configured.combineLargeTar );
+        QVERIFY ( !saved.enabled ( "skipIncompressible", true ) );
+#ifdef Q_OS_WIN
+        QVERIFY ( !configured.sharedSources && !configured.tarUtf8 );
+        QVERIFY ( !saved.enabled ( "fastDrag", true ) );
+#endif
+    }
     void updatePreferences ()
     {
         auto* action = window->findChild<QAction*> ( "checkForUpdates" );
@@ -568,7 +649,7 @@ private slots:
         action ( "tree" )->trigger ();
         action ( "tree" )->trigger ();
         action ( "comment" )->trigger ();
-        QVERIFY ( window->findChild<QPlainTextEdit*> ( "archiveComment" )->isVisible () );
+        QVERIFY ( window->findChild<QTextEdit*> ( "archiveComment" )->isVisible () );
         action ( "comment" )->trigger ();
         QCOMPARE ( nav->selection (), QStringList{ member } );
         action ( "view3" )->trigger ();
@@ -993,6 +1074,12 @@ private slots:
             QCOMPARE ( action ( "saveAs" )->shortcut ().isEmpty (), enable );
             QCOMPARE ( action ( "view3" )->shortcut ().isEmpty (), !enable );
             QCOMPARE ( action ( "remove" )->shortcuts ().size (), enable ? 2 : 1 );
+            QCOMPARE ( action ( "deletePermanent" )->isVisible (), enable );
+            QCOMPARE ( action ( "deletePermanent" )->shortcut ().isEmpty (), !enable );
+#ifdef Q_OS_WIN
+            QCOMPARE ( action ( "adminWindow" )->isVisible (), enable );
+            QCOMPARE ( action ( "adminWindow" )->shortcut ().isEmpty (), !enable );
+#endif
         }
         QCOMPARE ( action ( "remove" )->shortcut (), QKeySequence ( "Del" ) );
         QVERIFY ( action ( "commentEdit" )->shortcuts ().contains ( QKeySequence ( "Ctrl+Shift+M" ) ) );
@@ -1062,6 +1149,123 @@ private slots:
         QTRY_VERIFY ( session.isActiveWindow () );
         QTest::keyClick ( &session, Qt::Key_F4, Qt::ControlModifier );
         QVERIFY ( session.current ().path.isEmpty () );
+    }
+    void bandizipNavigation ()
+    {
+        const auto ini = temp.filePath ( "folder-history.ini" );
+        Options    options ( ini );
+        options.set ( "bandizipShortcuts", true );
+        QVERIFY ( options.sync () );
+        Window session ( ini );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        Pack plan{ temp.filePath ( "folders.zip" ), { fixture } };
+        try
+        {
+            session.launch ( { "--browse", Engine ().create ( plan ) } );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        auto* nav   = session.findChild<Navigator*> ();
+        auto* icons = session.findChild<QListView*> ( "fileIcons" );
+        QVERIFY ( nav && icons );
+        nav->changeDirectory ( "项目" );
+        nav->changeDirectory ( "项目/资料" );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Left, Qt::AltModifier );
+        QCOMPARE ( nav->directory (), "项目" );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Right, Qt::AltModifier );
+        QCOMPARE ( nav->directory (), "项目/资料" );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Left, Qt::AltModifier );
+        nav->changeDirectory ( {} );
+        QTest::keyClick ( session.focusWidget (), Qt::Key_Right, Qt::AltModifier );
+        QVERIFY ( nav->directory ().isEmpty () );
+        const auto step = [ & ] ( Qt::Key key, int expected )
+        {
+            QTest::keyClick ( session.focusWidget (), key, Qt::ControlModifier | Qt::KeypadModifier );
+            const auto name = "act-view" + QString::number ( expected );
+            QVERIFY ( session.findChild<QAction*> ( name )->isChecked () );
+        };
+        for ( int mode : { 1, 2, 3 } )
+            step ( Qt::Key_Plus, mode );
+        QCOMPARE ( icons->iconSize (), QSize ( 128, 128 ) );
+        step ( Qt::Key_Plus, 3 );
+        QCOMPARE ( icons->iconSize (), QSize ( 144, 144 ) );
+        for ( int size = 128; size >= 64; size -= 16 )
+        {
+            step ( Qt::Key_Minus, 3 );
+            QCOMPARE ( icons->iconSize (), QSize ( size, size ) );
+        }
+        for ( int mode : { 2, 1, 0, 0 } )
+            step ( Qt::Key_Minus, mode );
+    }
+    void bandizipArchiveActions ()
+    {
+        const auto ini = temp.filePath ( "archive-actions.ini" );
+        Options    options ( ini );
+        options.set ( "bandizipShortcuts", true );
+        QVERIFY ( options.sync () );
+        QString removed;
+        Window  session (
+            ini,
+            {},
+            [ & ] ( const QString& name, bool discard )
+            {
+                if ( discard )
+                    removed = name;
+                return discard;
+            }
+        );
+        auto* permanent = session.findChild<QAction*> ( "act-deletePermanent" );
+        QVERIFY ( permanent && !permanent->isEnabled () );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        const auto path = temp.filePath ( "disposable.zip" );
+        QVERIFY ( QFile::copy ( sample, path ) );
+        session.launch ( { "--browse", path } );
+        QVERIFY ( permanent->isEnabled () );
+        auto press = [ & ] ( Qt::Key key, Qt::KeyboardModifiers modifiers, const QString& title, bool accept = false )
+        {
+            session.activateWindow ();
+            QTRY_VERIFY ( session.isActiveWindow () );
+            bool handled = false;
+            auto watch   = onModal (
+                [ & ]
+                {
+                    auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    QVERIFY ( box && box->defaultButton () );
+                    QCOMPARE ( box->windowTitle (), title );
+                    QCOMPARE ( box->buttonRole ( box->defaultButton () ), QMessageBox::RejectRole );
+                    if ( key == Qt::Key_Delete )
+                        QVERIFY ( box->text ().contains ( QDir::toNativeSeparators ( path ) ) );
+                    handled = true;
+                    if ( accept )
+                        for ( auto* button : box->buttons () )
+                            if ( box->buttonRole ( button ) == QMessageBox::AcceptRole )
+                            {
+                                button->click ();
+                                break;
+                            }
+                }
+            );
+            QTest::keyClick ( &session, key, modifiers );
+            QVERIFY ( handled );
+        };
+#ifdef Q_OS_WIN
+        press ( Qt::Key_N, Qt::ControlModifier | Qt::AltModifier, "新建管理员窗口" );
+#endif
+        press ( Qt::Key_Delete, Qt::ControlModifier, "删除压缩文件" );
+        press ( Qt::Key_Delete, Qt::ControlModifier | Qt::ShiftModifier, "永久删除压缩文件" );
+        QVERIFY ( QFileInfo::exists ( path ) );
+        QCOMPARE ( session.current ().path, path );
+        press ( Qt::Key_Delete, Qt::ControlModifier | Qt::ShiftModifier, "永久删除压缩文件", true );
+        QCOMPARE ( removed, path );
+        QVERIFY ( QFileInfo::exists ( path ) );
+        QVERIFY ( QFileInfo::exists ( sample ) );
+        QVERIFY ( session.current ().path.isEmpty () && !permanent->isEnabled () );
     }
     void keyboardAfterOpening ()
     {
@@ -1452,6 +1656,2158 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void formatProfiles ()
+    {
+        const auto ini = temp.filePath ( "profiles.ini" );
+        {
+            Options prefs ( ini );
+            prefs.set ( "threads", 6 );
+            prefs.set ( "bandizipShortcuts", true );
+            prefs.set ( "privateShortcut", "Alt+Shift+F12" );
+            prefs.set ( "nonDefaultColumn", 47 );
+            prefs.set ( "legacyPreset", "do-not-erase" );
+            SettingsDialog settings ( window.get (), prefs, 4 );
+            settings.show ();
+            auto* exclude  = settings.findChild<QCheckBox*> ( "opt-excludeFiles" );
+            auto* patterns = settings.findChild<QLineEdit*> ( "opt-excludedTypes" );
+            QVERIFY ( exclude && patterns && !exclude->isChecked () && !patterns->isEnabled () );
+            exclude->click ();
+            QVERIFY ( patterns->isEnabled () );
+            patterns->setText ( "*.tmp; *.bak" );
+            settings.findChild<QCheckBox*> ( "opt-forceZip64" )->click ();
+            shot ( &settings, "filter-settings" );
+            settings.findChild<QPushButton*> ( "settingsOk" )->click ();
+            QCOMPARE ( settings.result (), int ( QDialog::Accepted ) );
+        }
+        const QStringList formats{ "zip", "zipx", "7z" };
+        const QStringList methods{ "Deflate", "LZMA", "LZMA2" };
+        const auto        source  = temp.filePath ( "compressible.txt" );
+        const QByteArray  content = original.repeated ( 32768 );
+        QFile             input ( source );
+        QVERIFY ( input.open ( QIODevice::WriteOnly ) );
+        QCOMPARE ( input.write ( content ), content.size () );
+        input.close ();
+        for ( int pass = 0; pass < 3; ++pass )
+        {
+            Options    prefs ( ini );
+            PackDialog dialog ( window.get (), prefs, { fixture } );
+            dialog.show ();
+            auto* format = dialog.findChild<QComboBox*> ( "packFormat" );
+            auto* more   = dialog.findChild<QCheckBox*> ( "packMore" );
+            more->setChecked ( true );
+            for ( int i = 0; i < formats.size (); ++i )
+            {
+                format->setCurrentIndex ( format->findData ( formats.at ( i ) ) );
+                auto* advanced = dialog.findChild<QWidget*> ( "packAdvancedPane" );
+                QVERIFY ( advanced );
+                if ( !advanced->isVisible () )
+                    dialog.findChild<QPushButton*> ( "packAdvanced" )->click ();
+                QVERIFY ( advanced->isVisible () && advanced->window () == &dialog );
+                auto* method   = advanced->findChild<QComboBox*> ( "packMethod" );
+                auto* threads  = advanced->findChild<QComboBox*> ( "packThreads" );
+                auto* include  = advanced->findChild<QCheckBox*> ( "packUseComment" );
+                auto* remember = advanced->findChild<QCheckBox*> ( "packSaveComment" );
+                auto* comment  = advanced->findChild<QTextEdit*> ( "packComment" );
+                QVERIFY ( method && threads && include && remember && comment );
+                QCOMPARE ( method->currentData ().toString (), pass ? methods.at ( i ) : QString{} );
+                QCOMPARE ( threads->currentData ().toInt (), pass ? i + 1 : 6 );
+                QCOMPARE ( comment->isVisible (), i < 2 );
+                if ( !pass )
+                {
+                    method->setCurrentIndex ( method->findData ( methods.at ( i ) ) );
+                    threads->setCurrentIndex ( threads->findData ( i + 1 ) );
+                    if ( i == 0 )
+                    {
+                        QVERIFY ( !comment->isEnabled () && !include->isChecked () && !remember->isChecked () );
+                        include->click ();
+                        QVERIFY ( comment->isEnabled () && remember->isEnabled () );
+                        comment->setPlainText ( "示例注释" );
+                        remember->click ();
+                        shot ( &dialog, "zip-advanced" );
+                    }
+                }
+                else if ( i == 0 )
+                {
+                    QCOMPARE ( comment->toPlainText (), QString ( "示例注释" ) );
+                    QVERIFY ( include->isChecked () && remember->isChecked () );
+                }
+            }
+            const int profile = ( pass + 2 ) % 3;
+            format->setCurrentIndex ( format->findData ( formats.at ( profile ) ) );
+            dialog.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            auto plan = dialog.plans.constFirst ();
+            QCOMPARE ( plan.format, formats.at ( profile ) );
+            QCOMPARE ( plan.method, methods.at ( profile ) );
+            QCOMPARE ( plan.threads, profile + 1 );
+            QVERIFY ( plan.independentThreads );
+            QCOMPARE ( plan.forceZip64, profile == 0 );
+            QCOMPARE ( plan.comment, pass ? "示例注释" : "" );
+            QCOMPARE ( plan.excludedSuffixes, QStringList ( { ".tmp", ".bak" } ) );
+            plan.path   = temp.filePath ( "profile." + plan.format );
+            plan.inputs = { source };
+            try
+            {
+                Engine engine;
+                configure ( engine, prefs );
+                const auto path = engine.create ( plan );
+                Engine     independent;
+                independent.forceExternal = true;
+                const auto opened         = independent.open ( path );
+                const auto stored         = opened.entry ( "compressible.txt" ).method;
+                QVERIFY2 ( stored.startsWith ( plan.method, Qt::CaseInsensitive ), qPrintable ( stored ) );
+                QCOMPARE ( independent.preview ( opened, "compressible.txt" ), content );
+                if ( profile == 0 )
+                    QCOMPARE ( engine.open ( path ).comment, plan.comment );
+            }
+            catch ( const Error& err )
+            {
+                QFAIL ( qPrintable ( err.message + " " + err.detail ) );
+            }
+        }
+        QSettings saved ( ini, QSettings::IniFormat );
+        QCOMPARE ( saved.value ( "threads" ).toInt (), 6 );
+        QCOMPARE ( saved.value ( "bandizipShortcuts" ).toBool (), true );
+        QCOMPARE ( saved.value ( "privateShortcut" ).toString (), "Alt+Shift+F12" );
+        QCOMPARE ( saved.value ( "nonDefaultColumn" ).toInt (), 47 );
+        QCOMPARE ( saved.value ( "legacyPreset" ).toString (), "do-not-erase" );
+    }
+    void digestPreferences ()
+    {
+        const auto        ini     = temp.filePath ( "digest.ini" );
+        const auto        archive = Engine ().open ( sample );
+        QString           password;
+        const QStringList selected{ "项目/资料/示例.txt" };
+        for ( int pass = 0; pass < 2; ++pass )
+        {
+            Options prefs ( ini );
+            auto    prompt = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "memberDigestDialog" );
+                    QVERIFY ( d );
+                    auto* table = d->findChild<QTableView*> ( "memberDigests" );
+                    auto* upper = d->findChild<QCheckBox*> ( "digestUppercase" );
+                    auto* size  = d->findChild<QCheckBox*> ( "digestShowSize" );
+                    auto* md5   = d->findChild<QCheckBox*> ( "digest-MD5" );
+                    QVERIFY ( table && upper && size && md5 );
+                    QCOMPARE ( table->isColumnHidden ( 1 ), !pass );
+                    QCOMPARE ( table->isColumnHidden ( 5 ), bool ( pass ) );
+                    QCOMPARE ( upper->isChecked (), bool ( pass ) );
+                    if ( !pass )
+                    {
+                        size->click ();
+                        md5->click ();
+                        upper->click ();
+                    }
+                    const auto value = table->model ()->index ( 0, 4 ).data ().toString ();
+                    QCOMPARE ( value.size (), 64 );
+                    QCOMPARE ( value, value.toUpper () );
+                    if ( pass )
+                        shot ( d, "digest-options" );
+                }
+            );
+            showMemberDigests ( window.get (), prefs, archive, selected, password );
+        }
+        Options prefs ( ini );
+        auto    prompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "digestDialog" );
+                QVERIFY ( d );
+                auto* upper = d->findChild<QCheckBox*> ( "digestUppercase" );
+                auto* size  = d->findChild<QCheckBox*> ( "digestShowSize" );
+                QVERIFY ( upper->isChecked () && size->isChecked () );
+                const auto* hash    = d->findChild<QLineEdit*> ( "digest-SHA-256" );
+                const auto  current = hash->text ();
+                QCOMPARE ( current, current.toUpper () );
+                upper->click ();
+                size->click ();
+                QCOMPARE ( hash->text (), current.toLower () );
+                QVERIFY ( !d->findChild<QLabel*> ( "digestSizeLabel" )->isVisible () );
+            }
+        );
+        showDigest ( window.get (), prefs, fixture + "/资料/示例.txt" );
+        QVERIFY ( !prefs.enabled ( "digestUppercase" ) && !prefs.enabled ( "digestShowSize" ) );
+    }
+    void progressScope ()
+    {
+        Options prefs ( temp.filePath ( "progress.ini" ) );
+        for ( bool modal : { false, true } )
+        {
+            prefs.set ( "modalProgress", modal );
+            QSemaphore release;
+            bool       seen = false;
+            QTimer::singleShot (
+                350,
+                this,
+                [ & ]
+                {
+                    auto* progress = window->findChild<QDialog*> ( "jobDialog" );
+                    seen           = progress && progress->isVisible ()
+                                  && progress->windowModality () == ( modal ? Qt::ApplicationModal : Qt::WindowModal );
+                    release.release ();
+                }
+            );
+            QVERIFY ( runJob (
+                window.get (),
+                prefs,
+                "等待测试",
+                [ & ] ( Engine& )
+                {
+                    release.tryAcquire ( 1, 3000 );
+                }
+            ) );
+            QVERIFY ( seen );
+        }
+    }
+    void panelPreferences ()
+    {
+        const auto ini = temp.filePath ( "panels.ini" );
+        const auto png = temp.filePath ( "竖向.png" );
+        QImage     image ( 100, 300, QImage::Format_RGB32 );
+        image.fill ( QColor ( "#3773d0" ) );
+        QVERIFY ( image.save ( png ) );
+        Pack plan{ temp.filePath ( "panels.zip" ), { png, fixture + "/资料/示例.txt" } };
+        plan.comment = "长度与排序";
+        Engine     codec;
+        const auto archive = codec.open ( codec.create ( plan ) );
+        QFont      custom  = window->font ();
+        custom.setItalic ( true );
+        for ( int pass = 0; pass < 2; ++pass )
+        {
+            Options prefs ( ini );
+            if ( !pass )
+            {
+                prefs.set ( "comment", true );
+                prefs.set ( "commentFontCustom", true );
+                prefs.set ( "commentFont", custom.toString () );
+                prefs.set ( "column10", true );
+                prefs.set ( "column11", true );
+                prefs.set ( "width10", 179 );
+                prefs.set ( "width11", 83 );
+            }
+            Navigator nav ( prefs );
+            nav.resize ( 880, 550 );
+            nav.display ( &archive );
+            nav.show ();
+            auto* table   = nav.findChild<QTableView*> ( "fileTable" );
+            auto* comment = nav.findChild<QTextEdit*> ( "archiveComment" );
+            auto* preview = nav.findChild<QLabel*> ( "sidebarPreview" );
+            auto* main    = nav.findChild<QSplitter*> ( "commentSplit" );
+            auto* side    = nav.findChild<QSplitter*> ( "previewSplit" );
+            QVERIFY ( table && main && side && comment && preview );
+            QTRY_VERIFY ( table->isVisible () );
+            QCOMPARE ( comment->toPlainText (), plan.comment );
+            QVERIFY ( comment->font ().italic () );
+            QCOMPARE ( table->columnWidth ( 10 ), 179 );
+            QCOMPARE ( table->columnWidth ( 11 ), 83 );
+            QCOMPARE ( table->horizontalHeader ()->sortIndicatorSection (), pass ? 2 : 0 );
+            QCOMPARE (
+                table->horizontalHeader ()->sortIndicatorOrder (),
+                pass ? Qt::DescendingOrder : Qt::AscendingOrder
+            );
+            table->sortByColumn ( 2, Qt::DescendingOrder );
+            for ( int row = 0; row < 2; ++row )
+                if ( table->model ()->index ( row, 0 ).data ().toString () == "竖向.png" )
+                {
+                    QCOMPARE ( table->model ()->index ( row, 11 ).data ().toString (), QString ( "png" ) );
+                    table->selectRow ( row );
+                }
+            QTRY_VERIFY ( preview->isVisible () );
+            QCOMPARE ( comment->height (), pass ? 133 : 100 );
+            QCOMPARE ( preview->height (), pass ? 145 : 100 );
+            QVERIFY ( preview->pixmap ().deviceIndependentSize ().height () <= preview->height () + 1 );
+            if ( !pass )
+            {
+                main->setSizes ( { main->height () - main->handleWidth () - 133, 133 } );
+                side->setSizes ( { side->height () - side->handleWidth () - 145, 145 } );
+                main->splitterMoved ( main->sizes ().first (), 1 );
+                side->splitterMoved ( side->sizes ().first (), 1 );
+            }
+            else
+                shot ( &nav, "panels-restored" );
+            bool seen   = false;
+            auto prompt = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "findDialog" );
+                    QVERIFY ( d );
+                    auto* results = d->findChild<QTableView*> ( "findResults" );
+                    QCOMPARE ( results->columnWidth ( 0 ), pass ? 327 : 300 );
+                    results->setColumnWidth ( 0, 327 );
+                    seen = true;
+                }
+            );
+            findEntries ( &nav, archive, {}, false, {}, &prefs );
+            QVERIFY ( seen );
+        }
+        for ( int pass = 0; pass < 2; ++pass )
+        {
+            Window session ( ini );
+            session.show ();
+            auto* top = session.findChild<QAction*> ( "act-top" );
+            QCOMPARE ( top->isChecked (), bool ( pass ) );
+            QCOMPARE ( session.windowHandle ()->flags ().testFlag ( Qt::WindowStaysOnTopHint ), bool ( pass ) );
+            top->trigger ();
+        }
+    }
+    void repeatedConflicts ()
+    {
+        const auto  ini = temp.filePath ( "collision.ini" );
+        QStringList sourceFiles;
+        auto        write = [] ( const QString& path, const QByteArray& bytes )
+        {
+            QFile f ( path );
+            return f.open ( QIODevice::WriteOnly ) && f.write ( bytes ) == bytes.size ();
+        };
+        auto read = [] ( const QString& path )
+        {
+            QFile f ( path );
+            return f.open ( QIODevice::ReadOnly ) ? f.readAll () : QByteArray{};
+        };
+        for ( const QString name : { "alpha.txt", "beta.txt" } )
+        {
+            sourceFiles << temp.filePath ( name );
+            QVERIFY ( write ( sourceFiles.last (), "new" ) );
+        }
+        const auto path = Engine ().create ( { temp.filePath ( "conflict-dialog.zip" ), sourceFiles } );
+        Window     session ( ini );
+        session.show ();
+        session.launch ( { "--browse", path } );
+        for ( int pass = 0; pass < 4; ++pass )
+        {
+            const auto target = temp.filePath ( "conflict-pass-" + QString::number ( pass ) );
+            QVERIFY ( QDir ().mkpath ( target ) );
+            QVERIFY ( write ( target + "/unrelated.txt", "old" ) );
+            if ( pass )
+            {
+                QVERIFY ( write ( target + "/alpha.txt", "old" ) );
+                QVERIFY ( write ( target + "/beta.txt", "old" ) );
+            }
+            auto extract = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "extractDialog" );
+                    QVERIFY ( d );
+                    d->findChild<QComboBox*> ( "extractPath" )->setEditText ( target );
+                    d->findChild<QCheckBox*> ( "extractNamed" )->setChecked ( false );
+                    d->findChild<QCheckBox*> ( "extractRemember" )->setChecked ( true );
+                    auto* policy = d->findChild<QComboBox*> ( "extractConflict" );
+                    QCOMPARE ( policy->currentIndex (), pass ? 2 : 0 );
+                    policy->setCurrentIndex ( 2 );
+                    if ( pass == 1 )
+                        shot ( d, "resolve-files" );
+                    d->findChild<QPushButton*> ( "extractStart" )->click ();
+                }
+            );
+            QTimer reply;
+            int    prompts = 0;
+            connect (
+                &reply,
+                &QTimer::timeout,
+                this,
+                [ & ]
+                {
+                    auto* d = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    if ( !d || !d->isVisible () || d->objectName () != "fileConflict" )
+                        return;
+                    ++prompts;
+                    auto* all = d->findChild<QCheckBox*> ( "applyConflict" );
+                    if ( !all )
+                    {
+                        d->reject ();
+                        QFAIL ( "Missing apply-to-all control" );
+                    }
+                    all->setChecked ( pass == 1 );
+                    const bool    alpha  = d->text ().contains ( "alpha.txt" );
+                    const QString choice = pass == 1    ? "跳过"
+                                         : pass == 2    ? ( alpha ? "覆盖" : "重命名" )
+                                         : prompts == 1 ? "覆盖"
+                                                        : "取消";
+                    if ( pass == 1 && prompts == 1 )
+                        shot ( d, "resolve-prompt" );
+                    for ( auto* button : d->buttons () )
+                        if ( button->text () == choice )
+                        {
+                            button->click ();
+                            return;
+                        }
+                    d->reject ();
+                    QFAIL ( "Conflict action not found" );
+                }
+            );
+            reply.start ( 20 );
+            session.findChild<QAction*> ( "act-extract" )->trigger ();
+            reply.stop ();
+            QCOMPARE ( prompts, pass < 2 ? pass : 2 );
+            QCOMPARE ( read ( target + "/alpha.txt" ), pass == 0 || pass == 2 ? "new" : "old" );
+            QCOMPARE ( read ( target + "/beta.txt" ), pass == 0 ? "new" : "old" );
+            QCOMPARE ( read ( target + "/unrelated.txt" ), "old" );
+            QCOMPARE ( QDir ( target ).entryList ( QDir::Files ).size (), pass == 2 ? 4 : 3 );
+        }
+    }
+    void workingFolderAndTypes ()
+    {
+        const auto ini    = temp.filePath ( "working-folder.ini" );
+        const auto cache  = temp.filePath ( "缓存 01" );
+        const auto custom = temp.filePath ( "测试.PACK.Ear" );
+        QVERIFY ( QDir ().mkpath ( cache ) );
+        QVERIFY ( QFile::copy ( sample, custom ) );
+        Pack plan;
+        plan.path   = temp.filePath ( "outer-types.zip" );
+        plan.inputs = { custom };
+        try
+        {
+            Engine ().create ( plan );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        for ( int pass : { 0, 1 } )
+        {
+            const bool enable = !pass;
+            {
+                Options prefs ( ini );
+                if ( !pass )
+                {
+                    prefs.set ( "extensions", "cbt;pak" );
+                    prefs.set ( "bandizipShortcuts", true );
+                }
+                SettingsDialog settings ( window.get (), prefs, 7 );
+                settings.show ();
+                auto* customTypes = settings.findChild<QCheckBox*> ( "opt-customExtensions" );
+                auto* list        = settings.findChild<QLineEdit*> ( "opt-extensions" );
+                auto* useFolder   = settings.findChild<QCheckBox*> ( "opt-customTemp" );
+                auto* folder      = settings.findChild<QLineEdit*> ( "opt-temporaryRoot" );
+                auto* hash        = settings.findChild<QCheckBox*> ( "opt-checksumArchiveFiles" );
+                QVERIFY ( customTypes && list && useFolder && folder && hash );
+                QVERIFY ( customTypes->isChecked () && list->isEnabled () );
+                QCOMPARE ( useFolder->isChecked (), bool ( pass ) );
+                QCOMPARE ( folder->isEnabled (), bool ( pass ) );
+                QCOMPARE ( hash->isChecked (), bool ( pass ) );
+                if ( enable )
+                {
+                    QCOMPARE ( list->text (), QString ( "cbt;pak" ) );
+                    list->setText ( "*.pack.ear; *.cbt; pak" );
+                }
+                else
+                    customTypes->click ();
+                hash->click ();
+                useFolder->click ();
+                QCOMPARE ( folder->isEnabled (), enable );
+                if ( enable )
+                    folder->setText ( QDir::toNativeSeparators ( cache ) );
+#ifdef Q_OS_WIN
+                auto* reserve = settings.findChild<QCheckBox*> ( "opt-preallocate" );
+                QVERIFY ( reserve && reserve->isChecked () == enable );
+                reserve->click ();
+#endif
+                if ( enable )
+                    shot ( &settings, "working-folder" );
+                settings.findChild<QPushButton*> ( "settingsOk" )->click ();
+                QCOMPARE ( settings.result (), int ( QDialog::Accepted ) );
+                Engine engine;
+                configure ( engine, prefs );
+                QCOMPARE ( engine.temporaryRoot, enable ? cache : QString{} );
+#ifdef Q_OS_WIN
+                QCOMPARE ( engine.preallocate, !enable );
+#endif
+                QCOMPARE ( prefs.get ( "extensions" ).toString (), "*.pack.ear; *.cbt; pak" );
+                QCOMPARE ( prefs.get ( "temporaryRoot" ).toString (), cache );
+                QVERIFY ( prefs.enabled ( "bandizipShortcuts" ) );
+            }
+            Window session ( ini );
+            session.show ();
+            QVERIFY ( QTest::qWaitForWindowExposed ( &session ) );
+            bool packed = false;
+            auto prompt = onModal (
+                [ & ]
+                {
+                    packed = modal ( "packDialog" ) != nullptr;
+                }
+            );
+            QMimeData mime;
+            mime.setUrls ( { QUrl::fromLocalFile ( custom ) } );
+            QDragEnterEvent enter ( { 60, 100 }, Qt::CopyAction, &mime, Qt::LeftButton, {} );
+            QApplication::sendEvent ( &session, &enter );
+            QVERIFY ( enter.isAccepted () );
+            QDropEvent drop ( { 60, 100 }, Qt::CopyAction, &mime, Qt::LeftButton, {} );
+            QApplication::sendEvent ( &session, &drop );
+            QVERIFY ( drop.isAccepted () );
+            prompt.reset ();
+            QCOMPARE ( packed, !enable );
+            if ( enable )
+                QCOMPARE ( session.current ().path, custom );
+            else
+                QVERIFY ( session.current ().path.isEmpty () );
+            session.launch ( { "--browse", plan.path } );
+            QCOMPARE ( session.current ().path, plan.path );
+            bool digested = false;
+            auto hash     = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "memberDigestDialog" );
+                    QVERIFY ( d );
+                    auto* table   = d->findChild<QTableView*> ( "memberDigests" );
+                    auto* include = d->findChild<QCheckBox*> ( "checksumArchiveFiles" );
+                    QVERIFY ( table && include );
+                    QCOMPARE ( include->isChecked (), enable );
+                    QCOMPARE ( table->model ()->rowCount (), enable ? 2 : 1 );
+                    QCOMPARE (
+                        table->model ()->index ( enable ? 1 : 0, 0 ).data ().toString (),
+                        QFileInfo ( custom ).fileName ()
+                    );
+                    digested = true;
+                }
+            );
+            session.findChild<QAction*> ( "act-hash" )->trigger ();
+            QVERIFY ( digested );
+            if ( enable )
+            {
+                auto* table = session.findChild<QTableView*> ( "fileTable" );
+                QVERIFY ( table && table->isVisible () );
+                const auto pos = table->visualRect ( table->model ()->index ( 0, 0 ) ).center ();
+                QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                QCOMPARE ( session.current ().name (), QFileInfo ( custom ).fileName () );
+                QVERIFY ( session.current ().path.startsWith ( cache + "/AstraZip-" ) );
+                QFile copy ( session.current ().path ), expected ( sample );
+                QVERIFY ( copy.open ( QIODevice::ReadOnly ) && expected.open ( QIODevice::ReadOnly ) );
+                QCOMPARE ( copy.readAll (), expected.readAll () );
+                copy.close ();
+                const auto first = session.current ().path;
+                session.findChild<QAction*> ( "act-close" )->trigger ();
+                QCOMPARE ( session.current ().path, plan.path );
+                QVERIFY ( !QFileInfo::exists ( first ) );
+                QVERIFY ( QDir ( cache ).isEmpty () );
+                QFile marker ( cache + "/保留.txt" );
+                QVERIFY ( marker.open ( QIODevice::NewOnly | QIODevice::WriteOnly ) );
+                QCOMPARE ( marker.write ( "keep" ), 4 );
+                marker.close ();
+                QTest::mouseClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                QTest::mouseDClick ( table->viewport (), Qt::LeftButton, Qt::NoModifier, pos );
+                const auto second = session.current ().path;
+                QVERIFY ( second.startsWith ( cache + "/AstraZip-" ) && QFileInfo::exists ( second ) );
+                QVERIFY ( session.close () );
+                QVERIFY ( !QFileInfo::exists ( second ) && QFileInfo::exists ( plan.path ) );
+                QCOMPARE (
+                    QDir ( cache ).entryList ( QDir::AllEntries | QDir::NoDotAndDotDot ),
+                    QStringList{ "保留.txt" }
+                );
+                QVERIFY ( marker.open ( QIODevice::ReadOnly ) );
+                QCOMPARE ( marker.readAll (), QByteArray ( "keep" ) );
+            }
+        }
+    }
+    void defaultMethodsAndVolumes ()
+    {
+        const auto ini = temp.filePath ( "methods.ini" );
+        Options    prefs ( ini );
+        const auto source = temp.filePath ( "profile-source.txt" );
+        QFile      input ( source );
+        const auto content = original.repeated ( 25000 );
+        QVERIFY ( input.open ( QIODevice::WriteOnly ) );
+        QCOMPARE ( input.write ( content ), content.size () );
+        input.close ();
+        const QStringList suffixes{ "zip", "7z", "zipx" };
+        const QStringList methods{ "Deflate", "LZMA2", "xz" };
+        for ( int i = 0; i < suffixes.size (); ++i )
+        {
+            const auto fmt = suffixes.at ( i );
+            PackDialog dialog ( window.get (), prefs, { source } );
+            auto*      combo   = dialog.findChild<QComboBox*> ( "packFormat" );
+            auto*      volumes = dialog.findChild<QComboBox*> ( "packVolume" );
+            auto*      more    = dialog.findChild<QCheckBox*> ( "packMore" );
+            QVERIFY ( combo && volumes && more );
+            if ( !i )
+            {
+                QCOMPARE ( combo->currentData ().toString (), "zip" );
+                QVERIFY ( more->isChecked () );
+            }
+            combo->setCurrentIndex ( combo->findData ( fmt ) );
+            QCOMPARE ( volumes->currentIndex (), 0 );
+            dialog.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            auto pack = dialog.plans.constFirst ();
+            QCOMPARE ( pack.format, fmt );
+            QCOMPARE ( pack.threads, 0 );
+            QCOMPARE ( pack.volumeMiB, 0 );
+            pack.path = temp.filePath ( "matched." + fmt );
+            try
+            {
+                Engine engine;
+                configure ( engine, prefs );
+                const auto result = engine.create ( pack );
+                Engine     external;
+                external.forceExternal = true;
+                const auto archive     = external.open ( result );
+                const auto method      = archive.entry ( "profile-source.txt" ).method;
+                QVERIFY2 ( method.startsWith ( methods.at ( i ), Qt::CaseInsensitive ), qPrintable ( method ) );
+                QCOMPARE ( external.preview ( archive, "profile-source.txt" ), content );
+                qInfo () << "GUI format" << fmt << "method" << method;
+                if ( !pictures.isEmpty () )
+                    QVERIFY ( QFile::copy ( result, QDir ( pictures ).filePath ( "matched." + fmt ) ) );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+        }
+        // Existing custom selections remain authoritative after changing the automatic ZIPX method.
+        prefs.set ( "packMethod-zipx", "LZMA" );
+        PackDialog customized ( window.get (), prefs, { source } );
+        customized.findChild<QPushButton*> ( "packStart" )->click ();
+        QCOMPARE ( customized.result (), int ( QDialog::Accepted ) );
+        QCOMPARE ( customized.plans.constFirst ().method, "LZMA" );
+        const QList<QPair<QString, int>> presets{
+            { "3 MB", 3 },
+            { "4 MB", 4 },
+            { "5 MB", 5 },
+            { "10 MB", 10 },
+            { "20 MB", 20 },
+            { "25 MB (Gmail)", 25 },
+            { "100 MB", 100 },
+            { "300 MB", 300 },
+            { "650 MB (CD)", 650 },
+            { "700 MB (CD)", 700 },
+            { "1 GB", 1024 },
+            { "2 GB", 2048 },
+            { "2000 MB", 2000 },
+            { "4000 MB", 4000 },
+            { "4 GB (FAT32)", 4096 },
+            { "4.7 GB (DVD)", 4482 },
+            { "9 MiB", 9 }
+        };
+        for ( const auto& [ name, size ] : presets )
+        {
+            PackDialog dialog ( window.get (), prefs, { source } );
+            auto*      format  = dialog.findChild<QComboBox*> ( "packFormat" );
+            auto*      volumes = dialog.findChild<QComboBox*> ( "packVolume" );
+            format->setCurrentIndex ( format->findData ( "7z" ) );
+            if ( name == "9 MiB" )
+                volumes->setEditText ( name );
+            else
+            {
+                const int index = volumes->findText ( name );
+                QVERIFY ( index > 0 );
+                volumes->setCurrentIndex ( index );
+            }
+            dialog.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            QCOMPARE ( dialog.plans.constFirst ().volumeMiB, size );
+        }
+    }
+    void singleFileDefaults ()
+    {
+        const auto    ini   = temp.filePath ( "single-folder.ini" );
+        const auto    input = fixture + "/资料/示例.txt";
+        Pack          pack{ temp.filePath ( "one-file.zip" ), { input } };
+        Engine        engine;
+        const auto    archive = engine.open ( engine.create ( pack ) );
+        const auto    target  = temp.filePath ( "single-file-target" );
+        Options       prefs ( ini );
+        ExtractDialog dialog ( window.get (), prefs, archive, {} );
+        dialog.show ();
+        auto* named    = dialog.findChild<QCheckBox*> ( "extractNamed" );
+        auto* remember = dialog.findChild<QCheckBox*> ( "extractRemember" );
+        auto* after    = dialog.findChild<QComboBox*> ( "extractAfter" );
+        auto* enable   = dialog.findChild<QCheckBox*> ( "extractAfterEnabled" );
+        QVERIFY ( named && remember && after && enable );
+        QVERIFY ( named->isChecked () && !remember->isChecked () );
+        QVERIFY ( !after->isEnabled () && !enable->isChecked () );
+        QCOMPARE ( after->currentIndex (), 0 );
+        QCOMPARE ( after->itemText ( 0 ), "删除压缩文件" );
+        QCOMPARE ( after->itemText ( 1 ), "退出程序" );
+        QCOMPARE ( after->itemText ( 2 ), "删除压缩文件并退出" );
+        dialog.findChild<QComboBox*> ( "extractPath" )->setEditText ( target );
+        shot ( &dialog, "single-destination" );
+        dialog.findChild<QPushButton*> ( "extractStart" )->click ();
+        QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+        QVERIFY ( !dialog.recycle && !dialog.quit );
+        QCOMPARE ( dialog.request.destination, target + "/one-file" );
+        QCOMPARE ( engine.extract ( archive, dialog.request ).written, 1 );
+        QFile result ( target + "/one-file/示例.txt" );
+        QVERIFY ( result.open ( QIODevice::ReadOnly ) );
+        QCOMPARE ( result.readAll (), original );
+        QVERIFY ( QFileInfo::exists ( pack.path ) );
+    }
+    void zipMetadataColumn ()
+    {
+        const auto ini = temp.filePath ( "extra-column.ini" );
+        Pack       pack{ temp.filePath ( "extra-column.zip" ), { fixture + "/资料/示例.txt" } };
+        pack.forceZip64   = true;
+        pack.unicodeExtra = true;
+        Engine     engine;
+        const auto archive = engine.open ( engine.create ( pack ) );
+        for ( int pass : { 0, 1 } )
+        {
+            Options   prefs ( ini );
+            Navigator nav ( prefs );
+            nav.resize ( 820, 420 );
+            nav.display ( &archive );
+            nav.show ();
+            auto* table = nav.findChild<QTableView*> ( "fileTable" );
+            QVERIFY ( table && table->model ()->columnCount () == 13 );
+            QTRY_VERIFY ( table->isVisible () );
+            auto* m = table->model ();
+            QCOMPARE ( m->headerData ( 12, Qt::Horizontal ).toString (), "附加信息" );
+            QCOMPARE ( m->headerData ( 11, Qt::Horizontal ).toString (), "扩展名" );
+            QCOMPARE ( table->isColumnHidden ( 12 ), !pass );
+            if ( !pass )
+            {
+                QMenu menu;
+                nav.fillColumnMenu ( &menu );
+                for ( auto* entry : menu.actions () )
+                    if ( entry->text () == "附加信息" )
+                        entry->trigger ();
+            }
+            QVERIFY ( !table->isColumnHidden ( 12 ) && table->isColumnHidden ( 11 ) );
+            QCOMPARE ( table->columnWidth ( 12 ), pass ? 243 : 100 );
+            table->setColumnWidth ( 12, 243 );
+            const auto info = m->index ( 0, 12 ).data ().toString ();
+            QVERIFY2 (
+                info.contains ( "ZIP64" ) && info.contains ( "NTFS" ) && info.contains ( "UTF-8" ),
+                qPrintable ( info )
+            );
+            if ( pass )
+            {
+                table->horizontalScrollBar ()->setValue ( table->horizontalScrollBar ()->maximum () );
+                shot ( &nav, "additional-info" );
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    void readSharingAndComment ()
+    {
+        const auto ini     = temp.filePath ( "read-share.ini" );
+        const auto archive = temp.filePath ( "share-comment.zip" );
+        QVERIFY ( QFile::copy ( sample, archive ) );
+        auto mayDelete = [ & ]
+        {
+            // Query access only. Do not mark the file for deletion or move it.
+            const auto path = QDir::toNativeSeparators ( archive );
+            const auto h    = CreateFileW (
+                reinterpret_cast<LPCWSTR> ( path.utf16 () ),
+                DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            if ( h == INVALID_HANDLE_VALUE )
+                return GetLastError () == ERROR_SHARING_VIOLATION ? 0 : -1;
+            CloseHandle ( h );
+            return 1;
+        };
+        QCOMPARE ( mayDelete (), 1 );
+        Options prefs ( ini );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "legacyUnrelated", 21 );
+        prefs.sync ();
+        Window session ( ini );
+        session.show ();
+        session.launch ( { "--browse", archive } );
+        QCOMPARE ( session.current ().path, archive );
+        QCOMPARE ( mayDelete (), 0 );
+        for ( bool unicode : { true, false } )
+        {
+            bool          seen   = false;
+            const QString value  = unicode ? "编码测试" : "本地文本";
+            auto          prompt = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "archiveCommentEditor" );
+                    QVERIFY ( d );
+                    auto* text    = d->findChild<QTextEdit*> ( "commentText" );
+                    auto* enabled = d->findChild<QCheckBox*> ( "commentUtf8" );
+                    QVERIFY ( text && enabled );
+                    QCOMPARE ( enabled->isChecked (), !unicode );
+                    enabled->click ();
+                    text->setPlainText ( value );
+                    if ( unicode )
+                        shot ( d, "comment-encoding" );
+                    seen = true;
+                    d->findChild<QPushButton*> ( "saveComment" )->click ();
+                }
+            );
+            session.findChild<QAction*> ( "act-commentEdit" )->trigger ();
+            QVERIFY ( seen );
+            QCOMPARE ( session.current ().comment, value );
+            QCOMPARE ( mayDelete (), 0 );
+            QFile f ( archive );
+            QVERIFY ( f.open ( QIODevice::ReadOnly ) );
+            const auto local  = value.toLocal8Bit ();
+            const auto system = QString::fromLocal8Bit ( local ) == value && !local.isValidUtf8 ();
+            QVERIFY ( f.readAll ().endsWith ( unicode || !system ? value.toUtf8 () : local ) );
+        }
+        for ( bool allow : { true, false } )
+        {
+            bool visited = false;
+            auto prompt  = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "settingsDialog" );
+                    QVERIFY ( d );
+                    d->findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 7 );
+                    auto* share = d->findChild<QCheckBox*> ( "opt-shareDelete" );
+                    auto* paths = d->findChild<QCheckBox*> ( "opt-longPaths" );
+                    QVERIFY ( share && paths );
+                    QCOMPARE ( share->isChecked (), !allow );
+                    QCOMPARE ( paths->isChecked (), allow );
+                    share->click ();
+                    paths->click ();
+                    if ( allow )
+                        shot ( d, "open-archive-sharing" );
+                    visited = true;
+                    d->findChild<QPushButton*> ( "settingsOk" )->click ();
+                }
+            );
+            session.findChild<QAction*> ( "act-settings" )->trigger ();
+            QVERIFY ( visited );
+            QCOMPARE ( mayDelete (), allow ? 1 : 0 );
+            prefs.sync ();
+            Engine reader;
+            configure ( reader, prefs );
+            QCOMPARE ( reader.longPaths, !allow );
+            QCOMPARE ( prefs.number ( "legacyUnrelated" ), 21 );
+            QVERIFY ( prefs.enabled ( "bandizipShortcuts" ) );
+        }
+        session.findChild<QAction*> ( "act-close" )->trigger ();
+        QCOMPARE ( mayDelete (), 1 );
+        QVERIFY ( QFile::exists ( archive ) );
+    }
+    void taskPriority ()
+    {
+        Options    prefs ( temp.filePath ( "priority.ini" ) );
+        const auto original = GetPriorityClass ( GetCurrentProcess () );
+        QVERIFY ( original != 0 );
+        for ( bool click : { true, false } )
+        {
+            QSemaphore release;
+            bool       seen = false;
+            QTimer::singleShot (
+                370,
+                this,
+                [ & ]
+                {
+                    auto* d   = window->findChild<QDialog*> ( "jobDialog" );
+                    auto* low = d ? d->findChild<QCheckBox*> ( "jobLowPriority" ) : nullptr;
+                    if ( !d || !d->isVisible () || !low )
+                    {
+                        release.release ();
+                        return;
+                    }
+                    const auto active =
+                        original == NORMAL_PRIORITY_CLASS ? DWORD ( BELOW_NORMAL_PRIORITY_CLASS ) : original;
+                    const auto initial = GetPriorityClass ( GetCurrentProcess () );
+                    seen               = low->isChecked () == !click && initial == ( click ? original : active );
+                    if ( click )
+                        low->click ();
+                    const auto current = GetPriorityClass ( GetCurrentProcess () );
+                    qInfo () << "Priority at start" << original << "before click" << initial << "during job" << current;
+                    seen = seen && current == active;
+                    if ( click )
+                        shot ( d, "task-priority" );
+                    release.release ();
+                }
+            );
+            QVERIFY ( runJob (
+                window.get (),
+                prefs,
+                "正在解压",
+                [ & ] ( Engine& )
+                {
+                    release.tryAcquire ( 1, 4000 );
+                }
+            ) );
+            QVERIFY ( seen && prefs.enabled ( "lowProcessPriority" ) );
+            QCOMPARE ( GetPriorityClass ( GetCurrentProcess () ), original );
+        }
+    }
+#endif
+    void cancelProtectedActions ()
+    {
+        const auto ini   = temp.filePath ( "guard.ini" );
+        const auto cache = temp.filePath ( "guard cache" );
+        QVERIFY ( QDir ().mkpath ( cache ) );
+        Options prefs ( ini );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "customTemp", true );
+        prefs.set ( "temporaryRoot", cache );
+        QVERIFY ( prefs.sync () );
+        Pack plan;
+        plan.path = temp.filePath ( "仅取消.zip" );
+        for ( const auto* name : { "note.txt", "media.mp4", "inactive.exe" } )
+        {
+            QFile placeholder ( temp.filePath ( name ) );
+            QVERIFY ( placeholder.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+            QCOMPARE ( placeholder.write ( original ), original.size () );
+            plan.inputs.append ( placeholder.fileName () );
+        }
+        try
+        {
+            Engine ().create ( plan );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        QFile input ( plan.path );
+        QVERIFY ( input.open ( QIODevice::ReadOnly ) );
+        const auto before = input.readAll ();
+        input.close ();
+        externalFile.clear ();
+        QDesktopServices::setUrlHandler ( "file", this, "openFixture" );
+        const auto cleanup = qScopeGuard (
+            []
+            {
+                QDesktopServices::unsetUrlHandler ( "file" );
+            }
+        );
+        Window session ( ini );
+        session.show ();
+        session.launch ( { "--browse", plan.path } );
+        QCOMPARE ( session.current ().path, plan.path );
+        auto* nav      = session.findChild<Navigator*> ();
+        auto* external = session.findChild<QAction*> ( "act-external" );
+        QVERIFY ( nav && external );
+        auto cancel = [ & ] (
+                          const QString&        title,
+                          const QString&        text,
+                          const QString&        command,
+                          const QString&        picture,
+                          Qt::KeyboardModifiers mods = {}
+                      )
+        {
+            session.activateWindow ();
+            QTRY_VERIFY ( session.isActiveWindow () );
+            bool seen  = false;
+            auto watch = onModal (
+                [ & ]
+                {
+                    auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    QVERIFY ( box && box->defaultButton () );
+                    QCOMPARE ( box->windowTitle (), title );
+                    QCOMPARE ( box->buttonRole ( box->defaultButton () ), QMessageBox::RejectRole );
+                    QVERIFY ( box->text ().contains ( text ) );
+                    if ( mods.testFlag ( Qt::ControlModifier ) )
+                        QVERIFY ( box->text ().contains ( QDir::toNativeSeparators ( plan.path ) ) );
+                    bool found = false;
+                    for ( auto* b : box->buttons () )
+                        if ( box->buttonRole ( b ) == QMessageBox::AcceptRole && b->text () == command )
+                            found = true;
+                    QVERIFY ( found );
+                    QVERIFY ( externalFile.isEmpty () && QDir ( cache ).isEmpty () );
+                    shot ( box, picture );
+                    seen = true;
+                    QTest::mouseClick ( box->defaultButton (), Qt::LeftButton );
+                }
+            );
+            if ( picture.startsWith ( "view-" ) )
+                external->trigger ();
+            else
+                QTest::keyClick ( &session, Qt::Key_Delete, mods );
+            QVERIFY ( seen );
+            QCOMPARE ( session.current ().path, plan.path );
+            QVERIFY ( externalFile.isEmpty () && QDir ( cache ).isEmpty () );
+            QVERIFY ( input.open ( QIODevice::ReadOnly ) );
+            QCOMPARE ( input.readAll (), before );
+            input.close ();
+        };
+        cancel ( "删除压缩文件", "移至回收站", "移至回收站", "trash-cancel", Qt::ControlModifier );
+        cancel (
+            "永久删除压缩文件",
+            "不经过回收站",
+            "永久删除",
+            "delete-cancel",
+            Qt::ControlModifier | Qt::ShiftModifier
+        );
+        nav->selectPath ( "note.txt" );
+        QCOMPARE ( nav->selection (), QStringList{ "note.txt" } );
+        cancel ( "删除文件", "删除 1 个项目", "删除", "member-cancel" );
+        QVERIFY ( external->isEnabled () );
+        cancel ( "打开外部文档", "note.txt", "打开副本", "view-document" );
+        nav->selectPath ( "media.mp4" );
+        QVERIFY ( external->isEnabled () );
+        cancel ( "打开文件", "media.mp4", "打开", "view-media" );
+        nav->selectPath ( "inactive.exe" );
+        QCOMPARE ( nav->selection (), QStringList{ "inactive.exe" } );
+        QVERIFY ( !external->isEnabled () );
+        QVERIFY ( externalFile.isEmpty () && QDir ( cache ).isEmpty () );
+        QCOMPARE ( session.current ().files, 3 );
+    }
+    void commentCodepages ()
+    {
+        const auto ini = temp.filePath ( "comment-pages.ini" );
+        Options    prefs ( ini );
+        prefs.set ( "comment", true );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "codeIndex", codePages ().indexOf ( 936 ) );
+        QVERIFY ( prefs.sync () );
+        const auto comment = QByteArray::fromHex ( "8381838282c693fa967b8cea" ) + "\nsecond line";
+        const auto source  = temp.filePath ( "page.txt" );
+        QVERIFY ( QFile::copy ( fixture + "/资料/示例.txt", source ) );
+        Pack plan{ temp.filePath ( "comment-test.zip" ), { source } };
+        plan.comment = QString ( comment.size (), QChar ( 'a' ) );
+        try
+        {
+            Engine ().create ( plan );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+        QFile output ( plan.path );
+        QVERIFY ( output.open ( QIODevice::ReadWrite ) && output.seek ( output.size () - comment.size () ) );
+        QCOMPARE ( output.write ( comment ), comment.size () );
+        output.close ();
+        Window session ( ini );
+        session.show ();
+        session.launch ( { "--browse", plan.path } );
+        auto*  note  = session.findChild<QTextEdit*> ( "archiveComment" );
+        QMenu* pages = nullptr;
+        for ( auto* menu : session.findChildren<QMenu*> () )
+            if ( menu->title () == "代码页" )
+                pages = menu;
+        QVERIFY ( pages && note && note->isVisible () );
+        QCOMPARE ( session.current ().codepage, 936 );
+        const auto    old      = note->toPlainText ();
+        const QString expected = "メモと日本語\nsecond line";
+        QVERIFY ( old != expected && old.endsWith ( "second line" ) );
+        for ( int cp : { 932, 936, 932 } )
+        {
+            pages->aboutToShow ();
+            auto* action = pages->actions ().value ( codePages ().indexOf ( cp ) );
+            QVERIFY ( action );
+            action->trigger ();
+            QCOMPARE ( session.current ().codepage, cp );
+            QCOMPARE ( note->toPlainText (), cp == 932 ? expected : old );
+            QCOMPARE ( session.current ().entry ( "page.txt" ).size, original.size () );
+        }
+        shot ( &session, "comment-read" );
+        QCOMPARE ( prefs.number ( "codeIndex" ), codePages ().indexOf ( 936 ) );
+    }
+    void splitAndEncryptedDestinations ()
+    {
+        const auto ini = temp.filePath ( "pack-folders.ini" );
+        Options    prefs ( ini );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "legacyUnrelated", 42 );
+        prefs.set ( "level", 0 );
+        const QStringList roots{
+            temp.filePath ( "普通 目录" ),
+            temp.filePath ( "分卷 目录" ),
+            temp.filePath ( "加密 目录" ),
+            temp.filePath ( "手选 目录" )
+        };
+        for ( const auto& root : roots )
+            QVERIFY ( QDir ().mkpath ( root ) );
+        const auto payload = original.repeated ( 96000 );
+        const auto secret  = QUuid::createUuid ().toString ( QUuid::WithoutBraces );
+        for ( int mode = 0; mode != 6; ++mode )
+        {
+            const bool split     = mode == 0 || mode == 2 || mode >= 4;
+            const bool encrypted = mode == 0 || mode >= 3;
+            const int  dest      = mode < 2 ? 0 : ( mode == 2 ? 1 : ( mode == 5 ? 3 : 2 ) );
+            if ( mode <= 1 )
+            {
+                SettingsDialog settings ( window.get (), prefs, 4 );
+                settings.show ();
+                auto* standard = settings.findChild<QLineEdit*> ( "opt-packDirectory" );
+                auto* multi    = settings.findChild<QLineEdit*> ( "opt-packSplitDirectory" );
+                auto* secured  = settings.findChild<QLineEdit*> ( "opt-packEncryptedDirectory" );
+                QVERIFY ( standard && multi && secured && multi->text ().isEmpty () && secured->text ().isEmpty () );
+                standard->setText ( roots.first () );
+                if ( mode )
+                {
+                    multi->setText ( roots[ 1 ] );
+                    secured->setText ( roots[ 2 ] );
+                    secured->setFocus ();
+                    QTRY_VERIFY ( secured->isVisible () );
+                    for ( auto* pane : settings.findChildren<QScrollArea*> () )
+                        if ( pane->isAncestorOf ( secured ) )
+                            pane->verticalScrollBar ()->setValue ( pane->verticalScrollBar ()->maximum () );
+                    shot ( &settings, "pack-directories" );
+                }
+                settings.findChild<QPushButton*> ( "settingsOk" )->click ();
+                QCOMPARE ( settings.result (), int ( QDialog::Accepted ) );
+            }
+            const auto src = temp.filePath ( QString ( "source-%1.bin" ).arg ( mode ) );
+            QFile      file ( src );
+            QVERIFY ( file.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+            QCOMPARE ( file.write ( payload ), payload.size () );
+            file.close ();
+            PackDialog dialog ( window.get (), prefs, { src } );
+            dialog.show ();
+            auto* output   = dialog.findChild<QLineEdit*> ( "packPath" );
+            auto* volume   = dialog.findChild<QComboBox*> ( "packVolume" );
+            auto* password = dialog.findChild<QPushButton*> ( "packPassword" );
+            QVERIFY ( output && volume && password );
+            const auto folder = [ output ]
+            {
+                return QFileInfo ( QDir::fromNativeSeparators ( output->text () ) ).absolutePath ();
+            };
+            QCOMPARE ( folder (), roots.first () );
+            if ( mode == 5 )
+            {
+                const auto path = QDir ( roots[ 3 ] ).filePath ( "manual.zip" );
+                output->setText ( QDir::toNativeSeparators ( path ) );
+                output->textEdited ( output->text () );
+            }
+            if ( split )
+            {
+                volume->setCurrentIndex ( volume->findText ( "1 MB" ) );
+                if ( mode == 2 )
+                {
+                    QCOMPARE ( folder (), roots[ 1 ] );
+                    volume->setCurrentIndex ( 0 );
+                    QCOMPARE ( folder (), roots.first () );
+                    volume->setEditText ( "1 MiB" );
+                }
+            }
+            if ( encrypted )
+            {
+                bool entered = false;
+                auto answer  = onModal (
+                    [ & ]
+                    {
+                        auto* prompt = modal ( "passwordDialog" );
+                        QVERIFY ( prompt );
+                        prompt->findChild<QLineEdit*> ( "password" )->setText ( secret );
+                        prompt->findChild<QLineEdit*> ( "confirmPassword" )->setText ( secret );
+                        for ( auto* ok : prompt->findChildren<QPushButton*> () )
+                            if ( ok->text () == "确定" )
+                            {
+                                entered = true;
+                                ok->click ();
+                                return;
+                            }
+                    }
+                );
+                password->click ();
+                QVERIFY ( entered );
+            }
+            QCOMPARE ( folder (), roots[ dest ] );
+            dialog.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            const auto plan = dialog.plans.constFirst ();
+            QCOMPARE ( QFileInfo ( plan.path ).absolutePath (), roots[ dest ] );
+            QCOMPARE ( !plan.password.isEmpty (), encrypted );
+            QCOMPARE ( plan.volumeMiB, int ( split ) );
+            try
+            {
+                Engine engine;
+                configure ( engine, prefs );
+                const auto archive = engine.open ( engine.create ( plan ), plan.password );
+                QCOMPARE ( QFileInfo ( archive.path ).absolutePath (), roots[ dest ] );
+                QCOMPARE ( archive.encrypted, encrypted );
+                QCOMPARE ( archive.volumes > 1, split );
+                QCOMPARE ( engine.preview ( archive, QFileInfo ( src ).fileName (), plan.password ), payload );
+                qInfo () << "verified destination" << dest << "split" << archive.volumes << "encrypted"
+                         << archive.encrypted;
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+            QVERIFY ( file.open ( QIODevice::ReadOnly ) );
+            QCOMPARE ( file.readAll (), payload );
+        }
+        QVERIFY ( prefs.sync () );
+        Options restored ( ini );
+        QCOMPARE ( restored.get ( "packDirectory" ).toString (), roots[ 0 ] );
+        QCOMPARE ( restored.get ( "packSplitDirectory" ).toString (), roots[ 1 ] );
+        QCOMPARE ( restored.get ( "packEncryptedDirectory" ).toString (), roots[ 2 ] );
+        QCOMPARE ( restored.number ( "legacyUnrelated" ), 42 );
+        QVERIFY ( restored.enabled ( "bandizipShortcuts" ) );
+        QFile file ( ini );
+        QVERIFY ( file.open ( QIODevice::ReadOnly ) && !file.readAll ().contains ( secret.toUtf8 () ) );
+    }
+#ifdef Q_OS_WIN
+    void childExitCleanup ()
+    {
+        const auto editor = QCoreApplication::applicationDirPath () + "/zip_test_editor.exe";
+        QVERIFY ( QFileInfo::exists ( editor ) );
+        for ( int mode : { 0, 1, 2 } )
+        {
+            const bool changed = mode == 1, early = mode == 2;
+            const auto name  = early   ? QString ( "提前关闭.txt" )
+                             : changed ? QString ( "修改副本.txt" )
+                                       : QString ( "查看副本.txt" );
+            const auto cache = temp.filePath ( "单独进程 " + name );
+            const auto ini   = temp.filePath ( name + ".ini" );
+            QVERIFY ( QDir ().mkpath ( cache ) );
+            Options prefs ( ini );
+            prefs.set ( "bandizipShortcuts", true );
+            prefs.set ( "customTemp", true );
+            prefs.set ( "temporaryRoot", cache );
+            {
+                SettingsDialog settings ( window.get (), prefs, 7 );
+                settings.show ();
+                auto* option = settings.findChild<QCheckBox*> ( "opt-deleteTempOnExit" );
+                QVERIFY ( option && !option->isChecked () );
+                option->click ();
+                settings.findChild<QPushButton*> ( "settingsOk" )->click ();
+                QCOMPARE ( settings.result (), int ( QDialog::Accepted ) );
+            }
+            QVERIFY ( Options ( ini ).enabled ( "deleteTempOnExit" ) );
+            const QByteArray original = "AstraZip fixture v1\n";
+            QFile            input ( temp.filePath ( name ) );
+            QVERIFY ( input.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+            QCOMPARE ( input.write ( original ), original.size () );
+            input.close ();
+            Pack plan{ temp.filePath ( name + ".zip" ), { input.fileName () } };
+            try
+            {
+                Engine ().create ( plan );
+            }
+            catch ( const Error& e )
+            {
+                QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+            }
+            QVERIFY ( qputenv ( "ASTRAZIP_TEST_VIEWER_ROOT", cache.toUtf8 ().toHex () ) );
+            const auto reset = qScopeGuard (
+                []
+                {
+                    qunsetenv ( "ASTRAZIP_TEST_VIEWER_ROOT" );
+                }
+            );
+            Window session ( ini, editor );
+            session.show ();
+            session.launch ( { "--browse", plan.path } );
+            session.findChild<Navigator*> ()->selectPath ( name );
+            auto* open = session.findChild<QAction*> ( "act-external" );
+            QVERIFY ( open && open->isEnabled () );
+            bool          consent = false, held = false, sawUpdate = false, kept = false, timedOut = false;
+            QString       copy;
+            QElapsedTimer clock;
+            clock.start ();
+            QTimer observe;
+            connect (
+                &observe,
+                &QTimer::timeout,
+                this,
+                [ & ]
+                {
+                    auto* w = QApplication::activeModalWidget ();
+                    if ( !w || !w->isVisible () || w->objectName () == "jobDialog" )
+                        return;
+                    if ( clock.elapsed () > 11000 )
+                    {
+                        timedOut = true;
+                        w->close ();
+                        return;
+                    }
+                    if ( auto* box = qobject_cast<QMessageBox*> ( w ) )
+                    {
+                        if ( box->windowTitle () != "打开外部文档" || consent )
+                        {
+                            box->reject ();
+                            return;
+                        }
+                        for ( auto* action : box->buttons () )
+                            if ( box->buttonRole ( action ) == QMessageBox::AcceptRole
+                                 && action->text () == "打开副本" )
+                            {
+                                consent = true;
+                                action->click ();
+                                return;
+                            }
+                        box->reject ();
+                        return;
+                    }
+                    if ( w->windowTitle () == "已保留文档副本" )
+                    {
+                        kept = true;
+                        if ( early )
+                        {
+                            QVERIFY ( QFileInfo::exists ( copy ) && !QFileInfo::exists ( cache + "/finished" ) );
+                            QFile resume ( cache + "/release" );
+                            QVERIFY ( resume.open ( QIODevice::NewOnly | QIODevice::WriteOnly ) );
+                        }
+                        w->close ();
+                        return;
+                    }
+                    if ( w->objectName () != "externalEdit" )
+                        return;
+                    if ( !held && QFileInfo::exists ( cache + "/started" ) )
+                    {
+                        const auto folders =
+                            QDir ( cache ).entryList ( { "AstraZip-*" }, QDir::Dirs | QDir::NoDotAndDotDot );
+                        QCOMPARE ( folders.size (), 1 );
+                        copy = cache + "/" + folders.first () + "/" + name;
+                        QFile current ( copy );
+                        QVERIFY ( current.open ( QIODevice::ReadOnly ) );
+                        QCOMPARE ( current.readAll (), original );
+                        current.close ();
+                        held = true;
+                        if ( early )
+                        {
+                            w->findChild<QPushButton*> ( "editCancel" )->click ();
+                            return;
+                        }
+                        if ( !changed )
+                            shot ( w, "child-alive" );
+                        QFile resume ( cache + "/release" );
+                        QVERIFY ( resume.open ( QIODevice::NewOnly | QIODevice::WriteOnly ) );
+                    }
+                    if ( changed && held && QFileInfo::exists ( cache + "/finished" )
+                         && w->findChild<QPushButton*> ( "editUpdate" )->isEnabled () )
+                    {
+                        sawUpdate = true;
+                        shot ( w, "child-changed" );
+                        w->findChild<QPushButton*> ( "editCancel" )->click ();
+                    }
+                }
+            );
+            observe.start ( 35 );
+            open->trigger ();
+            observe.stop ();
+            QVERIFY ( !timedOut );
+            QVERIFY ( consent );
+            QVERIFY ( held );
+            QTRY_VERIFY_WITH_TIMEOUT ( QFileInfo::exists ( cache + "/finished" ), 2000 );
+            QCOMPARE ( changed, sawUpdate );
+            QCOMPARE ( changed || early, kept );
+            QCOMPARE ( QFileInfo::exists ( copy ), changed || early );
+            if ( changed || early )
+            {
+                QFile retained ( copy );
+                QVERIFY ( retained.open ( QIODevice::ReadOnly ) );
+                QCOMPARE ( retained.readAll (), early ? original : QByteArray ( "AstraZip fixture v2\n" ) );
+            }
+            else
+                QVERIFY ( !QFileInfo ( copy ).dir ().exists () );
+            QCOMPARE ( Engine ().preview ( session.current (), name ), original );
+            QVERIFY ( input.open ( QIODevice::ReadOnly ) );
+            QCOMPARE ( input.readAll (), original );
+            QVERIFY ( Options ( ini ).enabled ( "bandizipShortcuts" ) );
+            qInfo () << "child exit, changed" << changed << "early close" << early << "copy retained" << kept
+                     << "elapsed ms" << clock.elapsed ();
+        }
+    }
+#endif
+    void commentRendering ()
+    {
+        const auto ini  = temp.filePath ( "render-comment.ini" );
+        const auto path = temp.filePath ( "render-comment.zip" );
+        QVERIFY ( QFile::copy ( sample, path ) );
+        Options prefs ( ini );
+        prefs.set ( "comment", true );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "legacyUnrelated", 52 );
+        QVERIFY ( prefs.sync () );
+        Window session ( ini );
+        session.show ();
+        session.launch ( { "--browse", path } );
+        QString saved;
+        for ( int pass = 0; pass < 3; ++pass )
+        {
+            const bool plain = pass == 1;
+            if ( pass )
+            {
+                bool toggled = false;
+                auto prompt  = onModal (
+                    [ & ]
+                    {
+                        auto* d = modal ( "settingsDialog" );
+                        QVERIFY ( d );
+                        d->findChild<QListWidget*> ( "settingsNav" )->setCurrentRow ( 7 );
+                        auto* option = d->findChild<QCheckBox*> ( "opt-disableRichEdit" );
+                        QVERIFY ( option && option->isChecked () != plain );
+                        option->click ();
+                        if ( plain )
+                        {
+                            for ( auto* pane : d->findChildren<QScrollArea*> () )
+                                if ( pane->isAncestorOf ( option ) )
+                                    pane->ensureWidgetVisible ( option );
+                            shot ( d, "disable-rich" );
+                        }
+                        toggled = true;
+                        d->findChild<QPushButton*> ( "settingsOk" )->click ();
+                    }
+                );
+                session.findChild<QAction*> ( "act-settings" )->trigger ();
+                QVERIFY ( toggled );
+            }
+            auto* simple = session.findChild<QPlainTextEdit*> ( "archiveComment" );
+            auto* rich   = session.findChild<QTextEdit*> ( "archiveComment" );
+            QCOMPARE ( bool ( simple ), plain );
+            QCOMPARE ( bool ( rich ), !plain );
+            auto displayed = [ & ]
+            {
+                return plain ? simple->toPlainText () : rich->toPlainText ();
+            };
+            QCOMPARE ( displayed (), saved );
+            const QString value  = QString ( "<b>原样保留</b> & # %1\n第二行 🙂" ).arg ( pass );
+            bool          edited = false;
+            auto          prompt = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "archiveCommentEditor" );
+                    QVERIFY ( d );
+                    auto* editor    = d->findChild<QPlainTextEdit*> ( "commentText" );
+                    auto* formatted = d->findChild<QTextEdit*> ( "commentText" );
+                    QCOMPARE ( bool ( editor ), plain );
+                    QCOMPARE ( bool ( formatted ), !plain );
+                    if ( plain )
+                        editor->setPlainText ( value );
+                    else
+                        formatted->setPlainText ( value );
+                    edited = true;
+                    d->findChild<QPushButton*> ( "saveComment" )->click ();
+                }
+            );
+            session.findChild<QAction*> ( "act-commentEdit" )->trigger ();
+            QVERIFY ( edited );
+            QCOMPARE ( displayed (), value );
+            saved = value;
+            QCOMPARE ( Engine ().open ( path ).comment, saved );
+            QCOMPARE ( Options ( ini ).enabled ( "disableRichEdit" ), plain );
+            qInfo () << "comment panel and editor" << ( plain ? "QPlainTextEdit" : "QTextEdit" );
+        }
+        QCOMPARE ( Options ( ini ).number ( "legacyUnrelated" ), 52 );
+        QVERIFY ( Options ( ini ).enabled ( "bandizipShortcuts" ) );
+    }
+    void checksumFiles ()
+    {
+        const auto ini = temp.filePath ( "digest-list.ini" );
+        Window     session ( ini );
+        session.show ();
+        const auto        note = fixture + "/资料/示例.txt";
+        const QStringList paths{ sample, note };
+        for ( const bool dropped : { true, false } )
+        {
+            bool checked = false;
+            auto prompt  = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "fileDigestDialog" );
+                    QVERIFY ( d );
+                    auto* table  = d->findChild<QTableView*> ( "fileDigests" );
+                    auto* find   = d->findChild<QLineEdit*> ( "digestFind" );
+                    auto* status = d->findChild<QLabel*> ( "digestStatus" );
+                    QVERIFY ( table && find && status );
+                    auto* model = table->model ();
+                    QVERIFY ( model && table->isColumnHidden ( 1 ) );
+                    if ( dropped )
+                    {
+                        QCOMPARE ( model->rowCount (), 0 );
+                        QVERIFY ( status->text ().contains ( "拖入" ) );
+                        shot ( d, "empty-checksum" );
+                        QMimeData data;
+                        data.setUrls ( { QUrl::fromLocalFile ( sample ), QUrl::fromLocalFile ( note ) } );
+                        QDragEnterEvent enter ( { 50, 102 }, Qt::CopyAction, &data, Qt::LeftButton, {} );
+                        QApplication::sendEvent ( d, &enter );
+                        QVERIFY ( enter.isAccepted () );
+                        QDropEvent drop ( { 50, 102 }, Qt::CopyAction, &data, Qt::LeftButton, {} );
+                        QApplication::sendEvent ( d, &drop );
+                        QVERIFY ( drop.isAccepted () );
+                    }
+                    QCOMPARE ( model->rowCount (), 2 );
+                    const QStringList fields{ "CRC32", "SHA-1", "SHA-256", "MD5" };
+                    for ( int col = 2; col < 6; ++col )
+                    {
+                        QCOMPARE ( model->headerData ( col, Qt::Horizontal ).toString (), fields[ col - 2 ] );
+                        QVERIFY ( !table->isColumnHidden ( col ) );
+                    }
+                    QSet<QString> seen;
+                    for ( int row = 0; row < 2; ++row )
+                    {
+                        auto cell = [ & ] ( int c )
+                        {
+                            return model->index ( row, c ).data ().toString ();
+                        };
+                        const auto file = QDir::fromNativeSeparators ( cell ( 0 ) );
+                        QVERIFY ( paths.contains ( file ) && !seen.contains ( file ) );
+                        seen.insert ( file );
+                        QFile raw ( file );
+                        QVERIFY ( raw.open ( QIODevice::ReadOnly ) );
+                        QCOMPARE ( cell ( 1 ).toLongLong (), raw.size () );
+                        const auto bytes = raw.readAll ();
+                        QCOMPARE ( cell ( 2 ), Engine ().hash ( file ).crc32.toLower () );
+                        QCOMPARE (
+                            cell ( 3 ),
+                            QString::fromLatin1 (
+                                QCryptographicHash::hash ( bytes, QCryptographicHash::Sha1 ).toHex ()
+                            )
+                        );
+                        QCOMPARE (
+                            cell ( 4 ),
+                            QString::fromLatin1 (
+                                QCryptographicHash::hash ( bytes, QCryptographicHash::Sha256 ).toHex ()
+                            )
+                        );
+                        QCOMPARE (
+                            cell ( 5 ),
+                            QString::fromLatin1 ( QCryptographicHash::hash ( bytes, QCryptographicHash::Md5 ).toHex () )
+                        );
+                    }
+                    find->setText ( "示例.txt" );
+                    QCOMPARE ( model->rowCount (), 1 );
+                    find->clear ();
+                    QCOMPARE ( model->rowCount (), 2 );
+                    if ( dropped )
+                    {
+                        QMimeData single;
+                        single.setUrls ( { QUrl::fromLocalFile ( sample ) } );
+                        QDragEnterEvent enter ( { 50, 102 }, Qt::CopyAction, &single, Qt::LeftButton, {} );
+                        QApplication::sendEvent ( d, &enter );
+                        QVERIFY ( enter.isAccepted () );
+                        QDropEvent drop ( { 50, 102 }, Qt::CopyAction, &single, Qt::LeftButton, {} );
+                        QApplication::sendEvent ( d, &drop );
+                        QVERIFY ( drop.isAccepted () );
+                        QCOMPARE ( model->rowCount (), 1 );
+                        QCOMPARE ( QDir::fromNativeSeparators ( model->index ( 0, 0 ).data ().toString () ), sample );
+                    }
+                    else
+                        shot ( d, "selected-files-checksum" );
+                    checked = true;
+                }
+            );
+            if ( dropped )
+                session.findChild<QAction*> ( "act-hash" )->trigger ();
+            else
+                session.launch ( { "--checksum", sample, note } );
+            QVERIFY ( checked );
+        }
+    }
+    void visibleFormatChoices ()
+    {
+        const auto ini = temp.filePath ( "visible-formats.ini" );
+        Options    prefs ( ini );
+        prefs.set ( "compressionFormat", 3 );
+        prefs.set ( "compressionFormat2", 0 );
+        prefs.set ( "bandizipShortcuts", true );
+        const auto        text = fixture + "/资料/示例.txt";
+        const QStringList names{
+            "zip",
+            "7z",
+            "zipx",
+#ifdef Q_OS_WIN
+            "exe",
+#endif
+            "tar",
+            "tgz",
+            "gz",
+            "xz",
+            "zpaq"
+        };
+        for ( const auto& suffix : names )
+        {
+            if ( suffix == "exe" )
+                continue;
+            PackDialog newArchive ( window.get (), prefs, { text } );
+            auto*      format = newArchive.findChild<QComboBox*> ( "packFormat" );
+            QVERIFY ( format );
+            if ( suffix == "zip" )
+            {
+                QCOMPARE ( format->currentData ().toString (), suffix );
+                for ( int i = 0; i < names.size (); ++i )
+                    QCOMPARE ( format->itemData ( i ).toString (), names.at ( i ) );
+            }
+            format->setCurrentIndex ( format->findData ( suffix ) );
+            newArchive.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( newArchive.result (), int ( QDialog::Accepted ) );
+            QCOMPARE ( newArchive.plans.constFirst ().format, suffix );
+            QVERIFY ( newArchive.plans.constFirst ().path.endsWith ( "." + suffix ) );
+            PackDialog reopened ( window.get (), prefs, { text } );
+            QCOMPARE ( reopened.findChild<QComboBox*> ( "packFormat" )->currentData ().toString (), suffix );
+            SettingsDialog settings ( window.get (), prefs, 4 );
+            QCOMPARE ( settings.findChild<QComboBox*> ( "opt-format" )->currentData ().toString (), suffix );
+        }
+        PackDialog custom ( window.get (), prefs, { text } );
+        auto*      output = custom.findChild<QLineEdit*> ( "packPath" );
+        auto*      format = custom.findChild<QComboBox*> ( "packFormat" );
+        const auto stem   = temp.filePath ( "保留名字" );
+        for ( const auto* compound : { "tar.gz", "tar.xz", "tar.bz2" } )
+        {
+            const auto path = QDir::toNativeSeparators ( stem + "." + compound );
+            format->setCurrentIndex ( format->findData ( compound ) );
+            output->setText ( path );
+            output->textEdited ( path );
+            format->setCurrentIndex ( format->findData ( "zip" ) );
+            QCOMPARE ( QDir::fromNativeSeparators ( output->text () ), stem + ".zip" );
+        }
+        QCOMPARE ( prefs.number ( "compressionFormat" ), 3 );
+        QCOMPARE ( prefs.number ( "compressionFormat2" ), 0 );
+        QVERIFY ( prefs.enabled ( "bandizipShortcuts" ) );
+    }
+    void archiveChecksumScope ()
+    {
+        const auto ini = temp.filePath ( "archive-checksum.ini" );
+        Window     session ( ini );
+        session.show ();
+        session.launch ( { "--browse", sample } );
+        const auto& archive = session.current ();
+        QCOMPARE ( archive.path, sample );
+        QList<Entry> stored;
+        QString      selected;
+        for ( const auto& entry : archive.entries )
+        {
+            if ( !entry.synthetic )
+                stored.append ( entry );
+            if ( selected.isEmpty () && !entry.folder )
+                selected = entry.path;
+        }
+        QVERIFY ( !selected.isEmpty () && stored.size () > 1 );
+        auto* nav = session.findChild<Navigator*> ();
+        QVERIFY ( nav );
+        nav->selectPath ( selected );
+        QCOMPARE ( nav->selection (), QStringList{ selected } );
+        QFile file ( sample );
+        QVERIFY ( file.open ( QIODevice::ReadOnly ) );
+        const auto bytes = file.readAll ();
+        file.close ();
+        for ( int pass : { 0, 1 } )
+        {
+            bool seen  = false;
+            auto watch = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "memberDigestDialog" );
+                    QVERIFY ( d );
+                    auto* check  = d->findChild<QCheckBox*> ( "checksumArchiveFiles" );
+                    auto* table  = d->findChild<QTableView*> ( "memberDigests" );
+                    auto* filter = d->findChild<QLineEdit*> ( "digestFind" );
+                    QVERIFY ( check && table && filter );
+                    QCOMPARE ( check->isChecked (), bool ( pass ) );
+                    auto* model = table->model ();
+                    auto  cell  = [ & ] ( int row, int col )
+                    {
+                        return model->index ( row, col ).data ().toString ();
+                    };
+                    auto verify = [ & ] ( int row, const QByteArray& raw, const QString& crc )
+                    {
+                        QCOMPARE ( cell ( row, 1 ).toLongLong (), raw.size () );
+                        QCOMPARE ( cell ( row, 2 ), crc.toLower () );
+                        int i = 3;
+                        for (
+                            auto algo :
+                            { QCryptographicHash::Sha1, QCryptographicHash::Sha256, QCryptographicHash::Md5 }
+                        )
+                            QCOMPARE (
+                                cell ( row, i++ ),
+                                QString::fromLatin1 ( QCryptographicHash::hash ( raw, algo ).toHex () )
+                            );
+                    };
+                    QCOMPARE ( model->rowCount (), stored.size () + pass );
+                    for ( int i = 0; i < stored.size (); ++i )
+                    {
+                        const auto& entry = stored[ i ];
+                        const auto  path  = entry.path + ( entry.folder ? "/" : "" );
+                        QCOMPARE ( QDir::fromNativeSeparators ( cell ( i + pass, 0 ) ), path );
+                        if ( entry.folder )
+                            QCOMPARE ( cell ( i + pass, 2 ), QString ( "-" ) );
+                        else
+                            verify ( i + pass, Engine ().preview ( archive, entry.path ), entry.crc );
+                    }
+                    if ( !pass )
+                    {
+                        shot ( d, "archive-members" );
+                        check->click ();
+                    }
+                    QCOMPARE ( model->rowCount (), stored.size () + 1 );
+                    QCOMPARE ( QDir::fromNativeSeparators ( cell ( 0, 0 ) ), sample );
+                    verify ( 0, bytes, Engine ().hash ( sample ).crc32 );
+                    if ( pass )
+                    {
+                        shot ( d, "archive-included" );
+                        filter->setText ( QFileInfo ( sample ).fileName () );
+                        QCOMPARE ( model->rowCount (), 1 );
+                        check->click ();
+                        QCOMPARE ( model->rowCount (), 0 );
+                        filter->clear ();
+                        QCOMPARE ( model->rowCount (), stored.size () );
+                    }
+                    seen = true;
+                }
+            );
+            session.findChild<QAction*> ( "act-hash" )->trigger ();
+            QVERIFY ( seen );
+            watch.reset ();
+            Options prefs ( ini );
+            QCOMPARE ( prefs.enabled ( "checksumArchiveFiles" ), !pass );
+            if ( !pass )
+            {
+                auto context = onModal (
+                    [ & ]
+                    {
+                        auto* d = modal ( "memberDigestDialog" );
+                        QVERIFY ( d && !d->findChild<QCheckBox*> ( "checksumArchiveFiles" ) );
+                        auto* model = d->findChild<QTableView*> ( "memberDigests" )->model ();
+                        QCOMPARE ( model->rowCount (), 1 );
+                        QCOMPARE ( QDir::fromNativeSeparators ( model->index ( 0, 0 ).data ().toString () ), selected );
+                        shot ( d, "archive-one-member" );
+                    }
+                );
+                QString secret;
+                showMemberDigests ( &session, prefs, archive, nav->selection (), secret );
+            }
+        }
+        // A folder selection must include its children, even with a different file selected earlier.
+        for ( const auto& child : stored )
+        {
+            const auto folder = child.parent ();
+            if ( child.folder || folder.isEmpty () || archive.children.value ( folder ).size () != 1 )
+                continue;
+            nav->selectPath ( folder );
+            QCOMPARE ( nav->selection (), QStringList{ folder } );
+            bool shown   = false;
+            auto context = onModal (
+                [ & ]
+                {
+                    auto* d = modal ( "memberDigestDialog" );
+                    QVERIFY ( d && !d->findChild<QCheckBox*> ( "checksumArchiveFiles" ) );
+                    auto* table = d->findChild<QTableView*> ( "memberDigests" );
+                    QVERIFY ( table && table->isColumnHidden ( 1 ) );
+                    auto* model = table->model ();
+                    QCOMPARE ( model->rowCount (), 2 );
+                    QCOMPARE ( QDir::fromNativeSeparators ( model->index ( 0, 0 ).data ().toString () ), folder + "/" );
+                    QCOMPARE ( model->index ( 0, 2 ).data ().toString (), QString ( "-" ) );
+                    QCOMPARE ( QDir::fromNativeSeparators ( model->index ( 1, 0 ).data ().toString () ), child.path );
+                    QCOMPARE ( model->index ( 1, 2 ).data ().toString (), child.crc.toLower () );
+                    shot ( d, "archive-folder" );
+                    shown = true;
+                }
+            );
+            QTimer::singleShot (
+                25,
+                &session,
+                [ & ]
+                {
+                    auto* popup = qobject_cast<QMenu*> ( QApplication::activePopupWidget () );
+                    if ( !popup )
+                        return;
+                    for ( auto* action : popup->actions () )
+                        if ( action->text () == "校验和信息..." && action->isEnabled () )
+                        {
+                            popup->setActiveAction ( action );
+                            QTest::keyClick ( popup, Qt::Key_Return );
+                            return;
+                        }
+                    popup->close ();
+                }
+            );
+            nav->contextRequested ( session.mapToGlobal ( session.rect ().center () ) );
+            QVERIFY ( shown );
+            break;
+        }
+    }
+    void trashProtection ()
+    {
+        const auto ini  = temp.filePath ( "trash.ini" );
+        const auto path = temp.filePath ( "模拟删除.zip" );
+        QVERIFY ( QFile::copy ( sample, path ) );
+        QFile source ( path );
+        QVERIFY ( source.open ( QIODevice::ReadOnly ) );
+        const auto before = source.readAll ();
+        source.close ();
+        Options prefs ( ini );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "privateShortcut", "Alt+Shift+F12" );
+        QVERIFY ( prefs.sync () );
+        auto change = [ & ] ( bool enable, bool proceed )
+        {
+            SettingsDialog settings ( window.get (), prefs, 7 );
+            settings.show ();
+            auto* field = settings.findChild<QCheckBox*> ( "opt-useTrashWhenDelete" );
+            QVERIFY ( field );
+            QCOMPARE ( field->isChecked (), !enable );
+            for ( auto* area : settings.findChildren<QScrollArea*> () )
+                if ( area->isAncestorOf ( field ) )
+                    area->ensureWidgetVisible ( field );
+            field->click ();
+            if ( !enable && proceed )
+                shot ( &settings, "trash-preference" );
+            bool asked   = false;
+            auto warning = onModal (
+                [ & ]
+                {
+                    auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    QVERIFY ( box && box->windowTitle () == "关闭回收站保护" );
+                    QVERIFY ( box->text ().contains ( "永久删除" ) );
+                    if ( !proceed )
+                        shot ( box, "trash-disable-cancel" );
+                    asked = true;
+                    answer ( box, proceed );
+                }
+            );
+            settings.findChild<QPushButton*> ( "settingsOk" )->click ();
+            QCOMPARE ( asked, !enable );
+            QCOMPARE ( settings.result () == QDialog::Accepted, proceed );
+            QCOMPARE ( field->isChecked (), enable || !proceed );
+            QCOMPARE ( Options ( ini ).enabled ( "useTrashWhenDelete", true ), enable || !proceed );
+            QCOMPARE ( Options ( ini ).get ( "privateShortcut" ).toString (), QString ( "Alt+Shift+F12" ) );
+        };
+        change ( false, false );
+        for ( int step : { 0, 1, 2 } )
+        {
+            if ( step )
+                change ( step == 2, true );
+            QList<QPair<QString, bool>> calls;
+            Window                      session (
+                ini,
+                {},
+                [ & ] ( const QString& name, bool permanent )
+                {
+                    calls.append ( { name, permanent } );
+                    return true;
+                }
+            );
+            session.show ();
+            session.launch ( { "--browse", path } );
+            for ( bool allow : { false, true } )
+            {
+                bool asked = false;
+                auto watch = onModal (
+                    [ & ]
+                    {
+                        auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                        QVERIFY ( box && box->text ().contains ( QDir::toNativeSeparators ( path ) ) );
+                        QCOMPARE (
+                            box->windowTitle (),
+                            step == 1 ? QString ( "永久删除压缩文件" ) : QString ( "删除压缩文件" )
+                        );
+                        if ( !allow && step < 2 )
+                            shot ( box, step ? "manual-permanent" : "manual-recycle" );
+                        asked = true;
+                        answer ( box, allow );
+                    }
+                );
+                session.activateWindow ();
+                QTRY_VERIFY ( session.isActiveWindow () );
+                QTest::keyClick ( &session, Qt::Key_Delete, Qt::ControlModifier );
+                QVERIFY ( asked );
+                QCOMPARE ( session.current ().path.isEmpty (), allow );
+                QCOMPARE ( calls.size (), allow ? 1 : 0 );
+                if ( allow )
+                {
+                    QCOMPARE ( calls.first ().first, path );
+                    QCOMPARE ( calls.first ().second, step == 1 );
+                }
+                QVERIFY ( source.open ( QIODevice::ReadOnly ) );
+                QCOMPARE ( source.readAll (), before );
+                source.close ();
+            }
+        }
+    }
+    void trashAfterExtraction ()
+    {
+        const auto path = temp.filePath ( "解压后删除.zip" );
+        QVERIFY ( QFile::copy ( sample, path ) );
+        const auto old = Engine ().hash ( path ).sha256;
+        for ( int pass : { 0, 1, 2, 3 } )
+        {
+            const bool recycle = pass == 0 || pass == 3;
+            const bool cancel  = pass == 1;
+            const bool skip    = pass == 3;
+            const auto ini     = temp.filePath ( QString ( "post-%1.ini" ).arg ( pass ) );
+            const auto target  = temp.filePath ( QString ( "extract-guard-%1" ).arg ( pass ) );
+            const auto output  = target + "/项目/资料/示例.txt";
+            if ( skip )
+            {
+                QVERIFY ( QDir ().mkpath ( QFileInfo ( output ).absolutePath () ) );
+                QFile sentinel ( output );
+                QVERIFY ( sentinel.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+                QVERIFY ( sentinel.write ( "keep" ) == 4 );
+            }
+            Options prefs ( ini );
+            prefs.set ( "useTrashWhenDelete", recycle );
+            prefs.set ( "afterEnabled", true );
+            prefs.set ( "after", 0 );
+            prefs.set ( "conflict", skip ? 1 : 0 );
+            QVERIFY ( prefs.sync () );
+            QList<QPair<QString, bool>> calls;
+            Window                      session (
+                ini,
+                {},
+                [ & ] ( const QString& name, bool permanent )
+                {
+                    calls.append ( { name, permanent } );
+                    return true;
+                }
+            );
+            session.show ();
+            session.launch ( { "--browse", path } );
+            bool before  = false;
+            auto extract = onModal (
+                [ & ]
+                {
+                    auto* dialog = modal ( "extractDialog" );
+                    QVERIFY ( dialog && dialog->findChild<QCheckBox*> ( "extractAfterEnabled" )->isChecked () );
+                    dialog->findChild<QComboBox*> ( "extractPath" )->setEditText ( target );
+                    dialog->findChild<QCheckBox*> ( "extractNamed" )->setChecked ( false );
+                    auto warning = onModal (
+                        [ & ]
+                        {
+                            auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                            QVERIFY (
+                                box && box->text ().contains ( recycle ? "移至回收站" : "再次询问是否永久删除" )
+                            );
+                            QVERIFY ( calls.isEmpty () );
+                            if ( pass < 2 )
+                                shot ( box, recycle ? "extract-recycle" : "extract-before-permanent" );
+                            before = true;
+                            answer ( box, true );
+                        }
+                    );
+                    dialog->findChild<QPushButton*> ( "extractStart" )->click ();
+                }
+            );
+            QTimer second;
+            bool   after = false;
+            connect (
+                &second,
+                &QTimer::timeout,
+                this,
+                [ & ]
+                {
+                    auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    if ( !box || box->windowTitle () != "永久删除压缩文件" )
+                        return;
+                    second.stop ();
+                    QVERIFY ( before && calls.isEmpty () && QFileInfo::exists ( output ) );
+                    QVERIFY ( box->text ().contains ( QDir::toNativeSeparators ( path ) ) );
+                    if ( cancel )
+                        shot ( box, "extract-after-permanent" );
+                    after = true;
+                    answer ( box, !cancel );
+                }
+            );
+            second.start ( 25 );
+            session.findChild<QAction*> ( "act-extract" )->trigger ();
+            second.stop ();
+            QVERIFY ( before );
+            QCOMPARE ( after, !recycle );
+            QCOMPARE ( calls.size (), cancel || skip ? 0 : 1 );
+            if ( !calls.isEmpty () )
+            {
+                QCOMPARE ( calls.first ().first, path );
+                QCOMPARE ( calls.first ().second, !recycle );
+            }
+            QFile extracted ( output );
+            QVERIFY ( extracted.open ( QIODevice::ReadOnly ) );
+            QCOMPARE ( extracted.readAll (), skip ? QByteArray ( "keep" ) : original );
+            QCOMPARE ( Engine ().hash ( path ).sha256, old );
+            QCOMPARE ( session.current ().path.isEmpty (), !cancel && !skip );
+        }
+    }
+    void trashWhenAdding ()
+    {
+        const auto added = temp.filePath ( "新增内容.txt" );
+        QFile      note ( added );
+        QVERIFY ( note.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+        QCOMPARE ( note.write ( original ), original.size () );
+        note.close ();
+        for ( int pass : { 0, 1, 2, 3, 4 } )
+        {
+            // 253 characters fit in a path component on NTFS. Adding ".old"
+            // fails, exercising the one-edit prompt without changing disks.
+            const bool cannotLink = pass >= 3;
+            const auto path       = temp.filePath (
+                cannotLink ? QString ( 248, 'a' ) + QString::number ( pass ) + ".zip"
+                           : QString ( "编辑副本-%1.zip" ).arg ( pass )
+            );
+            const auto ini = temp.filePath ( QString ( "trash-add-%1.ini" ).arg ( pass ) );
+            QVERIFY ( QFile::copy ( sample, path ) );
+            const auto before = Engine ().hash ( path ).sha256;
+            Options    prefs ( ini );
+            prefs.set ( "useTrashWhenDelete", pass == 0 || cannotLink );
+            QVERIFY ( prefs.sync () );
+            QStringList sent;
+            Window      session (
+                ini,
+                {},
+                [ & ] ( const QString& file, bool permanent )
+                {
+                    sent.append ( permanent ? "unexpected direct deletion" : file );
+                    return false; // Simulate a full or unavailable recycle bin.
+                }
+            );
+            session.show ();
+            session.launch ( { "--browse", path } );
+            bool noticed = false;
+            auto prompt  = onModal (
+                [ & ]
+                {
+                    auto* box = qobject_cast<QMessageBox*> ( QApplication::activeModalWidget () );
+                    QVERIFY ( box );
+                    if ( !pass )
+                    {
+                        QCOMPARE ( box->windowTitle (), QString ( "修改已保存" ) );
+                        QVERIFY ( box->detailedText ().contains ( QDir::toNativeSeparators ( path + ".old" ) ) );
+                        shot ( box, "edit-recycle-unavailable" );
+                        box->accept ();
+                    }
+                    else
+                    {
+                        QCOMPARE (
+                            box->windowTitle (),
+                            cannotLink ? QString ( "无法保留旧版本" ) : QString ( "不保留旧版本" )
+                        );
+                        QVERIFY ( box->text ().remove ( '\n' ).endsWith ( QDir::toNativeSeparators ( path ) ) );
+                        if ( pass % 2 )
+                            shot ( box, cannotLink ? "edit-no-link" : "edit-no-recycle" );
+                        answer ( box, pass % 2 == 0 );
+                    }
+                    noticed = true;
+                }
+            );
+            QTimer menu;
+            connect (
+                &menu,
+                &QTimer::timeout,
+                this,
+                [ & ]
+                {
+                    auto* popup = qobject_cast<QMenu*> ( QApplication::activePopupWidget () );
+                    if ( !popup || !popup->isVisible () )
+                        return;
+                    menu.stop ();
+                    for ( auto* action : popup->actions () )
+                        if ( action->text ().contains ( "添加到当前压缩包" ) )
+                        {
+                            popup->setActiveAction ( action );
+                            QTest::keyClick ( popup, Qt::Key_Return );
+                            return;
+                        }
+                    popup->close ();
+                    QFAIL ( "Missing add action" );
+                }
+            );
+            QMimeData files;
+            files.setUrls ( { QUrl::fromLocalFile ( added ) } );
+            QDragEnterEvent enter ( { 50, 110 }, Qt::CopyAction, &files, Qt::LeftButton, {} );
+            QApplication::sendEvent ( &session, &enter );
+            QVERIFY ( enter.isAccepted () );
+            menu.start ( 20 );
+            QDropEvent drop ( { 50, 110 }, Qt::CopyAction, &files, Qt::LeftButton, {} );
+            QApplication::sendEvent ( &session, &drop );
+            QVERIFY ( drop.isAccepted () && noticed );
+            QCOMPARE ( session.current ().index.contains ( QFileInfo ( added ).fileName () ), pass % 2 == 0 );
+            QCOMPARE ( Engine ().hash ( path ).sha256 == before, pass % 2 != 0 );
+            QCOMPARE ( Options ( ini ).enabled ( "useTrashWhenDelete", true ), pass == 0 || cannotLink );
+            QCOMPARE ( QFileInfo::exists ( path + ".old" ), pass == 0 );
+            if ( pass )
+                QVERIFY ( sent.isEmpty () );
+            else
+            {
+                QCOMPARE ( sent, QStringList{ path + ".old" } );
+                QCOMPARE ( Engine ().hash ( sent.first () ).sha256, before );
+            }
+        }
+    }
+    void inlinePackLayout ()
+    {
+        const auto ini = temp.filePath ( "pack-layout.ini" );
+        Options    prefs ( ini );
+        prefs.set ( "bandizipShortcuts", true );
+        prefs.set ( "disableRichEdit", true );
+        PackDialog dialog ( window.get (), prefs, { fixture } );
+        dialog.show ();
+        QTRY_VERIFY ( dialog.isVisible () );
+        auto* advanced = dialog.findChild<QPushButton*> ( "packAdvanced" );
+        auto* more     = dialog.findChild<QCheckBox*> ( "packMore" );
+        auto* pane     = dialog.findChild<QWidget*> ( "packAdvancedPane" );
+        auto* format   = dialog.findChild<QComboBox*> ( "packFormat" );
+        auto* volumes  = dialog.findChild<QComboBox*> ( "packVolume" );
+        auto* use      = dialog.findChild<QCheckBox*> ( "packUseComment" );
+        auto* note     = dialog.findChild<QPlainTextEdit*> ( "packComment" );
+        auto* group    = dialog.findChild<QComboBox*> ( "solidBlockMiB" );
+        auto* links    = dialog.findChild<QCheckBox*> ( "packTarHardLinks" );
+        QVERIFY ( pane && advanced && format && volumes && use && note && group && links && more );
+        QVERIFY ( more->isChecked () && !pane->isVisible () );
+        const auto originalSize = dialog.size ();
+        shot ( &dialog, "collapsed" );
+        QTest::mouseClick ( advanced, Qt::LeftButton );
+        QTRY_VERIFY ( pane->isVisible () && pane->window () == &dialog );
+        QVERIFY ( dialog.width () > originalSize.width () && dialog.height () == originalSize.height () );
+        QVERIFY ( advanced->text ().startsWith ( "«" ) && prefs.enabled ( "packAdvancedVisible" ) );
+        QVERIFY ( use->isVisible () && !group->isVisible () && !links->isVisible () );
+        shot ( &dialog, "expanded-zip" );
+        use->click ();
+        note->setPlainText ( "保存前的说明" );
+        volumes->setCurrentIndex ( 2 );
+        QVERIFY ( !note->isEnabled () && use->isEnabled () );
+        volumes->setCurrentIndex ( 0 );
+        QVERIFY ( note->isEnabled () );
+        format->setCurrentIndex ( format->findData ( "7z" ) );
+        QVERIFY ( group->isVisible () && !use->isVisible () );
+        QCOMPARE ( group->currentData ().toInt (), 512 );
+        group->setCurrentIndex ( group->findData ( 4096 ) );
+        shot ( &dialog, "expanded-7z" );
+        format->setCurrentIndex ( format->findData ( "tar" ) );
+        QVERIFY ( links->isVisible () && !links->isChecked () && !group->isVisible () );
+        links->click ();
+        shot ( &dialog, "expanded-tar" );
+        format->setCurrentIndex ( format->findData ( "gz" ) );
+        QVERIFY ( !pane->isVisible () && !advanced->isEnabled () );
+        format->setCurrentIndex ( format->findData ( "zipx" ) );
+        QVERIFY ( pane->isVisible () && note->isVisible () && use->isChecked () );
+        QCOMPARE ( note->toPlainText (), QString ( "保存前的说明" ) );
+        shot ( &dialog, "expanded-zipx" );
+        QTest::mouseClick ( more, Qt::LeftButton );
+        QVERIFY ( !pane->isVisible () && !advanced->isVisible () );
+        QVERIFY ( dialog.height () < originalSize.height () );
+        shot ( &dialog, "simple" );
+        QTest::mouseClick ( more, Qt::LeftButton );
+        QVERIFY ( !pane->isVisible () && advanced->isVisible () );
+        QCOMPARE ( dialog.size (), originalSize );
+        advanced->click ();
+        dialog.reject ();
+        QVERIFY ( prefs.enabled ( "packAdvancedVisible" ) && !prefs.enabled ( "useZipComment" ) );
+        QVERIFY ( !prefs.enabled ( "tarHardLinks" ) && prefs.number ( "solidBlockMiB", 512 ) == 512 );
+        PackDialog again ( window.get (), prefs, { fixture } );
+        again.show ();
+        QVERIFY ( again.findChild<QWidget*> ( "packAdvancedPane" )->isVisible () );
+        auto* nextFormat = again.findChild<QComboBox*> ( "packFormat" );
+        nextFormat->setCurrentIndex ( nextFormat->findData ( "tar" ) );
+        again.findChild<QCheckBox*> ( "packTarHardLinks" )->click ();
+        again.findChild<QPushButton*> ( "packStart" )->click ();
+        QCOMPARE ( again.result (), int ( QDialog::Accepted ) );
+        QVERIFY ( again.plans.constFirst ().storeHardLinks && prefs.enabled ( "tarHardLinks" ) );
+        PackDialog independent ( window.get (), prefs, { fixture } );
+        auto*      next = independent.findChild<QComboBox*> ( "packFormat" );
+        next->setCurrentIndex ( next->findData ( "zip" ) );
+        independent.findChild<QPushButton*> ( "packStart" )->click ();
+        QCOMPARE ( independent.result (), int ( QDialog::Accepted ) );
+        QVERIFY ( !independent.plans.constFirst ().storeHardLinks && prefs.enabled ( "tarHardLinks" ) );
+    }
+    void solidGroupPreference ()
+    {
+        Options prefs ( temp.filePath ( "solid-group.ini" ) );
+        prefs.set ( "format", "7z" );
+        prefs.set ( "skipIncompressible", false );
+        int previous = 512;
+        for ( const int size : { 64, -1, 0, 2048, 4096, 512 } )
+        {
+            PackDialog dialog ( window.get (), prefs, { fixture } );
+            dialog.show ();
+            auto* group = dialog.findChild<QComboBox*> ( "solidBlockMiB" );
+            QVERIFY ( group );
+            if ( !group->isVisible () )
+                dialog.findChild<QPushButton*> ( "packAdvanced" )->click ();
+            QVERIFY ( group->isVisible () );
+            QCOMPARE ( group->count (), 15 );
+            QCOMPARE ( group->currentData ().toInt (), previous );
+            if ( previous == 512 )
+                shot ( &dialog, "solid-default" );
+            group->setCurrentIndex ( group->findData ( size ) );
+            dialog.findChild<QPushButton*> ( "packStart" )->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            QCOMPARE ( dialog.plans.size (), 1 );
+            const auto& plan = dialog.plans.first ();
+            QCOMPARE ( plan.solid, size != -1 );
+            QCOMPARE ( plan.solidMiB, std::max ( 0, size ) );
+            QVERIFY ( !plan.skipIncompressible );
+            QCOMPARE ( prefs.number ( "solidBlockMiB", 512 ), size );
+            previous = size;
+        }
+    }
     void compressionOptions ()
     {
         Options        prefs ( temp.filePath ( "compression.ini" ) );
@@ -1770,7 +4126,13 @@ private slots:
         try
         {
             engine.create ( { path, { fixture }, "zipx" } );
-            window->launch ( { "--browse", path } );
+            const auto ini = dir.filePath ( "find-edit.ini" );
+            Options    editPrefs ( ini );
+            editPrefs.set ( "shareDelete", true );
+            editPrefs.sync ();
+            Window session ( ini );
+            session.show ();
+            session.launch ( { "--browse", path } );
             int  visits  = 0;
             bool warning = false;
             auto search  = onModal (
@@ -1793,7 +4155,11 @@ private slots:
                                 QVERIFY ( conflict && !warning );
                                 QVERIFY ( box->text ().contains ( "修改或移动" ) );
                                 warning = true;
-                                QVERIFY ( QFile::rename ( moved, path ) );
+                                if ( !QFile::rename ( moved, path ) )
+                                {
+                                    box->accept ();
+                                    QFAIL ( "Unable to restore moved archive" );
+                                }
                                 box->accept ();
                                 watch->start ();
                                 return;
@@ -1810,7 +4176,11 @@ private slots:
                                 text->insertPlainText ( content );
                                 if ( conflict )
                                 {
-                                    QVERIFY ( QFile::rename ( path, moved ) );
+                                    if ( !QFile::rename ( path, moved ) )
+                                    {
+                                        view->close ();
+                                        QFAIL ( "Unable to move open archive with shareDelete=true" );
+                                    }
                                     watch->start ();
                                 }
                                 else
@@ -1829,12 +4199,12 @@ private slots:
                     QVERIFY ( !d->isVisible () );
                 }
             );
-            window->findChild<QAction*> ( "act-find" )->trigger ();
+            session.findChild<QAction*> ( "act-find" )->trigger ();
             QCOMPARE ( visits, conflict ? 2 : 1 );
             QCOMPARE ( warning, conflict );
-            QCOMPARE ( window->findChild<Navigator*> ()->selection (), QStringList{ member } );
+            QCOMPARE ( session.findChild<Navigator*> ()->selection (), QStringList{ member } );
             QCOMPARE ( engine.preview ( engine.open ( path ), member ), content.toUtf8 () );
-            window->findChild<QAction*> ( "act-close" )->trigger ();
+            session.findChild<QAction*> ( "act-close" )->trigger ();
         }
         catch ( const Error& e )
         {
@@ -2094,6 +4464,12 @@ private slots:
         try
         {
             engine.create ( { path, { fixture }, "zipx" } );
+            oldFiles.clear ();
+            QFile existing ( path + ".old" );
+            QVERIFY ( existing.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) );
+            QCOMPARE ( existing.write ( "unrelated" ), 9 );
+            existing.close ();
+            const auto initial = engine.hash ( path ).sha256;
             window->launch ( { "--browse", path } );
             auto* nav = window->findChild<Navigator*> ();
             auto  act = [ & ] ( const QString& key )
@@ -2146,7 +4522,14 @@ private slots:
                 QVERIFY ( window->current ().entry ( name ).folder );
             };
             nameAction ( "folder", "入库" );
+            QCOMPARE ( oldFiles.size (), 1 );
+            QCOMPARE ( oldFiles.first (), path + " (2).old" );
+            QCOMPARE ( engine.hash ( oldFiles.first () ).sha256, initial );
+            const auto added = engine.hash ( path ).sha256;
             nameAction ( "rename", "待整理" );
+            QCOMPARE ( oldFiles.size (), 2 );
+            QCOMPARE ( engine.hash ( oldFiles.last () ).sha256, added );
+            const auto renamed = engine.hash ( path ).sha256;
             QVERIFY ( !window->current ().index.contains ( "入库" ) );
             shot ( window.get (), "zipx-folder" );
             auto remove = [ & ] ( QMessageBox::ButtonRole role )
@@ -2170,8 +4553,13 @@ private slots:
                 QVERIFY ( asked );
             };
             remove ( QMessageBox::RejectRole );
+            QCOMPARE ( oldFiles.size (), 2 );
             QVERIFY ( engine.open ( path ).index.contains ( "待整理" ) );
             remove ( QMessageBox::AcceptRole );
+            QCOMPARE ( oldFiles.size (), 3 );
+            QCOMPARE ( engine.hash ( oldFiles.last () ).sha256, renamed );
+            QVERIFY ( existing.open ( QIODevice::ReadOnly ) );
+            QCOMPARE ( existing.readAll (), QByteArray ( "unrelated" ) );
             const auto saved = engine.open ( path );
             QVERIFY ( !saved.index.contains ( "待整理" ) );
             QVERIFY ( saved.index.contains ( "项目/资料/示例.txt" ) );
@@ -3193,6 +5581,76 @@ private slots:
         }
         if ( replace )
             QCOMPARE ( nav->selection (), QStringList{ member } );
+    }
+    void parallelBatchExecution ()
+    {
+        QTemporaryDir dir;
+        QVERIFY ( dir.isValid () );
+        QStringList                archives;
+        QHash<QString, QByteArray> expected;
+        for ( int i = 0; i < 4; ++i )
+        {
+            const QString srcDir = dir.filePath ( QString ( "src_%1" ).arg ( i ) );
+            QVERIFY ( QDir ().mkpath ( srcDir ) );
+            const QString    filePath = srcDir + QString ( "/data_%1.txt" ).arg ( i );
+            const QByteArray payload =
+                QByteArray ( QString ( "AstraZip parallel payload %1\n" ).arg ( i ).toUtf8 () ).repeated ( 256 );
+            QFile f ( filePath );
+            QVERIFY ( f.open ( QIODevice::WriteOnly ) );
+            QCOMPARE ( f.write ( payload ), payload.size () );
+            f.close ();
+            const QString zipPath = dir.filePath ( QString ( "batch_%1.zip" ).arg ( i ) );
+            Engine ().create ( { zipPath, { filePath }, "zip" } );
+            archives.append ( zipPath );
+            expected.insert ( QString ( "batch_%1/data_%1.txt" ).arg ( i ), payload );
+        }
+        const QString outDir = dir.filePath ( "out" );
+        QVERIFY ( QDir ().mkpath ( outDir ) );
+        bool ranExtract = false;
+        auto extPrompt  = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "batchDialog" );
+                if ( !d )
+                    return;
+                d->findChild<QComboBox*> ( "batchMode" )->setCurrentIndex ( 1 );
+                d->findChild<QLineEdit*> ( "batchPath" )->setText ( QDir::toNativeSeparators ( outDir ) );
+                d->findChild<QPushButton*> ( "batchRun" )->click ();
+                ranExtract = true;
+                d->close ();
+            }
+        );
+        QStringList launchArgs{ "--named" };
+        launchArgs.append ( archives );
+        window->launch ( launchArgs );
+        QVERIFY ( ranExtract );
+        for ( auto it = expected.cbegin (); it != expected.cend (); ++it )
+        {
+            QFile f ( outDir + "/" + it.key () );
+            QVERIFY2 ( f.open ( QIODevice::ReadOnly ), qPrintable ( f.fileName () ) );
+            QCOMPARE ( f.readAll (), it.value () );
+        }
+        bool ranCheck  = false;
+        auto chkPrompt = onModal (
+            [ & ]
+            {
+                auto* d = modal ( "batchDialog" );
+                if ( !d )
+                    return;
+                d->findChild<QComboBox*> ( "batchMode" )->setCurrentIndex ( 3 );
+                d->findChild<QPushButton*> ( "batchRun" )->click ();
+                auto* list = d->findChild<QTreeWidget*> ( "batchFiles" );
+                QVERIFY ( list && list->topLevelItemCount () == 4 );
+                for ( int i = 0; i < 4; ++i )
+                    QCOMPARE ( list->topLevelItem ( i )->text ( 2 ), QString ( "测试通过" ) );
+                ranCheck = true;
+                d->close ();
+            }
+        );
+        QStringList checkArgs{ "--check" };
+        checkArgs.append ( archives );
+        window->launch ( checkArgs );
+        QVERIFY ( ranCheck );
     }
     void cleanupTestCase ()
     {

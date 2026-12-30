@@ -1,4 +1,10 @@
+#include "adaptive.h"
 #include "archive.h"
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+#include "third_party/libdeflate/libdeflate.h"
+#include "third_party/lzma/Alloc.h"
+#include "third_party/lzma/Lzma2Enc.h"
+#endif
 #include "zipx_fixture.h"
 #include "zipx_parts.h"
 
@@ -12,13 +18,13 @@
 #include <QMutex>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QTest>
 #include <thread>
 #include <vector>
 #ifdef Q_OS_WIN
-#include <QScopeGuard>
 #include <windows.h>
 #endif
 
@@ -72,6 +78,45 @@ class ArchiveTest final : public QObject
         p.format = name.section ( '.', 1 );
         return p;
     }
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    void verifyStoredPages ( const QByteArray& raw, const QByteArray& packed, Byte property )
+    {
+        // One-file 7z envelope around exactly the stream produced above.
+        // A 0xff integer prefix selects the full 8-byte little-endian size.
+        auto put = [] ( QByteArray& dst, auto value )
+        {
+            const auto le = qToLittleEndian ( value );
+            dst.append ( reinterpret_cast<const char*> ( &le ), sizeof ( le ) );
+        };
+        auto crc = [] ( const QByteArray& a )
+        {
+            return quint32 ( libdeflate_crc32 ( 0, a.constData (), a.size () ) );
+        };
+        auto header = QByteArray::fromHex ( "010406000109ff" ); // Header, PackInfo, size
+        put ( header, quint64 ( packed.size () ) );
+        header += QByteArray::fromHex ( "00070b010001212101" ); // One LZMA2 coder
+        header += char ( property );
+        header += QByteArray::fromHex ( "0cff" );
+        put ( header, quint64 ( raw.size () ) );
+        header += QByteArray::fromHex ( "00080a01" ); // Single stream CRC
+        put ( header, crc ( raw ) );
+        header += QByteArray::fromHex ( "00000501110500780000000000" ); // UTF-16LE name "x"
+        QByteArray start;
+        put ( start, quint64 ( packed.size () ) );
+        put ( start, quint64 ( header.size () ) );
+        put ( start, crc ( header ) );
+        auto signature = QByteArray::fromHex ( "377abcaf271c0004" );
+        put ( signature, crc ( start ) );
+        const auto path = f ( "planned-copy.7z" );
+        write ( path, signature + start + packed + header );
+        QProcess seven;
+        seven.start ( Engine::executable (), { "x", "-so", "-y", "--", path } );
+        QVERIFY ( seven.waitForFinished ( 30000 ) );
+        QCOMPARE ( seven.exitStatus (), QProcess::NormalExit );
+        QVERIFY2 ( seven.exitCode () == 0, seven.readAllStandardError ().constData () );
+        QCOMPARE ( seven.readAllStandardOutput (), raw );
+    }
+#endif
 private slots:
     void initTestCase ()
     {
@@ -2784,6 +2829,109 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void smallBinaryGroups ()
+    {
+        QHash<qint64, QStringList> samples;
+        QRandomGenerator           random ( 719 );
+        for ( int n = 4096; n < 4112; ++n )
+        {
+            for ( int copy = 0; copy < 2; ++copy )
+            {
+                const auto path = f ( QString ( "group-%1-%2.bin" ).arg ( n ).arg ( copy ) );
+                QByteArray block ( n, Qt::Uninitialized );
+                for ( char& c : block )
+                    c = char ( random.generate () & 255 );
+                write ( path, block );
+                samples[ n ].append ( path );
+            }
+        }
+        constexpr qint64 MiB    = 1024 * 1024;
+        const auto       solid  = QStringLiteral ( "LZMA2:mc=8" );
+        const auto       method = [ & ]
+        {
+            return detail::documentMethod ( samples, 16 * MiB, 4000 );
+        };
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=1m:d=1m:mc=8" ) );
+        QCOMPARE ( detail::documentMethod ( samples, 16 * MiB, 1024 ), solid );
+        QCOMPARE ( detail::documentMethod ( samples, 6 * MiB, 4000 ), solid );
+        QCOMPARE ( detail::documentMethod ( samples, 80 * MiB, 4000 ), solid );
+        const auto pair = samples.take ( 4096 );
+        QCOMPARE ( method (), solid );
+        samples.insert ( 4096, pair );
+        const auto first = bytes ( pair.first () );
+        write ( pair.last (), first );
+        QCOMPARE ( method (), solid );
+        write ( pair.last (), first.mid ( 37 ) + first.left ( 37 ) );
+        QCOMPARE ( method (), solid );
+        write ( pair.last (), QByteArray ( 4096, 'a' ) );
+        QCOMPARE ( method (), solid );
+        write ( pair.last (), QByteArray ( 4096, char ( 0xff ) ) );
+        QCOMPARE ( method (), solid );
+        for ( auto it = samples.cbegin (); it != samples.cend (); ++it )
+        {
+            write ( it.value ().first (), QByteArray ( it.key (), 'a' ) );
+            write ( it.value ().last (), QByteArray ( it.key (), 'b' ) );
+        }
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=2m:d=2m:mc=16:fb=128:pb=0:lc=4" ) );
+        write ( pair.last (), bytes ( pair.first () ) );
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:mc=8:fb=128:pb=0:lc=4:mf=bt3" ) );
+        QVERIFY ( QFile::remove ( pair.last () ) );
+        QCOMPARE ( method (), solid );
+    }
+    void repeatedSnapshotDictionary ()
+    {
+        try
+        {
+            QRandomGenerator random ( 817 );
+            constexpr int    count = 512;
+            constexpr int    size  = 9216;
+            for ( int i = 0; i < count; ++i )
+            {
+                QByteArray block ( size, Qt::Uninitialized );
+                for ( auto& c : block )
+                    c = char ( random.generate () & 255 );
+                for ( const auto& copy : { "first", "second" } )
+                    write ( f ( QString ( "snapshots/%1/%2.bin" ).arg ( copy ).arg ( i ) ), block );
+            }
+            // Empty entries have no stream. Their names and attributes must
+            // stay aligned with the file list in the compressed 7z header.
+            const auto emptyFile = QStringLiteral ( "snapshots/目录/空白 🗂.txt" );
+            const auto emptyDir  = QStringLiteral ( "snapshots/目录/空文件夹" );
+            QVERIFY ( QDir ().mkpath ( f ( emptyDir ) ) );
+            write ( f ( emptyFile ), {} );
+            auto p   = pack ( "snapshots.7z" );
+            p.inputs = { f ( "snapshots" ) };
+            p.level  = 5;
+            p.solid  = true;
+            QString    encoder;
+            const auto a = engine.open ( engine.create ( p, &encoder ) );
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+            QCOMPARE ( encoder, QStringLiteral ( "astrazip-7z" ) );
+#endif
+            QCOMPARE ( a.files, 2 * count + 1 );
+            QVERIFY ( a.entry ( emptyDir ).folder );
+            QVERIFY ( !a.entry ( emptyFile ).folder );
+            QCOMPARE ( a.entry ( emptyFile ).size, 0 );
+            // Dictionary resets between snapshots nearly double this incompressible payload.
+            QVERIFY ( a.size < 2 * count * size * 6 / 10 );
+            engine.test ( a );
+            const auto dest = f ( "snapshots-check" );
+            QCOMPARE ( engine.extract ( a, { dest, {} } ).written, 2 * count + 1 );
+            QVERIFY ( QFileInfo ( dest + "/" + emptyDir ).isDir () );
+            QVERIFY ( QFileInfo ( dest + "/" + emptyFile ).isFile () );
+            QCOMPARE ( QFileInfo ( dest + "/" + emptyFile ).size (), 0 );
+            for ( int i = 0; i < count; ++i )
+                for ( const auto& copy : { "first", "second" } )
+                {
+                    const auto name = QString ( "snapshots/%1/%2.bin" ).arg ( copy ).arg ( i );
+                    QCOMPARE ( bytes ( dest + '/' + name ), bytes ( f ( name ) ) );
+                }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message ) );
+        }
+    }
     void adaptiveCompression ()
     {
         try
@@ -3140,6 +3288,180 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    void plannedCopyBoundaries_data ()
+    {
+        QTest::addColumn<int> ( "tail" );
+        QTest::addColumn<int> ( "threads" );
+        QTest::addColumn<bool> ( "hc" );
+        QTest::newRow ( "bt4-one-byte" ) << 1 << 1 << false;
+        QTest::newRow ( "hc4-before-1k" ) << 1023 << 1 << true;
+        QTest::newRow ( "hc4-after-1k" ) << 1025 << 1 << true;
+        QTest::newRow ( "hc4-before-2k" ) << 2047 << 1 << true;
+        QTest::newRow ( "hc4-after-2k" ) << 2049 << 1 << true;
+        QTest::newRow ( "bt4-parallel" ) << 4095 << 2 << false;
+        QTest::newRow ( "hc4-wrap" ) << 4097 << 1 << true;
+        QTest::newRow ( "hc4-one-short" ) << 65535 << 1 << true;
+        QTest::newRow ( "hc4-copy-only" ) << 65536 << 2 << true;
+        QTest::newRow ( "hc4-copy-plus-tail" ) << 65537 << 2 << true;
+    }
+    void plannedCopyBoundaries ()
+    {
+        QFETCH ( int, tail );
+        QFETCH ( int, threads );
+        QFETCH ( bool, hc );
+        // Two independently reset blocks. Rotate the repeated spans to make
+        // their matches cross both page boundaries and sparse hash-chain strides.
+        constexpr int    chunk = 65536;
+        QByteArray       raw;
+        QRandomGenerator rng ( 20261230 );
+        auto             noise = [ & ] ( int length )
+        {
+            QByteArray result ( length, Qt::Uninitialized );
+            for ( auto& byte : result )
+                byte = char ( rng.generate () );
+            return result;
+        };
+        for ( int n = 0; n < 2; ++n )
+        {
+            const auto first = noise ( chunk );
+            const auto next  = noise ( 3 * chunk );
+            raw += first + first.mid ( 17 ) + first.left ( 17 ) + next;
+            raw += next.right ( chunk - 31 ) + next.mid ( 2 * chunk, 31 );
+        }
+        raw += noise ( tail );
+
+        CLzma2EncProps props;
+        Lzma2EncProps_Init ( &props );
+        props.blockSize              = 6 * chunk;
+        props.lzmaProps.dictSize     = 2 * chunk;
+        props.lzmaProps.algo         = 1;
+        props.lzmaProps.btMode       = hc ? 0 : 1;
+        props.lzmaProps.numHashBytes = 4;
+        props.lzmaProps.numThreads   = hc ? 1 : threads;
+        props.numBlockThreads_Max    = threads;
+        props.numTotalThreads        = threads * props.lzmaProps.numThreads;
+        // Drive the SDK directly without relying on the large-file heuristic.
+        // The first and middle runs are random. Preserve the two rotated runs.
+        static std::atomic_int plans;
+        plans          = 0;
+        props.planCopy = [] ( const Byte*, size_t size, Byte* pages, size_t pageSize )
+        {
+            ++plans;
+            for ( size_t i = 0; i < size / pageSize; ++i )
+            {
+                const auto begin = i * pageSize;
+                const auto end   = begin + pageSize;
+                pages[ i ]       = end <= chunk || ( begin >= 2 * chunk && end <= 5 * chunk );
+            }
+        };
+        auto enc = Lzma2Enc_Create ( &g_Alloc, &g_Alloc );
+        QVERIFY ( enc );
+        const auto cleanup = qScopeGuard (
+            [ & ]
+            {
+                Lzma2Enc_Destroy ( enc );
+            }
+        );
+        QCOMPARE ( Lzma2Enc_SetProps ( enc, &props ), SZ_OK );
+        Lzma2Enc_SetDataSize ( enc, raw.size () );
+        const Byte property = Lzma2Enc_WriteProperties ( enc );
+        QByteArray packed ( raw.size () + chunk, Qt::Uninitialized );
+        size_t     size = size_t ( packed.size () );
+        QCOMPARE (
+            Lzma2Enc_Encode2 (
+                enc,
+                nullptr,
+                reinterpret_cast<Byte*> ( packed.data () ),
+                &size,
+                nullptr,
+                reinterpret_cast<const Byte*> ( raw.constData () ),
+                raw.size (),
+                nullptr
+            ),
+            SZ_OK
+        );
+        QCOMPARE ( plans.load (), tail < chunk ? 2 : 3 );
+        packed.resize ( qsizetype ( size ) );
+        // A real 64 KiB COPY with a dictionary reset, then compressed data
+        // using that dictionary. Raw fallback on the entire input must fail.
+        constexpr int compressed = chunk + 3;
+        QVERIFY ( packed.size () > compressed + 6 && packed.size () < raw.size () - 3 * chunk );
+        QVERIFY ( packed.startsWith ( QByteArray::fromHex ( "01ffff" ) ) );
+        QCOMPARE ( packed.mid ( 3, chunk ), raw.left ( chunk ) );
+        // Stop the rotated match exactly at the next COPY run. A full decode
+        // alone also succeeds when the encoder misses this planned boundary.
+        QCOMPARE ( packed.mid ( compressed, 3 ), QByteArray::fromHex ( "c0ffff" ) );
+        const int encoded = 1 + qFromBigEndian<quint16> ( packed.constData () + compressed + 3 );
+        const int stored  = compressed + 6 + encoded;
+        QCOMPARE ( packed.mid ( stored, 3 ), QByteArray::fromHex ( "02ffff" ) );
+        QCOMPARE ( packed.mid ( stored + 3, chunk ), raw.mid ( 2 * chunk, chunk ) );
+
+        verifyStoredPages ( raw, packed, property );
+    }
+    void plannedCopyWorkerCapacity ()
+    {
+        // Two stored pages followed by one incompressible page make LZMA2
+        // emit two COPY headers per triplet. At 1 KiB per page this exceeds
+        // the default per-worker reserve, even with ample caller space.
+        constexpr int    block = 3 * 131072;
+        QByteArray       raw ( 2 * block, Qt::Uninitialized );
+        QRandomGenerator rng ( 20261230 );
+        for ( auto& byte : raw )
+            byte = char ( rng.generate () );
+
+        CLzma2EncProps props;
+        Lzma2EncProps_Init ( &props );
+        props.blockSize              = block;
+        props.lzmaProps.dictSize     = 131072;
+        props.lzmaProps.algo         = 1;
+        props.lzmaProps.btMode       = 0;
+        props.lzmaProps.numHashBytes = 4;
+        props.lzmaProps.numThreads   = 1;
+        props.numBlockThreads_Max    = 2;
+        props.numTotalThreads        = 2;
+        static std::atomic_int plans;
+        plans          = 0;
+        props.planCopy = [] ( const Byte*, size_t size, Byte* pages, size_t pageSize )
+        {
+            ++plans;
+            for ( size_t i = 0; i < size / pageSize; ++i )
+                pages[ i ] = i % 3 != 2;
+        };
+
+        auto enc = Lzma2Enc_Create ( &g_Alloc, &g_Alloc );
+        QVERIFY ( enc );
+        const auto cleanup = qScopeGuard (
+            [ & ]
+            {
+                Lzma2Enc_Destroy ( enc );
+            }
+        );
+        QCOMPARE ( Lzma2Enc_SetProps ( enc, &props ), SZ_OK );
+        Lzma2Enc_SetDataSize ( enc, raw.size () );
+        const Byte property = Lzma2Enc_WriteProperties ( enc );
+        QByteArray packed ( raw.size () + raw.size () / 8, Qt::Uninitialized );
+        size_t     size = size_t ( packed.size () );
+        QCOMPARE (
+            Lzma2Enc_Encode2 (
+                enc,
+                nullptr,
+                reinterpret_cast<Byte*> ( packed.data () ),
+                &size,
+                nullptr,
+                reinterpret_cast<const Byte*> ( raw.constData () ),
+                raw.size (),
+                nullptr
+            ),
+            SZ_OK
+        );
+        QCOMPARE ( plans.load (), 2 );
+        QVERIFY ( size > size_t ( raw.size () ) );
+
+        packed.resize ( qsizetype ( size ) );
+        verifyStoredPages ( raw, packed, property );
+    }
+#endif
     void solidLzma2Blocks ()
     {
         try

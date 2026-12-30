@@ -27,7 +27,8 @@ SRes LzmaEnc_PrepareForLzma2(CLzmaEncHandle p, ISeqInStreamPtr inStream, UInt32 
 SRes LzmaEnc_MemPrepare(CLzmaEncHandle p, const Byte *src, SizeT srcLen,
     UInt32 keepWindowSize, ISzAllocPtr alloc, ISzAllocPtr allocBig);
 SRes LzmaEnc_CodeOneMemBlock(CLzmaEncHandle p, BoolInt reInit,
-    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize);
+    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize, UInt32 nextCopy);
+SRes LzmaEnc_AdvanceCopy(CLzmaEncHandle p, UInt32 size);
 const Byte *LzmaEnc_GetCurBuf(CLzmaEncHandle p);
 void LzmaEnc_Finish(CLzmaEncHandle p);
 void LzmaEnc_SaveState(CLzmaEncHandle p);
@@ -2389,10 +2390,8 @@ void LzmaEnc_Destroy(CLzmaEncHandle p, ISzAllocPtr alloc, ISzAllocPtr allocBig)
 }
 
 
-Z7_NO_INLINE
-static SRes LzmaEnc_CodeOneBlock(CLzmaEnc *p, UInt32 maxPackSize, UInt32 maxUnpackSize)
+static SRes LzmaEnc_InitMatchFinder(CLzmaEnc *p)
 {
-  UInt32 nowPos32, startPos32;
   if (p->needInit)
   {
     #ifndef Z7_ST
@@ -2404,6 +2403,31 @@ static SRes LzmaEnc_CodeOneBlock(CLzmaEnc *p, UInt32 maxPackSize, UInt32 maxUnpa
     p->matchFinder.Init(p->matchFinderObj);
     p->needInit = 0;
   }
+  return SZ_OK;
+}
+
+/* Direct input only. A COPY still contributes to the dictionary, even if a
+   later compressed chunk references data near the start of this span. */
+SRes LzmaEnc_AdvanceCopy(CLzmaEncHandle p, UInt32 size)
+{
+  if (!size || p->additionalOffset != 0)
+    return SZ_ERROR_FAIL;
+  RINOK(LzmaEnc_InitMatchFinder(p))
+  if (p->matchFinder.GetNumAvailableBytes(p->matchFinderObj) < size)
+    return SZ_ERROR_FAIL;
+  if (!MFB.btMode && MFB.numHashBytes == 4 && p->matchFinderObj == &MFB)
+    Hc4_MatchFinder_SkipStored(&MFB, size);
+  else
+    p->matchFinder.Skip(p->matchFinderObj, size);
+  p->nowPos64 += size;
+  return CheckErrors(p);
+}
+
+Z7_NO_INLINE
+static SRes LzmaEnc_CodeOneBlock(CLzmaEnc *p, UInt32 maxPackSize, UInt32 maxUnpackSize)
+{
+  UInt32 nowPos32, startPos32;
+  RINOK(LzmaEnc_InitMatchFinder(p))
 
   if (p->finished)
     return p->result;
@@ -2962,7 +2986,7 @@ const Byte *LzmaEnc_GetCurBuf(CLzmaEncHandle p)
 
 // (desiredPackSize == 0) is not allowed
 SRes LzmaEnc_CodeOneMemBlock(CLzmaEncHandle p, BoolInt reInit,
-    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize)
+    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize, UInt32 nextCopy)
 {
   // GET_CLzmaEnc_p
   UInt64 nowPos64;
@@ -2985,6 +3009,10 @@ SRes LzmaEnc_CodeOneMemBlock(CLzmaEncHandle p, BoolInt reInit,
   p->rc.outStream = &outStream.vt;
   nowPos64 = p->nowPos64;
   
+  /* Finish at the next COPY page when the current match path is drained.
+     Keep the normal safety margin and the original LZMA2 size ceiling. */
+  if (nextCopy && nextCopy < *unpackSize && *unpackSize - nextCopy > kNumOpts + 300)
+    *unpackSize = nextCopy + kNumOpts + 300;
   res = LzmaEnc_CodeOneBlock(p, desiredPackSize, *unpackSize);
   
   *unpackSize = (UInt32)(p->nowPos64 - nowPos64);

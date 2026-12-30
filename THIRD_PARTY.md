@@ -1,6 +1,6 @@
 # Third-party notices
 
-The application code is licensed under LicenseRef-MIT-NC-No-Rust. Each component below retains its own license. Windows releases carry license texts in the licenses directory. Debian packages use system libraries unless a component is identified as bundled.
+Original application code is covered by the [custom license](LICENSE). Each component below retains its own license. Windows releases carry license texts in the licenses directory. Debian packages use system libraries unless a component is identified as bundled.
 
 ## Desktop runtime
 
@@ -14,7 +14,7 @@ The Debian package ships two AstraZip executables. Both include the same archive
 
 ## Archives
 
-The embedded 7z container reader, LZMA2 encoder and decoder in `zip/third_party/lzma` use public-domain C and x86-64 assembly sources by Igor Pavlov from the [7-Zip LZMA SDK 26.06](https://www.7-zip.org/sdk.html). The [source archive](https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z) has SHA-256 `1d9da340870b12712e9068be178a4436fbad785486b62aed6e2aa88ea1e3bb65`. Builds without the optional Windows x64 assembler use the 7-Zip handler for LZMA2.
+The embedded 7z container reader, LZMA2 encoder and decoder in `zip/third_party/lzma` use public-domain C and x86-64 assembly sources by Igor Pavlov from the [7-Zip LZMA SDK 26.06](https://www.7-zip.org/sdk.html). The [source archive](https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z) has SHA-256 `1d9da340870b12712e9068be178a4436fbad785486b62aed6e2aa88ea1e3bb65`. AstraZip adds an optional page planner, sparse HC4 indexing for stored data, dynamic LZMA2 block boundaries and Windows x64 exception unwinding to those sources. Builds without the Windows x64 assembler still encode standard 7z files in-process on Windows and Linux. They use the 7-Zip handler for LZMA2 decoding.
 
 The ALZ method 1 decoder in `zip/alzbzip.h` is part of AstraZip. It implements the bitstream described in the [ALZ format notes, section 5.1](https://github.com/alkegi/docs/blob/master/alz.md#51-alz-modified-bzip2). It adds no third-party runtime or library.
 

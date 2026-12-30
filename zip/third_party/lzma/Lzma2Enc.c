@@ -25,6 +25,7 @@
 #define LZMA2_DIC_SIZE_FROM_PROP(p) (((UInt32)2 | ((p) & 1)) << ((p) / 2 + 11))
 
 #define LZMA2_PACK_SIZE_MAX (1 << 16)
+#define AZ_COPY_PAGE_SIZE 1024
 #define LZMA2_COPY_CHUNK_SIZE LZMA2_PACK_SIZE_MAX
 #define LZMA2_UNPACK_SIZE_MAX (1 << 21)
 #define LZMA2_KEEP_WINDOW_SIZE LZMA2_UNPACK_SIZE_MAX
@@ -116,7 +117,8 @@ SRes LzmaEnc_PrepareForLzma2(CLzmaEncHandle p, ISeqInStreamPtr inStream, UInt32 
 SRes LzmaEnc_MemPrepare(CLzmaEncHandle p, const Byte *src, SizeT srcLen,
     UInt32 keepWindowSize, ISzAllocPtr alloc, ISzAllocPtr allocBig);
 SRes LzmaEnc_CodeOneMemBlock(CLzmaEncHandle p, BoolInt reInit,
-    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize);
+    Byte *dest, size_t *destLen, UInt32 desiredPackSize, UInt32 *unpackSize, UInt32 nextCopy);
+SRes LzmaEnc_AdvanceCopy(CLzmaEncHandle p, UInt32 size);
 const Byte *LzmaEnc_GetCurBuf(CLzmaEncHandle p);
 void LzmaEnc_Finish(CLzmaEncHandle p);
 void LzmaEnc_SaveState(CLzmaEncHandle p);
@@ -127,7 +129,7 @@ UInt32 LzmaEnc_GetNumAvailableBytes(CLzmaEncHandle p);
 */
 
 static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
-    size_t *packSizeRes, ISeqOutStreamPtr outStream)
+    size_t *packSizeRes, ISeqOutStreamPtr outStream, UInt32 copySize, UInt32 nextCopy)
 {
   const size_t packSizeLimit = *packSizeRes;
   size_t packSize = packSizeLimit;
@@ -140,16 +142,25 @@ static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
     return SZ_ERROR_OUTPUT_EOF;
   packSize -= lzHeaderSize;
   
-  LzmaEnc_SaveState(p->enc);
-  res = LzmaEnc_CodeOneMemBlock(p->enc, p->needInitState,
-      outBuf + lzHeaderSize, &packSize, LZMA2_PACK_SIZE_MAX, &unpackSize);
+  if (copySize)
+  {
+    RINOK(LzmaEnc_AdvanceCopy(p->enc, copySize))
+    unpackSize = copySize;
+    res = SZ_OK;
+  }
+  else
+  {
+    LzmaEnc_SaveState(p->enc);
+    res = LzmaEnc_CodeOneMemBlock(p->enc, p->needInitState,
+        outBuf + lzHeaderSize, &packSize, LZMA2_PACK_SIZE_MAX, &unpackSize, nextCopy);
+  }
   
   PRF(printf("\npackSize = %7d unpackSize = %7d  ", packSize, unpackSize));
 
   if (unpackSize == 0)
     return res;
 
-  if (res == SZ_ERROR_OUTPUT_EOF
+  if (copySize || res == SZ_ERROR_OUTPUT_EOF
       || (res == SZ_OK && (packSize + 2 >= unpackSize || packSize > (1 << 16))))
   {
     size_t destPos = 0;
@@ -180,7 +191,8 @@ static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
       /* needInitState = True; */
     }
     
-    LzmaEnc_RestoreState(p->enc);
+    if (!copySize)
+      LzmaEnc_RestoreState(p->enc);
     return SZ_OK;
   }
 
@@ -228,6 +240,7 @@ void Lzma2EncProps_Init(CLzma2EncProps *p)
   p->numBlockThreads_Max = -1;
   p->numTotalThreads = -1;
   p->numThreadGroups = 0;
+  p->planCopy = NULL;
 }
 
 void Lzma2EncProps_Normalize(CLzma2EncProps *p)
@@ -539,6 +552,8 @@ static SRes Lzma2Enc_EncodeMt1(
   {
     SRes res = SZ_OK;
     SizeT inSizeCur = 0;
+    const size_t page = AZ_COPY_PAGE_SIZE;
+    Byte *copyPages = NULL;
 
     Lzma2EncInt_InitBlock(p);
     
@@ -580,15 +595,44 @@ static SRes Lzma2Enc_EncodeMt1(
           me->allocBig))
     }
 
+    /* Only consider complete pages of a bounded, already resident input block. */
+    if (me->props.planCopy && inData && !inStream && inSizeCur >= LZMA2_COPY_CHUNK_SIZE)
+    {
+      copyPages = (Byte *)ISzAlloc_Alloc(me->alloc, inSizeCur / page);
+      if (copyPages)
+        me->props.planCopy(inData + (size_t)unpackTotal, inSizeCur, copyPages, page);
+    }
     for (;;)
     {
+      UInt32 copySize = 0, nextCopy = 0;
       size_t packSize = LZMA2_CHUNK_SIZE_COMPRESSED_MAX;
+      if (copyPages)
+      {
+        const size_t pos = (size_t)p->srcPos;
+        size_t i = pos / page;
+        while (i < inSizeCur / page && copyPages[i] && i * page < pos + LZMA2_COPY_CHUNK_SIZE)
+          ++i;
+        if (i * page >= pos + page)
+        {
+          const size_t span = i * page - pos;
+          copySize = span >= LZMA2_COPY_CHUNK_SIZE ? LZMA2_COPY_CHUNK_SIZE : (UInt32)span;
+        }
+        else
+        {
+          for (i = pos / page + 1; i + 1 < inSizeCur / page && i * page < pos + LZMA2_UNPACK_SIZE_MAX; ++i)
+            if (copyPages[i] && copyPages[i + 1])
+            {
+              nextCopy = (UInt32)(i * page - pos);
+              break;
+            }
+        }
+      }
       if (outBuf)
         packSize = outLim - (size_t)packTotal;
       
       res = Lzma2EncInt_EncodeSubblock(p,
           outBuf ? outBuf + (size_t)packTotal : me->tempBufLzma, &packSize,
-          outBuf ? NULL : outStream);
+          outBuf ? NULL : outStream, copySize, nextCopy);
       
       if (res != SZ_OK)
         break;
@@ -610,6 +654,7 @@ static SRes Lzma2Enc_EncodeMt1(
         break;
     }
     
+    ISzAlloc_Free(me->alloc, copyPages);
     LzmaEnc_Finish(p->enc);
     
     unpackTotal += p->srcPos;
@@ -765,7 +810,12 @@ SRes Lzma2Enc_Encode2(CLzma2EncHandle p,
       return SZ_ERROR_PARAM; /* SZ_ERROR_MEM */
 
     {
-      const size_t destBlockSize = p->mtCoder.blockSize + (p->mtCoder.blockSize >> 10) + 16;
+      /* Explicit page cuts can add a COPY header on each side of a cut.
+         Retain the normal SDK reserve for streams without a page plan. */
+      const size_t reserve = p->props.planCopy
+          ? (p->mtCoder.blockSize / AZ_COPY_PAGE_SIZE + 1) * 6
+          : (p->mtCoder.blockSize >> 10);
+      const size_t destBlockSize = p->mtCoder.blockSize + reserve + 16;
       if (destBlockSize < p->mtCoder.blockSize)
         return SZ_ERROR_PARAM;
       if (p->outBufSize != destBlockSize)

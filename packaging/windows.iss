@@ -42,7 +42,10 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\*"; DestDir: "{app}"; Excludes: "Data"; Flags: ignoreversion recursesubdirs createallsubdirs
+#if App == "AstraZip"
+Source: "{#Payload}\Data\AstraZip.ini"; DestDir: "{app}\Data"; Flags: onlyifdoesntexist uninsneveruninstall
+#endif
 
 [Icons]
 Name: "{autoprograms}\{#App}"; Filename: "{app}\{#App}.exe"; WorkingDir: "{app}"

@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [string]$SevenZip="$env:ProgramFiles\7-Zip",
     [string]$Iscc='ISCC.exe',
-    [string]$Version='2.0.0',
+    [string]$Version='2.0.1',
     [switch]$StageOnly,
     [switch]$Update
 )
@@ -105,6 +105,11 @@ Get-ChildItem -LiteralPath "$root\licenses" -File | Where-Object {
 if ($kind -eq 'lyrics') {Copy-BundleFile "$root\lyrics\art\Lucide.txt" 'licenses'}
 if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libdeflate\COPYING" 'licenses\libdeflate'}
 if ($kind -eq 'zip') {Copy-BundleFile "$root\zip\third_party\libzpaq\COPYING" 'licenses\libzpaq'}
+if ($kind -eq 'zip' -and -not $Update) {
+    # A new portable package starts with public key bindings only.
+    [IO.Directory]::CreateDirectory("$stage\Data") | Out-Null
+    [IO.File]::Copy("$PSScriptRoot\bandizip-keys.ini", "$stage\Data\AstraZip.ini", $false)
+}
 if ($kind -eq 'view') {
     Copy-Item -LiteralPath "$root\codecs\licenses" -Destination "$stage\licenses\AstraImageFormats" -Recurse -Force
 }

@@ -39,6 +39,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScopeGuard>
+#include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSemaphore>
@@ -1526,6 +1527,106 @@ private slots:
         }
         QVERIFY ( table->isVisible () );
     }
+    void iconGrid ()
+    {
+        // A short item at either end used to determine every caption's width.
+        Archive archive;
+        archive.path            = "旅行.zip";
+        const QString itinerary = "行程安排";
+        const QString routes    = "Citywalk 旅行计划与城市漫步参考路线（修订版）";
+        const QString longFile  = QString ( "travel-itinerary-" ).repeated ( 5 ) + "2026.pdf";
+        for ( const auto& name : QStringList{ itinerary, routes, longFile, "a.md" } )
+        {
+            const auto n = int ( archive.entries.size () );
+            archive.children[ {} ].append ( n );
+            archive.index.insert ( name, n );
+            archive.entries.append ( Entry{ .path = name, .folder = n < 2, .encrypted = n == 3 } );
+        }
+        Options    prefs ( temp.filePath ( "grid.ini" ) );
+        const int  previous = colors ().dark ? 2 : 1;
+        const auto restore  = qScopeGuard (
+            [ & ]
+            {
+                prefs.set ( "theme", previous );
+                applyTheme ( prefs );
+            }
+        );
+        prefs.set ( "tree", false );
+        prefs.set ( "previewSize", 80 );
+        for ( int theme : { 2, 1 } )
+        {
+            prefs.set ( "theme", theme );
+            applyTheme ( prefs );
+            Navigator nav ( prefs );
+            nav.resize ( 660, 360 );
+            nav.show ();
+            nav.activateWindow ();
+            nav.display ( &archive );
+            auto* grid = nav.findChild<QListView*> ( "fileIcons" );
+            QVERIFY ( grid );
+            for ( int mode : { 2, 3 } )
+            {
+                nav.setView ( mode );
+                nav.selectPath ( routes );
+                QTRY_VERIFY ( grid->isVisible () );
+                QTRY_COMPARE ( nav.selection (), QStringList{ routes } );
+                const auto index = grid->currentIndex ();
+                QCOMPARE ( index.data ().toString (), routes );
+                QVERIFY ( index.data ( Qt::ToolTipRole ).toString ().contains ( routes ) );
+                const auto box  = grid->visualRect ( index );
+                const int  line = grid->fontMetrics ().height ();
+                QVERIFY ( box.height () >= grid->iconSize ().height () + 2 * line );
+                const auto other = grid->visualRect ( grid->model ()->index ( index.row () ^ 1, 0 ) );
+                QVERIFY ( !other.intersects ( box ) );
+                // Check both painted caption lines, not just the model text.
+                for ( int i : { 0, 1 } )
+                {
+                    QRect label ( box.left () + 9, box.bottom () - 8 - ( 2 - i ) * line, box.width () - 18, line );
+                    QCOMPARE ( grid->indexAt ( label.center () ), index );
+                    const QImage pixels = grid->viewport ()->grab ( label ).toImage ();
+                    int          ink    = 0;
+                    for ( int y = 0; y < pixels.height (); ++y )
+                        for ( int x = 0; x < pixels.width (); ++x )
+                        {
+                            const int grey = qGray ( pixels.pixel ( x, y ) );
+                            if ( theme == 2 ? grey > 165 : grey < 110 )
+                                ++ink;
+                        }
+                    QVERIFY ( ink > 10 );
+                }
+                const auto stem = QString ( "grid-%1-%2" ).arg ( theme ).arg ( mode );
+                shot ( grid, stem );
+                QTest::mouseClick ( grid->viewport (), Qt::LeftButton, Qt::NoModifier, other.center () );
+                QCOMPARE ( nav.selection (), QStringList{ itinerary } );
+                nav.selectCurrentFolder ();
+                QCOMPARE ( nav.directory (), itinerary );
+                nav.up ();
+                QVERIFY ( nav.directory ().isEmpty () );
+                nav.selectPath ( longFile );
+                const auto  fileIndex = grid->currentIndex ();
+                const auto  fileBox   = grid->visualRect ( fileIndex );
+                const QRect tail ( fileBox.left () + 9, fileBox.bottom () - 8 - line, fileBox.width () - 18, line );
+                // A change only to the extension must reach the last line.
+                const auto before = grid->viewport ()->grab ( tail ).toImage ();
+                auto&      entry  = archive.entries[ archive.index.value ( longFile ) ];
+                entry.path.replace ( ".pdf", ".txt" );
+                const auto after = grid->viewport ()->grab ( tail ).toImage ();
+                entry.path       = longFile;
+                QVERIFY ( after != before );
+                auto* model = qobject_cast<Listing*> ( grid->model () );
+                QVERIFY ( model );
+                QImage preview ( 64, 64, QImage::Format_RGB32 );
+                preview.fill ( QColor ( "#007777" ) );
+                model->setThumb ( fileIndex.row (), preview );
+                const auto center =
+                    QPoint ( fileBox.center ().x (), fileBox.top () + 6 + grid->iconSize ().height () / 2 );
+                const auto sample = grid->viewport ()->grab ( QRect ( center, QSize ( 1, 1 ) ) ).toImage ();
+                QCOMPARE ( sample.pixelColor ( 0, 0 ), QColor ( "#007777" ) );
+                nav.setView ( 1 );
+                QCOMPARE ( nav.selection (), QStringList{ longFile } );
+            }
+        }
+    }
     void keyboardBoundaries ()
     {
         Archive archive;
@@ -1659,9 +1760,13 @@ private slots:
     void formatProfiles ()
     {
         const auto ini = temp.filePath ( "profiles.ini" );
+        // Seed saved profiles so 2 and 3 remain selectable on a single-core host.
+        constexpr int initialThreads[]{ 2, 3, 6 };
         {
             Options prefs ( ini );
-            prefs.set ( "threads", 6 );
+            prefs.set ( "threads", initialThreads[ 2 ] );
+            prefs.set ( "packThreads-zip", initialThreads[ 0 ] );
+            prefs.set ( "packThreads-zipx", initialThreads[ 1 ] );
             prefs.set ( "bandizipShortcuts", true );
             prefs.set ( "privateShortcut", "Alt+Shift+F12" );
             prefs.set ( "nonDefaultColumn", 47 );
@@ -1710,12 +1815,14 @@ private slots:
                 auto* comment  = advanced->findChild<QTextEdit*> ( "packComment" );
                 QVERIFY ( method && threads && include && remember && comment );
                 QCOMPARE ( method->currentData ().toString (), pass ? methods.at ( i ) : QString{} );
-                QCOMPARE ( threads->currentData ().toInt (), pass ? i + 1 : 6 );
+                QCOMPARE ( threads->currentData ().toInt (), pass ? i + 1 : initialThreads[ i ] );
                 QCOMPARE ( comment->isVisible (), i < 2 );
                 if ( !pass )
                 {
                     method->setCurrentIndex ( method->findData ( methods.at ( i ) ) );
-                    threads->setCurrentIndex ( threads->findData ( i + 1 ) );
+                    const int index = threads->findData ( i + 1 );
+                    QVERIFY ( index >= 0 );
+                    threads->setCurrentIndex ( index );
                     if ( i == 0 )
                     {
                         QVERIFY ( !comment->isEnabled () && !include->isChecked () && !remember->isChecked () );
@@ -3725,7 +3832,23 @@ private slots:
         shot ( &dialog, "collapsed" );
         QTest::mouseClick ( advanced, Qt::LeftButton );
         QTRY_VERIFY ( pane->isVisible () && pane->window () == &dialog );
-        QVERIFY ( dialog.width () > originalSize.width () && dialog.height () == originalSize.height () );
+        QCOMPARE ( dialog.height (), originalSize.height () );
+        if ( dialog.screen ()->availableGeometry ().width () > originalSize.width () + 20 )
+            QVERIFY ( dialog.width () > originalSize.width () );
+        else
+            QCOMPARE ( dialog.width (), originalSize.width () );
+        for ( auto name : { "packVerify", "packDiscard", "packEach" } )
+        {
+            auto* check = dialog.findChild<QCheckBox*> ( name );
+            QVERIFY ( check && check->isVisible () );
+            QVERIFY2 ( check->width () >= check->minimumSizeHint ().width (), name );
+        }
+        QVERIFY ( format->width () >= format->minimumSizeHint ().width () );
+        QVERIFY ( volumes->width () >= volumes->minimumSizeHint ().width () );
+        auto* files = dialog.findChild<QTreeWidget*> ( "packSources" );
+        QVERIFY ( files );
+        const int pathWidth = files->viewport ()->width () - files->header ()->sectionViewportPosition ( 2 );
+        QVERIFY ( pathWidth >= files->fontMetrics ().horizontalAdvance ( files->headerItem ()->text ( 2 ) ) );
         QVERIFY ( advanced->text ().startsWith ( "«" ) && prefs.enabled ( "packAdvancedVisible" ) );
         QVERIFY ( use->isVisible () && !group->isVisible () && !links->isVisible () );
         shot ( &dialog, "expanded-zip" );

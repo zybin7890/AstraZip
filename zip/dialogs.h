@@ -151,6 +151,7 @@ void showMemberDigests (
     bool               all = false
 );
 void showInfo ( QWidget* parent, const QString& title, const QString& content );
+void showAbout ( QWidget* parent );
 void showGuide ( QWidget* parent );
 void showSummary (
     QWidget*       parent,

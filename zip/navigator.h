@@ -52,6 +52,10 @@ public:
     QVariant           data ( const QModelIndex& index, int role ) const override;
     void               sort ( int col, Qt::SortOrder order ) override;
     const Entry*       entry ( int row ) const;
+    QIcon              thumbnail ( const Entry& item ) const
+    {
+        return thumbnails.value ( item.path );
+    }
     void               setThumb ( int row, const QImage& image );
     static QStringList columns ();
 };

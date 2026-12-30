@@ -4,12 +4,17 @@
 
 #include <libdeflate.h>
 #include <QBuffer>
+#include <QDir>
 #include <QFile>
 #include <QSemaphore>
 #include <QSet>
 #include <QThread>
 #include <QThreadPool>
 #ifdef Q_OS_WIN
+#include <QStorageInfo>
+#include <cstring>
+#include <memory>
+#include <thread>
 // clang-format off
 #include <windows.h>
 #include <propidl.h>
@@ -479,6 +484,93 @@ struct Session
     }
 };
 
+#ifdef Q_OS_WIN
+// The 7-Zip handler owns its buffer only until Write returns. Copy bounded
+// spans into a FIFO, with one consumer and one staged output. The caller
+// opens the file first and waits for the last write before checking it.
+class LargeWriter
+{
+    // Up to 16 MiB of payload in page-aligned buffers.
+    static constexpr unsigned span  = 512 * 1024;
+    static constexpr int      count = 32;
+    struct alignas ( 4096 ) Slot
+    {
+        char     data[ span ];
+        unsigned size;
+    };
+    std::unique_ptr<Slot[]> queue    = std::make_unique_for_overwrite<Slot[]> ( count );
+    size_t                  produced = 0;
+    QSemaphore              available{ count }, pending;
+    std::atomic_bool        failed{ false };
+    std::thread             worker;
+
+public:
+    explicit LargeWriter ( QFile& file )
+        : worker (
+              [ this, &file ]
+              {
+                  size_t consumed = 0;
+                  for ( ;; )
+                  {
+                      pending.acquire ();
+                      const auto& slot = queue[ consumed++ % count ];
+                      if ( !slot.size )
+                          return;
+                      // Drain the queue even on failure so neither cancellation
+                      // nor a disk error can leave the producer blocked.
+                      try
+                      {
+                          if ( !failed && file.write ( slot.data, slot.size ) != slot.size )
+                              failed = true;
+                      }
+                      catch ( ... )
+                      {
+                          failed = true;
+                      }
+                      available.release ();
+                  }
+              }
+          )
+    {
+    }
+    ~LargeWriter ()
+    {
+        finish ();
+    }
+    bool put ( const char* data, unsigned length )
+    {
+        while ( length )
+        {
+            available.acquire ();
+            if ( failed )
+            {
+                available.release ();
+                return false;
+            }
+            auto&      slot = queue[ produced++ % count ];
+            const auto n    = std::min ( span, length );
+            std::memcpy ( slot.data, data, n );
+            slot.size = n;
+            pending.release ();
+            length -= n;
+            data += n;
+        }
+        return true;
+    }
+    bool finish ()
+    {
+        if ( worker.joinable () )
+        {
+            available.acquire ();
+            queue[ produced % count ].size = 0;
+            pending.release ();
+            worker.join ();
+        }
+        return !failed;
+    }
+};
+#endif
+
 struct Sink final : Local<Output, 3, 2>
 {
     QFile         file;
@@ -487,6 +579,9 @@ struct Sink final : Local<Output, 3, 2>
     QByteArray*   cache      = nullptr;
     qint64        cacheLimit = 0;
     bool          overflow   = false;
+#ifdef Q_OS_WIN
+    std::unique_ptr<LargeWriter> writer;
+#endif
     explicit Sink ( const Engine& e )
         : engine ( e )
     {
@@ -510,6 +605,13 @@ struct Sink final : Local<Output, 3, 2>
                 }
                 cache->append ( static_cast<const char*> ( data ), size );
             }
+#ifdef Q_OS_WIN
+            else if ( writer )
+            {
+                if ( !writer->put ( static_cast<const char*> ( data ), size ) )
+                    return E_FAIL;
+            }
+#endif
             else if ( file.write ( static_cast<const char*> ( data ), size ) != size )
                 return E_FAIL;
             if ( left >= 0 )
@@ -584,6 +686,10 @@ struct Extractor final : Local<Callback, 6, 0x20>
         QList<const Entry*> items;
     };
     std::array<Buffer, 16> buffers;
+    bool                   mapOutput = false;
+#ifdef Q_OS_WIN
+    bool                   queueLarge = false;
+#endif
     size_t                 cursor  = 0;
     Buffer*                pending = nullptr;
     Buffer*                batch   = nullptr;
@@ -605,7 +711,8 @@ struct Extractor final : Local<Callback, 6, 0x20>
     }
     bool createFile ( QFile& file, const Entry& item ) const
     {
-        constexpr auto flags = QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered;
+        const auto flags =
+            ( mapOutput ? QIODevice::ReadWrite : QIODevice::WriteOnly ) | QIODevice::NewOnly | QIODevice::Unbuffered;
 #ifdef Q_OS_LINUX
         // Supply the mode to open(2) so umask still applies, without a chmod window.
         if ( item.tarPermissions )
@@ -749,6 +856,10 @@ struct Extractor final : Local<Callback, 6, 0x20>
                     sink.file.setFileName ( path );
                     if ( !createFile ( sink.file, item ) )
                         return E_FAIL;
+#ifdef Q_OS_WIN
+                    if ( queueLarge )
+                        sink.writer = std::make_unique<LargeWriter> ( sink.file );
+#endif
                 }
             }
             sink.left = item.size;
@@ -779,6 +890,10 @@ struct Extractor final : Local<Callback, 6, 0x20>
         try
         {
             const auto& item = archive.entries.at ( idx );
+#ifdef Q_OS_WIN
+            if ( sink.writer && !sink.writer->finish () )
+                return E_FAIL;
+#endif
             if ( !item.folder && sink.left > 0 )
                 return E_FAIL;
             if ( pending )
@@ -894,6 +1009,7 @@ struct MemoryCallback final : Local<Callback, 6, 0x20>
 } // namespace seven
 #ifdef Q_OS_LINUX
 using seven::E_ABORT;
+using seven::E_FAIL;
 using seven::HRESULT;
 using seven::S_OK;
 using seven::UINT;
@@ -1104,17 +1220,22 @@ bool unpackSeven (
     {
         if ( !opened )
         {
-            if ( callback.GetStream ( UINT ( i ), &output, 0 ) != S_OK )
+            const auto openedStream = callback.GetStream ( UINT ( i ), &output, 0 );
+            if ( openedStream == E_ABORT )
+                throw Error{ "已取消", {}, Error::Cancelled };
+            if ( openedStream != S_OK )
                 throw Error{ "无法创建解压项目。", a.entries.at ( i ).path };
             opened = true;
         }
         if ( offset >= 0 && !callback.sink.file.seek ( offset ) )
             throw Error{ "无法定位解压文件。", a.entries.at ( i ).path };
-        if ( n && ( !output || output->Write ( data, UINT ( n ), nullptr ) != S_OK ) )
+        if ( n )
         {
-            if ( engine.cancelled && engine.cancelled () )
+            const auto written = output ? output->Write ( data, UINT ( n ), nullptr ) : E_FAIL;
+            if ( written == E_ABORT )
                 throw Error{ "已取消", {}, Error::Cancelled };
-            throw Error{ "写入文件失败。", a.entries.at ( i ).path };
+            if ( written != S_OK )
+                throw Error{ "写入文件失败。", a.entries.at ( i ).path };
         }
         if ( last )
         {
@@ -1135,7 +1256,43 @@ bool unpackSeven (
             write,
             [ & ] ( qint64 offset, const char* data, size_t n )
             {
-                write ( 0, data, n, false, offset );
+                if ( data )
+                    write ( 0, data, n, false, offset );
+                else
+                {
+                    auto& sink = callback.sink;
+                    if ( !opened || offset < 0 || n > size_t ( a.unpacked ) || offset > a.unpacked - qint64 ( n )
+                         || qint64 ( n ) > sink.left )
+                        throw Error{ "映射写入越界。", a.path };
+                    sink.left -= qint64 ( n );
+                }
+            },
+            [ & ] () -> QFile*
+            {
+#ifdef Q_OS_WIN
+                // Never extend an existing user file. GetStream opens a new file in
+                // the private staging directory; the normal commit still checks it.
+                if ( !engine.preallocate || stage.startsWith ( "//" ) )
+                    return nullptr;
+                const QStorageInfo volume ( stage );
+                if ( volume.fileSystemType () != "NTFS"
+                     || GetDriveTypeW ( qUtf16Printable ( QDir::toNativeSeparators ( volume.rootPath () ) ) )
+                            != DRIVE_FIXED )
+                    return nullptr;
+                callback.mapOutput = true;
+                write ( 0, nullptr, 0, false );
+                auto&       file = callback.sink.file;
+                const DWORD attrs =
+                    GetFileAttributesW ( qUtf16Printable ( QDir::toNativeSeparators ( file.fileName () ) ) );
+                if ( attrs == INVALID_FILE_ATTRIBUTES
+                     || ( attrs
+                          & ( FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT
+                              | FILE_ATTRIBUTE_SPARSE_FILE ) ) )
+                    return nullptr;
+                if ( file.resize ( a.unpacked ) )
+                    return &file;
+#endif
+                return nullptr;
             }
         );
     }
@@ -1156,7 +1313,19 @@ bool unpackSeven (
     else if ( !pick.empty () )
         status = session.reader->Extract ( pick.data (), UINT ( pick.size () ), 0, &callback );
     else
+    {
+#ifdef Q_OS_WIN
+        callback.queueLarge = count == 1 && a.format == "7z" && a.method.startsWith ( "LZMA2" )
+                           && a.unpacked >= 256 * 1024 * 1024 && engine.memoryMiB >= 32 && engine.threads != 1
+                           && QThread::idealThreadCount () >= 4;
+#endif
         status = session.reader->Extract ( nullptr, UINT_MAX, 0, &callback );
+#ifdef Q_OS_WIN
+        // A handler can abort without SetOperationResult. Join before
+        // accessing the file again, even just for its name on error.
+        callback.sink.writer.reset ();
+#endif
+    }
     if ( status == S_OK )
         callback.flushBatch ();
     callback.writers.waitForDone ();

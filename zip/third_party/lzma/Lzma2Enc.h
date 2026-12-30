@@ -19,6 +19,8 @@ typedef struct
   int numBlockThreads_Max;
   int numTotalThreads;
   unsigned numThreadGroups; // 0 : no groups
+  /* Optional AstraZip planner. Null preserves the original SDK path. */
+  void (*planCopy)(const Byte *data, size_t size, Byte *pages, size_t pageSize);
 } CLzma2EncProps;
 
 void Lzma2EncProps_Init(CLzma2EncProps *p);

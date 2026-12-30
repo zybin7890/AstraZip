@@ -68,7 +68,9 @@ mkdir -p "$doc" "$pkg/DEBIAN" debian
     printf '\n\nBundled C++ sources from libzpaq 7.15 (including libdivsufsort-lite)\n'
     printf '%s\n\n' 'https://mattmahoney.net/dc/zpaq.html'
     cat "$src/zip/third_party/libzpaq/COPYING"
-    printf '\n\nQt 6 and 7-Zip are provided by Debian packages.\n'
+    printf '\n\nLZMA2 encoder adapted from the public-domain 7-Zip LZMA SDK 26.06 by Igor Pavlov.\n'
+    printf '%s\n' 'https://www.7-zip.org/sdk.html'
+    printf '\nQt 6 and the 7-Zip CLI and decoder are provided by Debian packages.\n'
     printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright, /usr/share/doc/zlib1g/copyright and /usr/share/doc/7zip/copyright.'
 } > "$doc/copyright"
 cat > "$doc/README.Debian" <<'NOTES'
@@ -84,6 +86,7 @@ non-free 区的 7zip-rar 插件和可加载插件的 7z。按需扫描使用 Cla
 桌面入口通过 /proc/self/exe 定位同目录的 astrazip-gui，请保留两个程序。
 NOTES
 gzip -9n < "$src/zip/README.md" > "$doc/README.md.gz"
+gzip -9n < "$src/THIRD_PARTY.md" > "$doc/THIRD_PARTY.md.gz"
 
 cat > debian/control <<'EOF'
 Source: astrazip

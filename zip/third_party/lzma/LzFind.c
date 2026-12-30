@@ -1632,6 +1632,28 @@ static void Hc4_MatchFinder_Skip(void *_p, UInt32 num)
 }
 
 
+/* Stored, high-entropy data. Populate one chain entry per stride.
+   Each inserted location has a predecessor, even when a stride is split
+   by the cyclic buffer wrap or the end of a direct input block. */
+void Hc4_MatchFinder_SkipStored(CMatchFinder *p, UInt32 num)
+{
+  HC_SKIP_HEADER(4)
+
+    UInt32 h2, h3;
+    const UInt32 skip = num2 > 8 ? 8 - 1 : num2 - 1;
+    num2 -= skip;
+    cur += skip;
+    pos += skip;
+    son += skip;
+    HASH4_CALC
+    curMatch = (hash + kFix4HashSize)[hv];
+    hash                  [h2] =
+    (hash + kFix3HashSize)[h3] =
+    (hash + kFix4HashSize)[hv] = pos;
+
+  HC_SKIP_FOOTER
+}
+
 static void Hc5_MatchFinder_Skip(void *_p, UInt32 num)
 {
   CMatchFinder *p = (CMatchFinder *)_p;

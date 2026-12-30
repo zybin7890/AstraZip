@@ -338,44 +338,44 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
     case Glyph::Folder:
     case Glyph::ArchiveLocation:
     {
-        // Layered amber-gold Win11 Fluent folder
+        // One uninterrupted silhouette, including at tree and menu sizes.
         QPainterPath back;
-        back.moveTo ( 3.0, 9.0 );
-        back.quadTo ( 3.0, 6.2, 5.8, 6.2 );
-        back.lineTo ( 11.4, 6.2 );
-        back.quadTo ( 13.0, 6.2, 14.1, 7.3 );
-        back.lineTo ( 15.8, 9.0 );
-        back.lineTo ( 26.2, 9.0 );
-        back.quadTo ( 29.0, 9.0, 29.0, 11.8 );
-        back.lineTo ( 29.0, 24.0 );
-        back.quadTo ( 29.0, 26.5, 26.5, 26.5 );
+        back.moveTo ( 2, 8 );
+        back.quadTo ( 2, 5, 5, 5 );
+        back.lineTo ( 11, 5 );
+        back.cubicTo ( 13.5, 5, 14, 8, 16.5, 8 );
+        back.lineTo ( 27, 8 );
+        back.quadTo ( 30, 8, 30, 11 );
+        back.lineTo ( 30, 23 );
+        back.quadTo ( 30, 26.5, 26.5, 26.5 );
         back.lineTo ( 5.5, 26.5 );
-        back.quadTo ( 3.0, 26.5, 3.0, 24.0 );
+        back.quadTo ( 2, 26.5, 2, 23 );
         back.closeSubpath ();
 
-        p.setPen ( QPen ( dualTone ? QColor ( "#D98A1A" ) : baseInk, 1.15 ) );
-        p.setBrush ( dualTone ? QColor ( "#E59D2C" ) : tinted ( baseInk, 120 ) );
+        p.setPen ( Qt::NoPen );
+        p.setBrush ( dualTone ? QColor ( dark ? "#E99730" : "#C77A18" ) : tinted ( baseInk, 145 ) );
         p.drawPath ( back );
 
-        if ( dualTone )
-        {
-            p.setPen ( Qt::NoPen );
-            p.setBrush ( QColor ( "#FFF3C4" ) );
-            rounded ( 5.2, 10.6, 21.6, 4.0, 1.4 );
-        }
+        p.setBrush ( dualTone ? QColor ( "#FFF4D6" ) : scheme.field );
+        rounded ( 4, 10, 24, 10, 1.5 );
 
-        QLinearGradient frontGrad ( 0, 12, 0, 27 );
-        frontGrad.setColorAt ( 0, dualTone ? QColor ( "#FFD666" ) : tinted ( baseInk, 175 ) );
-        frontGrad.setColorAt ( 1, dualTone ? QColor ( "#F5B82E" ) : tinted ( baseInk, 130 ) );
+        QPainterPath face;
+        face.moveTo ( 2, 14.5 );
+        face.quadTo ( 2, 12.5, 4, 12.5 );
+        face.lineTo ( 28, 12.5 );
+        face.quadTo ( 30, 12.5, 30, 14.5 );
+        face.lineTo ( 30, 23.5 );
+        face.quadTo ( 30, 27, 26.5, 27 );
+        face.lineTo ( 5.5, 27 );
+        face.quadTo ( 2, 27, 2, 23.5 );
+        face.closeSubpath ();
+        QLinearGradient frontGrad ( 6, 12.5, 12, 28 );
+        frontGrad.setColorAt ( 0, dualTone ? QColor ( dark ? "#FFDE8B" : "#FFDA77" ) : baseInk );
+        frontGrad.setColorAt ( 1, dualTone ? QColor ( dark ? "#F7B54B" : "#F4AE36" ) : tinted ( baseInk, 185 ) );
         p.setBrush ( frontGrad );
-        p.setPen ( QPen ( dualTone ? QColor ( "#C98212" ) : baseInk, 1.1 ) );
-        rounded ( 3.0, 12.2, 26.0, 14.5, 3.0 );
-
-        if ( dualTone )
-        {
-            p.setPen ( QPen ( QColor ( 255, 255, 255, 115 ), 1.0 ) );
-            line ( 6.0, 13.4, 26.0, 13.4 );
-        }
+        if ( dualTone && !dark )
+            p.setPen ( QPen ( QColor ( 154, 87, 10, 155 ), 0.65 ) );
+        p.drawPath ( face );
 
         if ( g == Glyph::ArchiveLocation )
         {

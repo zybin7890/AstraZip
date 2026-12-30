@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QHash>
 #include <QRegularExpression>
+#include <QSet>
 #include <QtEndian>
 #include <zlib.h>
 
@@ -41,8 +42,8 @@ QString layerFile ( const QString& path, const Engine& engine )
 
 } // namespace
 
-// Probe at most 192 KiB. A cheap sample can reject a trial but never decides
-// the final size: that comparison uses the two complete archives on disk.
+// Probe at most 192 KiB. This estimates short-range matches only. The 7z
+// planner separately checks whether distant blocks share content.
 int detail::sampleRatio ( const QString& path, qint64 bytes )
 {
     QFile in ( path );
@@ -72,8 +73,10 @@ int detail::sampleRatio ( const QString& path, qint64 bytes )
     return int ( packed * 100 / ( count * length ) );
 }
 
-QString detail::sevenMethod ( const QString& path, qint64 bytes, int level, int workers )
+QString detail::sevenMethod ( const QString& path, qint64 bytes, int level, int workers, bool* mixedBinary )
 {
+    if ( mixedBinary )
+        *mixedBinary = false;
     if ( bytes < 128 * MiB || workers < 2 || ( level != 5 && level != 9 ) )
         return {};
 
@@ -149,8 +152,9 @@ QString detail::sevenMethod ( const QString& path, qint64 bytes, int level, int 
     {
         return std::max ( minDict, ( chunk + 3 ) / 4 );
     };
+    // Longer ranges need room for both the old snapshot and its new copy.
     if ( longRange )
-        return QString ( "LZMA2:c=32m:d=%1m:mc=4" ).arg ( level == 9 ? 32 : 16 );
+        return QStringLiteral ( "LZMA2:c=64m:d=32m:mc=4" );
     if ( text )
     {
         const qint64 chunk = sizing ( 32 );
@@ -170,20 +174,61 @@ QString detail::sevenMethod ( const QString& path, qint64 bytes, int level, int 
         const qint64 dict  = withDict ( chunk, level == 9 ? 16 : 8 );
         return QString ( "LZMA2:c=%1m:d=%2m:mc=%3" ).arg ( chunk ).arg ( dict ).arg ( level == 9 ? 16 : 8 );
     }
-    // Large outputs benefit from sequential writes. With 16-MiB chunks a
-    // full wave and spare buffers fit in the default decoder workspace.
-    // Keep the reset distance within four dictionaries: smaller dictionaries
-    // can force other 7z readers back to single-threaded decoding.
-    const auto chunk = bytes > 1024 * MiB ? qint64 ( 16 ) : sizing ( 64 );
+    // On large inputs use 32 MiB resets for direct parallel output. Keep the
+    // smaller working set for normal mode with a low CPU or memory budget.
+    // Stay within four dictionaries per reset for other parallel readers.
+    if ( mixedBinary )
+        *mixedBinary = true;
+    const auto chunk = bytes > 1024 * MiB ? qint64 ( level == 9 || workers >= 4 ? 32 : 16 ) : sizing ( 64 );
     return QString ( "LZMA2:c=%1m:d=%2m:fb=128:lc=4:pb=3" ).arg ( chunk ).arg ( withDict ( chunk, 1 ) )
          + ( level == 9 ? "" : ":mc=8" );
 }
 
-QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint64 bytes )
+namespace
+{
+bool independentBinary ( const QByteArray& data, QSet<quint64>& anchors )
+{
+    // Test each file separately: one compressible item can disappear in a
+    // joint trial of 32 mostly random prefixes, depending on their order.
+    if ( data.size () < 256 || data.isValidUtf8 () )
+        return false;
+    const auto length = uLong ( data.size () );
+    uLongf     size   = compressBound ( length );
+    QByteArray out ( size, Qt::Uninitialized );
+    if ( compress2 (
+             reinterpret_cast<Bytef*> ( out.data () ),
+             &size,
+             reinterpret_cast<const Bytef*> ( data.constData () ),
+             length,
+             1
+         ) != Z_OK
+         || size * 100 <= length * 99 )
+        return false;
+    // Content-selected anchors catch displaced copies across the full sample,
+    // including matches beyond a DEFLATE window. A false hit only keeps solid.
+    for ( qsizetype i = 0; i + 8 <= data.size (); ++i )
+    {
+        const auto* p = data.constData () + i;
+        if ( ( qFromLittleEndian<quint32> ( p ) * 2654435761u >> 25 ) != 1 )
+            continue;
+        const auto key = qFromLittleEndian<quint64> ( p );
+        if ( anchors.contains ( key ) )
+            return false;
+        anchors.insert ( key );
+    }
+    return true;
+}
+} // namespace
+
+QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint64 bytes, qsizetype files )
 {
     const QString solid = QStringLiteral ( "LZMA2:mc=8" );
     if ( bytes < 4 * MiB || samples.size () < 8 )
         return solid;
+    bool          duplicate = false, text = true;
+    bool          binary = files >= 2048 && bytes >= 8 * MiB && bytes / files <= 16 * 1024 && samples.size () == 16;
+    qsizetype     probed = 0;
+    QSet<quint64> anchors;
     for ( auto it = samples.cbegin (); it != samples.cend (); ++it )
     {
         // At most 128 KiB across the whole input. Keep a continuous dictionary
@@ -196,11 +241,21 @@ QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint
                 return solid;
             const auto n    = std::min<qint64> ( it.key (), 4096 );
             const auto part = file.read ( n );
-            if ( part.size () != n || part.contains ( '\0' ) || part == first )
+            if ( part.size () != n )
                 return solid;
+            duplicate |= part == first;
+            text &= !part.contains ( '\0' );
+            binary = binary && !duplicate && independentBinary ( part, anchors );
+            if ( !text && !binary )
+                return solid;
+            probed += part.size ();
             first = part;
         }
     }
+    if ( !text )
+        return probed >= 16 * 1024 ? QStringLiteral ( "LZMA2:c=1m:d=1m:mc=8" ) : solid;
+    if ( duplicate )
+        return QStringLiteral ( "LZMA2:mc=8:fb=128:pb=0:lc=4:mf=bt3" );
     return bytes < 32 * MiB ? QStringLiteral ( "LZMA2:c=2m:d=2m:mc=16:fb=128:pb=0:lc=4" )
                             : QStringLiteral ( "LZMA2:c=4m:d=4m:mc=16:fb=128:pb=0:lc=4" );
 }

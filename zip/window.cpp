@@ -807,18 +807,7 @@ void Window::buildUi ()
         "F1",
         [ this ]
         {
-            showInfo (
-                this,
-                "关于 AstraZip",
-                "AstraZip  " + QCoreApplication::applicationVersion ()
-                    + "\n\n压缩文件管理器\n"
-                      "内置 ZIP、ALZ、EGG、ASAR、UUEncode 读取器，使用 libdeflate 1.27 和 7-Zip 解码。\n"
-                      "使用 Qt "
-                    + QString::fromLatin1 ( qVersion () )
-                    + " 构建。\n\n"
-                      "编解码器位置\n"
-                    + native ( Engine::executable () )
-            );
+            showAbout ( this );
         }
     );
     command (

@@ -1362,7 +1362,7 @@ QString Engine::create ( const Pack& s, QString* encoder )
     }
     else if ( autoSeven && s.level == 5 && stats.files >= 512 && stats.bytes / stats.files <= 64 * 1024 )
     {
-        args << "-m0=" + detail::documentMethod ( samples, stats.bytes );
+        args << "-m0=" + detail::documentMethod ( samples, stats.bytes, stats.files );
     }
     if ( selfExtracting )
     {

@@ -8,6 +8,7 @@
 #include <QBuffer>
 #include <QCollator>
 #include <QContextMenuEvent>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QImageReader>
 #include <QItemSelectionModel>
@@ -25,9 +26,11 @@
 #include <QScrollBar>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
 #include <QStyleOptionHeader>
 #include <QTableView>
 #include <QtConcurrentRun>
+#include <QTextLayout>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -222,6 +225,183 @@ protected:
         }
     }
 };
+// Shell icons for associated applications are often only 16 or 32 px.
+// Draw the file type at the requested size. Keep native icons in Details.
+void paintDocument ( QPainter& p, const QRect& area, const QString& file )
+{
+    QString suffix = QFileInfo ( file ).suffix ().toUpper ();
+    if ( suffix.size () > 4
+         || !std::all_of (
+             suffix.cbegin (),
+             suffix.cend (),
+             [] ( QChar ch )
+             {
+                 return ch.unicode () < 128 && ch.isLetterOrNumber ();
+             }
+         ) )
+        suffix.clear ();
+
+    QColor ink ( "#49627F" );
+    if ( looksLikeArchive ( file ) )
+        ink = QColor ( "#2C60BD" );
+    else if ( suffix == "PDF" )
+        ink = QColor ( "#BF4048" );
+    else if ( suffix.startsWith ( "XLS" ) || suffix == "CSV" )
+        ink = QColor ( "#18725A" );
+    else if ( suffix.startsWith ( "DOC" ) || suffix == "RTF" )
+        ink = QColor ( "#3264AF" );
+    else if ( isPicture ( file ) )
+        ink = QColor ( "#6E53AF" );
+
+    p.save ();
+    p.translate ( area.topLeft () );
+    p.scale ( area.width () / 44., area.height () / 44. );
+    QPainterPath sheet;
+    sheet.moveTo ( 11, 2 );
+    sheet.lineTo ( 26, 2 );
+    sheet.lineTo ( 37, 13 );
+    sheet.lineTo ( 37, 38 );
+    sheet.quadTo ( 37, 42, 33, 42 );
+    sheet.lineTo ( 11, 42 );
+    sheet.quadTo ( 7, 42, 7, 38 );
+    sheet.lineTo ( 7, 6 );
+    sheet.quadTo ( 7, 2, 11, 2 );
+    sheet.closeSubpath ();
+    p.setBrush ( QColor ( "#EFF3F9" ) );
+    p.setPen ( colors ().dark ? QPen ( Qt::NoPen ) : QPen ( QColor ( "#899BB1" ), 1 ) );
+    p.drawPath ( sheet );
+    p.setPen ( Qt::NoPen );
+    p.setBrush ( QColor ( "#B7C6DA" ) );
+    p.drawPolygon ( QPolygonF{ { 26, 2 }, { 26, 13 }, { 37, 13 } } );
+    p.drawRoundedRect ( QRectF ( 12, 12, 10, 2 ), 1, 1 );
+    p.drawRoundedRect ( QRectF ( 12, 17, 19, 2 ), 1, 1 );
+    if ( !suffix.isEmpty () )
+    {
+        const QRectF badge ( 3, 23, suffix.size () > 3 ? 33 : 28, 15 );
+        p.setBrush ( ink );
+        p.drawRoundedRect ( badge, 3, 3 );
+        QFont font = p.font ();
+        font.setPixelSize ( suffix.size () > 3 ? 9 : 10 );
+        font.setWeight ( QFont::Bold );
+        p.setFont ( font );
+        p.setPen ( Qt::white );
+        p.drawText ( badge, Qt::AlignCenter, suffix );
+    }
+    p.restore ();
+}
+
+// A uniform grid must not derive its label width from whichever entry was
+// measured first. Keep the full name in the model for search and accessibility.
+class FileIconDelegate final : public QStyledItemDelegate
+{
+    QListView*     view;
+    const Listing& files;
+
+public:
+    FileIconDelegate ( QListView* list, const Listing& model )
+        : QStyledItemDelegate ( list )
+        , view ( list )
+        , files ( model )
+    {
+    }
+    QSize sizeHint ( const QStyleOptionViewItem&, const QModelIndex& ) const override
+    {
+        return view->gridSize ();
+    }
+    void paint ( QPainter* painter, const QStyleOptionViewItem& opt, const QModelIndex& index ) const override
+    {
+        if ( view->viewMode () == QListView::ListMode )
+            return QStyledItemDelegate::paint ( painter, opt, index );
+
+        const auto& c        = colors ();
+        const bool  selected = opt.state & QStyle::State_Selected;
+        const bool  focused =
+            ( opt.state & QStyle::State_HasFocus ) && ( selected || ( opt.state & QStyle::State_KeyboardFocusChange ) );
+        const bool hovered = opt.state & QStyle::State_MouseOver;
+        const auto cell    = opt.rect.adjusted ( 2, 2, -2, -2 );
+        painter->save ();
+        painter->setClipRect ( opt.rect, Qt::IntersectClip );
+        painter->setRenderHint ( QPainter::Antialiasing );
+        if ( selected || focused || hovered )
+        {
+            const QColor edge = c.dark ? QColor ( "#88B8F9" ) : QColor ( "#255FAF" );
+            painter->setPen ( focused ? QPen ( edge, 1.35 ) : QPen ( Qt::NoPen ) );
+            painter->setBrush ( selected ? c.selected : hovered ? c.hover : Qt::transparent );
+            painter->drawRoundedRect ( QRectF ( cell ).adjusted ( 1, 1, -1, -1 ), 7, 7 );
+        }
+
+        const auto* item  = files.entry ( index.row () );
+        const auto  thumb = item ? files.thumbnail ( *item ) : QIcon ();
+        const int   slot  = view->iconSize ().height ();
+        const int   side  = thumb.isNull () ? std::min ( slot, 88 ) : slot;
+        const QRect art ( cell.x () + ( cell.width () - side ) / 2, cell.top () + 4 + ( slot - side ) / 2, side, side );
+        if ( !thumb.isNull () )
+            thumb.paint ( painter, art );
+        else if ( !item || item->folder )
+            icon ( item ? Glyph::Folder : Glyph::Up, side ).paint ( painter, art );
+        else
+            paintDocument ( *painter, art, item->name () );
+        if ( item && item->encrypted )
+        {
+            const QRect lock ( art.right () - 13, art.bottom () - 15, 18, 18 );
+            painter->setPen ( Qt::NoPen );
+            painter->setBrush ( c.field );
+            painter->drawEllipse ( lock );
+            icon ( Glyph::Lock, 16, c.text ).paint ( painter, lock );
+        }
+
+        if ( selected )
+        {
+            painter->save ();
+            painter->translate ( cell.right () - 12, cell.top () + 12 );
+            painter->setPen ( Qt::NoPen );
+            painter->setBrush ( c.dark ? QColor ( "#81B7FF" ) : QColor ( "#245FC0" ) );
+            painter->drawEllipse ( QPointF (), 6.5, 6.5 );
+            painter->setPen ( QPen ( c.field, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+            painter->drawPolyline ( QPolygonF{ { -3, 0 }, { -1, 2 }, { 3, -2 } } );
+            painter->restore ();
+        }
+        const QFontMetrics fm ( opt.font );
+        QRect              line ( cell.x () + 6, cell.top () + slot + 7, cell.width () - 12, fm.height () );
+        const QString      name = index.data ( Qt::DisplayRole ).toString ();
+        painter->setFont ( opt.font );
+        painter->setPen ( c.text );
+        constexpr auto flags = Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine;
+        const int      width = fm.horizontalAdvance ( name );
+        if ( width <= line.width () )
+            painter->drawText ( line, flags, name );
+        else
+        {
+            // QTextLayout splits at real glyph boundaries, even for surrogate
+            // pairs. Leave the extension visible when the second line overflows.
+            QTextLayout text ( name, opt.font );
+            QTextOption wrap;
+            wrap.setWrapMode ( QTextOption::WrapAtWordBoundaryOrAnywhere );
+            text.setTextOption ( wrap );
+            text.beginLayout ();
+            auto first = text.createLine ();
+            first.setLineWidth ( line.width () );
+            int split = first.textLength ();
+            if ( width < line.width () * 1.5 )
+            {
+                // Balance short overflow instead of orphaning one character.
+                first.setLineWidth ( width * .56 );
+                if ( fm.horizontalAdvance ( name.mid ( first.textLength () ).trimmed () ) <= line.width () )
+                    split = first.textLength ();
+            }
+            text.endLayout ();
+            painter->drawText ( line, flags, name.left ( split ).trimmed () );
+            line.translate ( 0, fm.height () );
+            painter->drawText (
+                line,
+                flags,
+                fm.elidedText ( name.mid ( split ).trimmed (), Qt::ElideMiddle, line.width () )
+            );
+        }
+        painter->restore ();
+    }
+};
+
 class PreviewLabel final : public QLabel
 {
     QImage original;
@@ -682,6 +862,8 @@ Navigator::Navigator ( Options& settings )
     pages->addWidget ( table );
     pages->addWidget ( icons );
     icons->setResizeMode ( QListView::Adjust );
+    icons->setItemDelegate ( new FileIconDelegate ( icons, *listing ) );
+    icons->setMouseTracking ( true );
     icons->setMovement ( QListView::Static );
     icons->setUniformItemSizes ( true );
     icons->setWrapping ( true );
@@ -1180,11 +1362,12 @@ void Navigator::setView ( int type )
         icons->setWrapping ( true );
         icons->setDragDropMode ( QAbstractItemView::DragOnly );
         const int size = qBound ( 64, prefs.number ( "previewSize", 128 ), 256 );
-        icons->setIconSize ( type == 1 ? QSize ( 16, 16 ) : largeIcons ? QSize ( size, size ) : QSize ( 40, 40 ) );
+        const int side = type == 1 ? 16 : largeIcons ? size : 44;
+        const int line = icons->fontMetrics ().height ();
+        icons->setIconSize ( QSize ( side, side ) );
+        const int width = std::max ( largeIcons ? size + 38 : 112, line * 6 );
         icons->setGridSize (
-            type == 1    ? QSize ( 200, 23 )
-            : largeIcons ? QSize ( size + 38, size + 40 )
-                         : QSize ( 100, 81 )
+            type == 1 ? QSize ( 200, std::max ( 24, line + 6 ) ) : QSize ( width, side + line * 2 + 18 )
         );
         pages->setCurrentWidget ( icons );
     }

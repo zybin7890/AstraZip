@@ -228,8 +228,12 @@ PackDialog::PackDialog (
     setObjectName ( "packDialog" );
     setWindowFlag ( Qt::WindowMinMaxButtonsHint, false );
     setSizeGripEnabled ( false );
-    resize ( 786, 565 );
+    const auto available = screen ()->availableGeometry ().size ();
     setMinimumSize ( 650, 462 );
+    resize ( 786, std::min ( 565, available.height () - 32 ) );
+    // Keep all three checkboxes below both columns when the advanced pane
+    // would otherwise squeeze the file controls into less than their minimum.
+    const bool narrow = available.width () < minimumWidth () + 328 + 32;
     setAcceptDrops ( !convert );
     compact ( this );
     auto* outer = new QVBoxLayout ( this );
@@ -246,8 +250,8 @@ PackDialog::PackDialog (
     sources = new QTreeWidget;
     sources->setObjectName ( "packSources" );
     sources->setHeaderLabels ( { "名称", "大小", "文件路径" } );
-    sources->setColumnWidth ( 0, 300 );
-    sources->setColumnWidth ( 1, 100 );
+    sources->setColumnWidth ( 0, narrow ? 180 : 300 );
+    sources->setColumnWidth ( 1, narrow ? 80 : 100 );
     sources->headerItem ()->setTextAlignment ( 1, Qt::AlignRight | Qt::AlignVCenter );
     sources->setRootIsDecorated ( false );
     sources->setIconSize ( { 16, 16 } );
@@ -346,7 +350,7 @@ PackDialog::PackDialog (
     auto* grid = new QGridLayout;
     grid->setHorizontalSpacing ( 12 );
     grid->setVerticalSpacing ( 9 );
-    grid->setColumnMinimumWidth ( 0, 120 );
+    grid->setColumnMinimumWidth ( 0, narrow ? 0 : 120 );
     grid->setColumnMinimumWidth ( 1, 148 );
     grid->setColumnStretch ( 3, 1 );
     auto* browse = button ( "浏览(&B)..." );
@@ -367,7 +371,7 @@ PackDialog::PackDialog (
     password->setObjectName ( "packPassword" );
     grid->addWidget ( new QLabel ( "压缩格式" ), 1, 0 );
     grid->addWidget ( format, 1, 1 );
-    grid->addWidget ( password, 1, 2 );
+    grid->addWidget ( password, 1, 2, 1, narrow ? 4 : 1, Qt::AlignLeft );
     volumes = new ComboBox;
     volumes->setEditable ( true );
     volumes->setObjectName ( "packVolume" );
@@ -423,7 +427,7 @@ PackDialog::PackDialog (
     advanced->setObjectName ( "packAdvanced" );
     advanced->setFixedWidth ( 159 );
     advanced->setCheckable ( true );
-    grid->addWidget ( advanced, 3, 4, 1, 2, Qt::AlignRight );
+    grid->addWidget ( advanced, 3, narrow ? 2 : 4, 1, narrow ? 4 : 2, Qt::AlignRight );
     layout->addLayout ( grid );
     auto* checks   = new QWidget;
     auto* checkRow = new QHBoxLayout ( checks );
@@ -442,7 +446,7 @@ PackDialog::PackDialog (
     checkRow->addWidget ( discard );
     checkRow->addWidget ( each );
     checkRow->addStretch ();
-    layout->addWidget ( checks );
+    ( narrow ? outer : layout )->addWidget ( checks );
     outer->addWidget ( line () );
     auto* bottom = new QHBoxLayout;
     bottom->setSpacing ( 12 );
@@ -2517,6 +2521,75 @@ void showInfo ( QWidget* parent, const QString& title, const QString& content )
     ok->setMinimumWidth ( 85 );
     QObject::connect ( ok, &QPushButton::clicked, &dialog, &QDialog::accept );
     layout->addWidget ( ok, 0, Qt::AlignRight );
+    dialog.exec ();
+}
+void showAbout ( QWidget* parent )
+{
+    QDialog dialog ( parent );
+    dialog.setWindowTitle ( "关于 AstraZip" );
+    auto* layout = new QVBoxLayout ( &dialog );
+    layout->setContentsMargins ( 22, 20, 22, 16 );
+    layout->setSpacing ( 16 );
+    layout->setSizeConstraint ( QLayout::SetFixedSize );
+
+    auto* brand = new QHBoxLayout;
+    auto* logo  = new QLabel;
+    logo->setPixmap ( QIcon ( ":/astra/app.png" ).pixmap ( QSize ( 42, 42 ), dialog.devicePixelRatioF () ) );
+    auto* name = heading ( "AstraZip" );
+    auto  font = name->font ();
+    font.setPointSizeF ( std::max ( 15.0, font.pointSizeF () * 1.45 ) );
+    name->setFont ( font );
+    brand->setSpacing ( 12 );
+    brand->addWidget ( logo );
+    brand->addWidget ( name );
+    brand->addWidget ( new QLabel ( QCoreApplication::applicationVersion () ) );
+    brand->addStretch ();
+    layout->addLayout ( brand );
+    layout->addWidget ( line () );
+
+    auto* features = new QFormLayout;
+    features->setLabelAlignment ( Qt::AlignLeft | Qt::AlignVCenter );
+    features->setHorizontalSpacing ( 18 );
+    features->setVerticalSpacing ( 10 );
+    features->addRow ( heading ( "ZIP / ZIP64" ), new QLabel ( "内置读写引擎，使用 libdeflate" ) );
+    features->addRow ( heading ( "7z" ), new QLabel ( "内置 LZMA2 编码器，基于 7-Zip SDK" ) );
+    features->addRow ( heading ( "其他格式" ), new QLabel ( "内置 ALZ、EGG、ASAR 等格式的读取器" ) );
+    layout->addLayout ( features );
+    auto* details = new QWidget;
+    auto* codecs  = new QVBoxLayout ( details );
+    codecs->setContentsMargins ( 0, 0, 0, 0 );
+    codecs->addWidget ( new QLabel ( QStringLiteral ( "Qt %1　libdeflate 1.27　LZMA SDK 26.06" ).arg ( qVersion () ) ) );
+    codecs->addWidget ( new QLabel ( "部分解码、加密和分卷任务会调用 7-Zip。" ) );
+    auto* path = new QLineEdit ( native ( Engine::executable () ) );
+    path->setAccessibleName ( "7-Zip 命令行程序位置" );
+    path->setPlaceholderText ( "未找到 7-Zip 命令行程序" );
+    path->setReadOnly ( true );
+    path->setToolTip ( path->text () );
+    codecs->addWidget ( path );
+    details->hide ();
+    layout->addWidget ( details );
+
+    auto* actions = new QHBoxLayout;
+    auto* more    = button ( "组件详情" );
+    auto* ok      = button ( "确定", true );
+    ok->setDefault ( true );
+    ok->setMinimumWidth ( 85 );
+    more->setCheckable ( true );
+    QObject::connect (
+        more,
+        &QPushButton::toggled,
+        &dialog,
+        [ more, details ] ( bool expanded )
+        {
+            more->setText ( expanded ? "收起详情" : "组件详情" );
+            details->setVisible ( expanded );
+        }
+    );
+    QObject::connect ( ok, &QPushButton::clicked, &dialog, &QDialog::accept );
+    actions->addWidget ( more );
+    actions->addStretch ();
+    actions->addWidget ( ok );
+    layout->addLayout ( actions );
     dialog.exec ();
 }
 void showGuide ( QWidget* parent )

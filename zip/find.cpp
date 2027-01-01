@@ -23,21 +23,6 @@ namespace az
 {
 namespace
 {
-class ResultsView final : public QTableView
-{
-    void paintEvent ( QPaintEvent* event ) override
-    {
-        QTableView::paintEvent ( event );
-        QPainter p ( viewport () );
-        p.setPen ( QPen ( colors ().line, 0 ) );
-        for ( int c = 0; c < horizontalHeader ()->count () - 1; ++c )
-        {
-            const int x = columnViewportPosition ( c ) + columnWidth ( c ) - 1;
-            p.drawLine ( x, 0, x, viewport ()->height () );
-        }
-    }
-};
-
 class DateInput final : public QDateEdit
 {
 public:
@@ -155,26 +140,27 @@ FindResult findEntries (
     dialog.setWindowTitle ( "查找文件" );
     dialog.setObjectName ( "findDialog" );
     dialog.setSizeGripEnabled ( true );
-    dialog.resize ( 756, 522 );
+    dialog.resize ( 776, 522 );
     dialog.setMinimumSize ( 632, 368 );
     auto* layout = new QVBoxLayout ( &dialog );
-    layout->setContentsMargins ( 10, 8, 10, 8 );
-    layout->setSpacing ( 6 );
+    layout->setContentsMargins ( 16, 14, 16, 14 );
+    layout->setSpacing ( 10 );
 
     auto* query = new QHBoxLayout;
     query->setSpacing ( 6 );
-    auto* label = new QLabel ( "查找内容(&F):" );
+    auto* label = new QLabel ( "查找内容(&F)" );
     label->setMinimumWidth ( 106 );
     auto* input = new QLineEdit;
     input->setObjectName ( "findInput" );
     input->setClearButtonEnabled ( true );
+    input->setPlaceholderText ( "输入文件名或通配符，如 *.txt;*.csv" );
     input->setToolTip ( "按路径查找。* 匹配任意字符，? 匹配单个字符。可用分号分隔通配符，如 *.txt;*.csv" );
     label->setBuddy ( input );
     auto* toggle = new QToolButton;
     toggle->setObjectName ( "findAdvanced" );
     toggle->setAccessibleName ( "高级筛选" );
     toggle->setToolTip ( "高级筛选" );
-    toggle->setIcon ( icon ( Glyph::Sliders, 18 ) );
+    toggle->setIcon ( icon ( Glyph::Sliders, 18, colors ().text ) );
     toggle->setCheckable ( true );
     toggle->setFixedSize ( 28, 26 );
     toggle->setStyleSheet ( "QToolButton{border-radius:5px;padding:2px;}" );
@@ -276,12 +262,7 @@ FindResult findEntries (
     more->hide ();
     QObject::connect ( toggle, &QToolButton::toggled, more, &QWidget::setVisible );
 
-    auto* line = new QFrame;
-    line->setFrameShape ( QFrame::HLine );
-    line->setFixedHeight ( 1 );
-    line->setStyleSheet ( "background:" + colors ().line.name () + ";border:0;" );
-    layout->addWidget ( line );
-    auto* table = new ResultsView;
+    auto* table = new QTableView;
     table->setObjectName ( "findResults" );
     auto* results = new Listing ( table );
     results->showMatches ( &archive, {} );
@@ -291,7 +272,6 @@ FindResult findEntries (
     table->setSelectionBehavior ( QAbstractItemView::SelectRows );
     table->setWordWrap ( false );
     table->setShowGrid ( false );
-    table->setAlternatingRowColors ( true );
     table->setIconSize ( { 18, 18 } );
     table->setHorizontalScrollMode ( QAbstractItemView::ScrollPerPixel );
     table->setTextElideMode ( Qt::ElideMiddle );
@@ -305,7 +285,7 @@ FindResult findEntries (
     header->setSortIndicator ( -1, Qt::AscendingOrder );
     table->setSortingEnabled ( true );
     const int widths[] =
-        { options ? std::clamp ( options->number ( "findNameWidth", 300 ), 58, 4096 ) : 300, 100, 100, 150, 154 };
+        { options ? std::clamp ( options->number ( "findNameWidth", 300 ), 58, 4096 ) : 300, 93, 93, 104, 136 };
     for ( int c = 0; c < results->columnCount (); ++c )
         table->setColumnWidth ( c, widths[ c ] );
     if ( options )
@@ -320,16 +300,12 @@ FindResult findEntries (
             }
         );
     table->setStyleSheet ( QString (
-        "QTableView#findResults{border:1px solid %1;border-radius:8px;background:%2;alternate-background-color:%3;}"
+        "QTableView#findResults{border:1px solid transparent;border-radius:8px;background:%2;padding:2px;}"
+        "QTableView#findResults:focus{border-color:%3;}"
         "QTableView#findResults::item{padding:0 8px;border:none;}"
-        "QHeaderView::section{background:%4;border:0;border-bottom:1px solid %1;padding:3px 8px;}"
-    )
-            .arg (
-                colors ().line.name (),
-                colors ().field.name (),
-                colors ().dark ? "#1E2128" : "#F7F9FC",
-                colors ().raised.name ()
-            ) );
+        "QHeaderView::section,QHeaderView::empty-area{background:%2;border:0;border-bottom:1px solid %1;"
+        "padding:3px 8px;color:%4;}"
+    ).arg ( colors ().line.name (), colors ().field.name (), colors ().accent.name (), colors ().subdued.name () ) );
     layout->addWidget ( table, 1 );
 
     auto* bottom = new QHBoxLayout;
@@ -342,10 +318,9 @@ FindResult findEntries (
     bottom->addWidget ( status, 1 );
     auto action = [ & ] ( const QString& name, const QString& text )
     {
-        auto* key = button ( text );
+        auto* key = button ( text, name == "findExtract" );
         key->setObjectName ( name );
         key->setMinimumSize ( 78, 28 );
-        key->setStyleSheet ( "QPushButton:disabled{color:" + colors ().subdued.name () + ";}" );
         bottom->addWidget ( key );
         return key;
     };

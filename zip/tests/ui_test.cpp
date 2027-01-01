@@ -252,6 +252,55 @@ private slots:
         QTest::mouseClick ( page->findChild<QAbstractButton*> ( "startNew" ), Qt::LeftButton );
         QVERIFY ( seen );
     }
+    void compactStartPage ()
+    {
+        const auto path = temp.filePath ( "compact-start.ini" );
+        {
+            Options prefs ( path );
+            prefs.set ( "history", false );
+            prefs.set ( "theme", 1 );
+            QVERIFY ( prefs.sync () );
+        }
+        Window session ( path );
+        session.resize ( session.minimumSize () );
+        session.show ();
+        session.activateWindow ();
+        QTRY_VERIFY ( session.isActiveWindow () );
+        auto* page = session.findChild<QWidget*> ( "startPage" );
+        auto* hint = session.findChild<QWidget*> ( "startDropZone" );
+        auto* settings = session.findChild<QPushButton*> ( "startSettings" );
+        auto* recent = session.findChild<QPushButton*> ( "startHistory" );
+        QVERIFY ( page && hint && settings && recent );
+        QVERIFY ( hint->isVisible () && !recent->isVisible () );
+        const QRect drop ( hint->mapTo ( page, QPoint{} ), hint->size () );
+        QRect previous;
+        for ( auto name : { "startOpen", "startNew", "startBatch", "startSettings" } )
+        {
+            auto* action = page->findChild<QAbstractButton*> ( name );
+            QVERIFY2 ( action && action->isVisible () && action->isEnabled (), name );
+            const QRect bounds ( action->mapTo ( page, QPoint{} ), action->size () );
+            QVERIFY2 ( page->rect ().contains ( bounds ) && !drop.intersects ( bounds ), name );
+            QVERIFY2 ( !previous.intersects ( bounds ), name );
+            previous = bounds;
+        }
+        bool seen = false;
+        auto prompt = onModal (
+            [ & ]
+            {
+                if ( auto* dialog = modal ( "settingsDialog" ) )
+                {
+                    seen = true;
+                    QTest::keyClick ( dialog, Qt::Key_Escape );
+                }
+            }
+        );
+        QTest::mouseClick ( settings, Qt::LeftButton );
+        QVERIFY ( seen );
+        session.close ();
+        applyTheme ( Options ( temp.filePath ( "prefs.ini" ) ) );
+        window->activateWindow ();
+        QTRY_VERIFY ( window->isActiveWindow () );
+    }
     void keyboardStartPage ()
     {
         Window session ( temp.filePath ( "start-page.ini" ) );
@@ -366,12 +415,26 @@ private slots:
     void columnLayout ()
     {
         const auto file = temp.filePath ( "columns.ini" );
+#ifdef Q_OS_LINUX
+        Archive archive;
+        archive.path = "旅行.zip";
+        archive.children[ {} ].append ( 0 );
+        archive.index.insert ( "计划.txt", 0 );
+        archive.entries.append ( Entry{ .path = "计划.txt", .modified = "2027-01-01 15:58:20" } );
+#endif
         {
             Options   prefs ( file );
             Navigator nav ( prefs );
             nav.show ();
             auto* table  = nav.findChild<QTableView*> ( "fileTable" );
             auto* header = table->horizontalHeader ();
+#ifdef Q_OS_LINUX
+            nav.display ( &archive );
+            const auto stamp = table->model ()->index ( 0, 4 );
+            QVERIFY ( stamp.isValid () && !stamp.data ().toString ().isEmpty () );
+            QVERIFY ( table->sizeHintForIndex ( stamp ).width () <= table->columnWidth ( 4 ) );
+            header->resizeSection ( 4, 123 );
+#endif
             QVERIFY ( header->sectionsMovable () );
             header->moveSection ( 2, 1 );
             header->resizeSection ( 2, 149 );
@@ -388,6 +451,15 @@ private slots:
             auto* header = table->horizontalHeader ();
             QCOMPARE ( header->logicalIndex ( 1 ), 2 );
             QCOMPARE ( header->sectionSize ( 2 ), 149 );
+#ifdef Q_OS_LINUX
+            QCOMPARE ( header->sectionSize ( 4 ), 123 );
+            auto larger = table->font ();
+            larger.setPixelSize ( 21 );
+            prefs.set ( "fontCustom", true );
+            prefs.set ( "fileFont", larger.toString () );
+            nav.applyOptions ();
+            QCOMPARE ( header->sectionSize ( 4 ), 123 );
+#endif
             QVERIFY ( table->isColumnHidden ( 3 ) );
             QMenu menu;
             nav.fillColumnMenu ( &menu );
@@ -396,6 +468,12 @@ private slots:
             reset->trigger ();
             QCOMPARE ( header->logicalIndex ( 1 ), 1 );
             QCOMPARE ( header->sectionSize ( 2 ), 100 );
+#ifdef Q_OS_LINUX
+            nav.display ( &archive );
+            const auto stamp = table->model ()->index ( 0, 4 );
+            QVERIFY ( stamp.isValid () && table->sizeHintForIndex ( stamp ).width () > 155 );
+            QVERIFY ( table->sizeHintForIndex ( stamp ).width () <= table->columnWidth ( 4 ) );
+#endif
             QVERIFY ( !table->isColumnHidden ( 3 ) );
         }
         Options   prefs ( file );
@@ -2797,6 +2875,82 @@ private slots:
         shot ( &session, "comment-read" );
         QCOMPARE ( prefs.number ( "codeIndex" ), codePages ().indexOf ( 936 ) );
     }
+    void suggestedArchiveFolder ()
+    {
+        const auto dir = temp.filePath ( "源目录 带空格" );
+        QVERIFY ( QDir ().mkpath ( dir ) );
+        const auto input = dir + "/资料.txt";
+        QVERIFY ( QFile::copy ( fixture + "/资料/示例.txt", input ) );
+        const auto ini = temp.filePath ( "auto-destination.ini" );
+        {
+            Options options ( ini );
+            options.set ( "rememberPackFolder", true );
+            options.set ( "lastPackFolder", QCoreApplication::applicationDirPath () );
+            options.set ( "format", "zip" );
+        }
+        Window session ( ini );
+        session.show ();
+        bool checked = false;
+        auto prompt  = onModal (
+            [ & ]
+            {
+                auto* dialog = modal ( "packDialog" );
+                QVERIFY ( dialog );
+                auto* path = dialog->findChild<QLineEdit*> ( "packPath" );
+                QVERIFY ( path );
+                QCOMPARE ( QDir::fromNativeSeparators ( path->text () ), dir + "/资料.zip" );
+                path->selectAll ();
+                QTest::keyClicks ( path, "renamed" );
+                checked = true;
+                QTest::mouseClick ( dialog->findChild<QPushButton*> ( "packStart" ), Qt::LeftButton );
+            }
+        );
+        session.launch ( { "--pack", input } );
+        QVERIFY ( checked );
+        QCOMPARE ( session.current ().path, dir + "/renamed.zip" );
+        QVERIFY ( QFileInfo::exists ( dir + "/renamed.zip" ) );
+        QCOMPARE ( session.current ().entries.size (), 1 );
+        QCOMPARE ( session.current ().entries.first ().name (), "资料.txt" );
+    }
+
+    void typedArchiveDestination ()
+    {
+        const auto dir = temp.filePath ( "归档目标" );
+        QVERIFY ( QDir ().mkpath ( dir ) );
+        const auto input = fixture + "/资料/示例.txt";
+        Options    options ( temp.filePath ( "typed-destination.ini" ) );
+        options.set ( "format", "zip" );
+        options.set ( "rememberPackFolder", true );
+        for ( int mode = 0; mode < 5; ++mode )
+        {
+            options.set ( "lastPackFolder", mode == 2 ? dir : QString () );
+            options.set ( "packDirectory", mode == 3 ? dir : QString () );
+            PackDialog dialog ( window.get (), options );
+            dialog.show ();
+            auto* path = dialog.findChild<QLineEdit*> ( "packPath" );
+            auto* fmt  = dialog.findChild<QComboBox*> ( "packFormat" );
+            auto* ok   = dialog.findChild<QPushButton*> ( "packStart" );
+            QVERIFY ( path && fmt && ok );
+            QMimeData data;
+            data.setUrls ( { QUrl::fromLocalFile ( input ) } );
+            QDragEnterEvent enter ( QPoint ( 6, 6 ), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier );
+            QApplication::sendEvent ( &dialog, &enter );
+            QVERIFY ( enter.isAccepted () );
+            QDropEvent drop ( QPointF ( 6, 6 ), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier );
+            QApplication::sendEvent ( &dialog, &drop );
+            QVERIFY ( drop.isAccepted () );
+            const auto file = mode == 1 ? QStringLiteral ( "子目录/自定义" ) : QStringLiteral ( "自定义" );
+            path->setText ( QDir::toNativeSeparators ( mode == 4 ? dir + "/" + file : file ) );
+            path->textEdited ( path->text () );
+            fmt->setCurrentIndex ( fmt->findData ( "7z" ) );
+            ok->click ();
+            QCOMPARE ( dialog.result (), int ( QDialog::Accepted ) );
+            QCOMPARE ( dialog.plans.size (), 1 );
+            const auto expected = mode < 2 ? QFileInfo ( input ).absolutePath () : dir;
+            QCOMPARE ( dialog.plans.first ().path, expected + "/" + file + ".7z" );
+        }
+    }
+
     void splitAndEncryptedDestinations ()
     {
         const auto ini = temp.filePath ( "pack-folders.ini" );

@@ -54,6 +54,7 @@ enum class Glyph
     Save,
     Check,
     Pause,
+    Resume,
     Stop,
     Star,
     Maximize,
@@ -132,6 +133,8 @@ public:
 };
 
 const Colors& colors ();
+QColor accentInk ();
+void drawFolderHighlight ( QPainter& painter, const QRect& row, bool selected );
 void          installStyle ();
 void          applyTheme ( const Options& prefs );
 QIcon         icon ( Glyph glyph, int size = 24, QColor color = {} );
@@ -164,8 +167,9 @@ class StartPage : public QWidget
     QLabel*                                recentEmpty = nullptr;
     Options*                               prefs       = nullptr;
     std::function<void ( const QString& )> openFileCallback;
-    QPoint                                 glowCenter{ -1, -1 };
-    static constexpr int                   glowRadius = 110;
+    QAbstractButton* settings = nullptr;
+    QLabel* recentTitle = nullptr;
+    QLabel* dropTip = nullptr;
 
 public:
     StartPage (
@@ -175,13 +179,11 @@ public:
         QMenu*                                 helpMenu,
         QAction*                               batchAction = nullptr,
         Options*                               options     = nullptr,
-        std::function<void ( const QString& )> openRecent  = {}
+        std::function<void ( const QString& )> openRecent  = {},
+        QAction* settingsAction = nullptr
     );
     void refreshRecent ();
     void applyTheme ();
 
-protected:
-    void paintEvent ( QPaintEvent* ) override;
-    bool event ( QEvent* ) override;
 };
 } // namespace az

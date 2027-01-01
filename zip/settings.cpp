@@ -83,15 +83,14 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     auto* rail = new QFrame;
     rail->setObjectName ( "settingsRail" );
     rail->setFixedWidth ( 178 );
-    rail->setStyleSheet ( QString ( "QFrame#settingsRail{background:%1;border-right:1px solid %2;}" )
-            .arg ( c.raised.name (), c.line.name () ) );
+    rail->setStyleSheet ( QString ( "QFrame#settingsRail{background:%1;border:none;}" ).arg ( c.bg.name () ) );
     auto* nav = new QVBoxLayout ( rail );
     nav->setContentsMargins ( 10, 14, 10, 12 );
     nav->setSpacing ( 6 );
 
     auto* navTitle = new QLabel ( "设置" );
     QFont ntf      = navTitle->font ();
-    ntf.setPointSizeF ( 12.0 );
+    ntf.setPixelSize ( 18 );
     ntf.setWeight ( QFont::Bold );
     navTitle->setFont ( ntf );
     navTitle->setContentsMargins ( 8, 2, 0, 8 );
@@ -103,12 +102,13 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     menu->setIconSize ( { 18, 18 } );
     menu->setStyleSheet ( QString (
         "QListWidget#settingsNav{border:0;background:transparent;outline:none;}"
-        "QListWidget#settingsNav::item{height:34px;padding:0 10px;border-radius:6px;color:%1;}"
+        "QListWidget#settingsNav::item{height:34px;padding:0 10px;border:1px solid transparent;border-radius:6px;color:%3;}"
         "QListWidget#settingsNav::item:hover:!selected{background:%2;color:%3;}"
         "QListWidget#settingsNav::item:selected{background:%4;color:%3;font-weight:600;}"
+        "QListWidget#settingsNav::item:selected:focus{border-color:%1;}"
     )
-            .arg ( c.subdued.name (), c.hover.name (), c.text.name (), c.selected.name () ) );
-    const QStringList  captions{ "常规", "文件关联", "上下文菜单", "解压", "压缩", "查看", "安全", "高级" };
+            .arg ( c.accent.name (), c.hover.name (), c.text.name (), c.selected.name () ) );
+    const QStringList  captions{ "常规", "文件关联", "右键菜单", "解压", "压缩", "查看", "安全", "高级" };
     const QList<Glyph> symbols{
         Glyph::Tool,
         Glyph::Documents,
@@ -120,7 +120,7 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
         Glyph::Sliders
     };
     for ( int i = 0; i < captions.size (); ++i )
-        new QListWidgetItem ( icon ( symbols.at ( i ), 18 ), captions.at ( i ), menu );
+        new QListWidgetItem ( icon ( symbols.at ( i ), 18, c.text ), captions.at ( i ), menu );
     nav->addWidget ( menu, 1 );
 
     auto* language = new QHBoxLayout;
@@ -151,11 +151,11 @@ SettingsDialog::SettingsDialog ( QWidget* parent, Options& options, int initialP
     auto* footer = new QFrame;
     footer->setObjectName ( "settingsFooter" );
     footer->setStyleSheet ( QString ( "QFrame#settingsFooter{background:%1;border-top:1px solid %2;}" )
-            .arg ( c.raised.name (), c.line.name () ) );
+            .arg ( c.bg.name (), c.line.name () ) );
     auto* footRow = new QHBoxLayout ( footer );
     footRow->setContentsMargins ( 20, 10, 20, 10 );
     footRow->setSpacing ( 10 );
-    auto* footHint = new QLabel ( "修改将在点击“确定”后生效" );
+    auto* footHint = new QLabel ( "点击“确定”保存设置" );
     footHint->setObjectName ( "muted" );
     auto* cancel = button ( "取消" );
     auto* ok     = button ( "确定", true );
@@ -212,12 +212,12 @@ void SettingsDialog::initialize ()
 
         pageLayout = new QVBoxLayout ( content );
         pageLayout->setAlignment ( Qt::AlignTop );
-        pageLayout->setSpacing ( 12 );
-        pageLayout->setContentsMargins ( 22, 18, 22, 20 );
+        pageLayout->setSpacing ( 10 );
+        pageLayout->setContentsMargins ( 10, 18, 20, 16 );
 
         auto* header = new QLabel ( title );
         QFont hf     = header->font ();
-        hf.setPointSizeF ( 13.5 );
+        hf.setPixelSize ( 20 );
         hf.setWeight ( QFont::Bold );
         header->setFont ( hf );
         pageLayout->addWidget ( header );
@@ -237,11 +237,10 @@ void SettingsDialog::initialize ()
     {
         auto* frame = new QFrame;
         frame->setObjectName ( "settingsCard" );
-        frame->setStyleSheet ( QString ( "QFrame#settingsCard{background:%1;border:1px solid %2;border-radius:8px;}" )
-                .arg ( c.raised.name (), c.line.name () ) );
+        frame->setStyleSheet ( QString ( "QFrame#settingsCard{background:%1;border:none;border-radius:9px;}" ).arg ( c.field.name () ) );
         auto* inner = new QVBoxLayout ( frame );
         inner->setContentsMargins ( 16, 12, 16, 14 );
-        inner->setSpacing ( 9 );
+        inner->setSpacing ( 8 );
         if ( !title.isEmpty () )
         {
             auto* label = new QLabel ( title );
@@ -327,15 +326,15 @@ void SettingsDialog::initialize ()
     };
 
     // ── Page 0: General ──────────────────────────────────────────────────────
-    page ( "常规设置", "窗口行为、文件浏览交互及自动更新选项" );
+    page ( "常规设置", "设置窗口行为、文件浏览和更新通知" );
     card ( "窗口与编辑" );
-    check ( "escape", "使用 Esc 键退出", true );
+    check ( "escape", "按 Esc 退出", true );
     check ( "testEdit", "始终在添加/删除/重命名文件时检查文件", true );
-    check ( "snap", "贴靠窗口" );
+    check ( "snap", "窗口贴边吸附" );
     check ( "bandizipShortcuts", "使用 Bandizip 快捷键" )
         ->setToolTip ( "Ctrl+Shift+A 置顶，Ctrl+Shift+1 至 4 切换视图，F9 编辑注释。另存为可从文件菜单打开。" );
 
-    card ( "文件列表交互" );
+    card ( "文件列表" );
     check ( "dots", "在压缩文件中显示 [..] 文件夹", true );
     check ( "grid", "显示网格线" );
     check ( "fullRow", "整行选择", true );
@@ -348,13 +347,10 @@ void SettingsDialog::initialize ()
         ->setToolTip ( "检查更新时也查找预发布版本。关闭自动通知后，仍可在“帮助”菜单手动检查。" );
 
     // ── Page 1: File Associations ────────────────────────────────────────────
-    page ( "文件关联", "便携模式下默认不写入注册表；可按需为当前用户（HKCU）启用或取消关联。" );
-    card (
-        "当前用户文件关联 (HKCU)",
-        "通过调用 AstraZip --register-assoc / --unregister-assoc 安全管理当前用户的关联，不影响其他程序。"
-    );
+    page ( "文件关联", "选择如何打开压缩包" );
 #ifdef Q_OS_WIN
-    auto* assocStatus = new QLabel ( "未在此会话更改关联状态。" );
+    card ( "当前用户的文件关联", "仅在手动注册时写入注册表。默认打开方式由 Windows 管理。" );
+    auto* assocStatus = new QLabel ( "暂未更改文件关联。" );
     assocStatus->setObjectName ( "assocStatus" );
     assocStatus->setWordWrap ( true );
     assocStatus->setStyleSheet (
@@ -363,11 +359,11 @@ void SettingsDialog::initialize ()
     );
     auto* assocBtns = new QHBoxLayout;
     assocBtns->setSpacing ( 10 );
-    auto* regAssoc   = button ( "注册当前用户文件关联", true );
+    auto* regAssoc   = button ( "注册文件关联", true );
     auto* unregAssoc = button ( "取消文件关联" );
     regAssoc->setObjectName ( "btnRegisterAssoc" );
     unregAssoc->setObjectName ( "btnUnregisterAssoc" );
-    auto* defaults = button ( "打开 Windows 默认应用" );
+    auto* defaults = button ( "Windows 默认应用" );
     assocBtns->addWidget ( regAssoc );
     assocBtns->addWidget ( unregAssoc );
     assocBtns->addStretch ();
@@ -417,7 +413,8 @@ void SettingsDialog::initialize ()
         }
     );
 #else
-    description ( "可在文件管理器的“打开方式”中按文件类型设置 AstraZip 为默认应用。" );
+    card ( "文件管理器" );
+    description ( "在文件管理器的“打开方式”中，按文件类型将 AstraZip 设为默认应用。" );
 #endif
 #ifdef ASTRA_ZIP_THUMBNAILS
     card ( "资源管理器缩略图", "在资源管理器中显示压缩包内的图片封面。仅对当前用户生效，不更改默认打开方式。" );
@@ -471,13 +468,10 @@ void SettingsDialog::initialize ()
 #endif
 
     // ── Page 2: Context Menu ─────────────────────────────────────────────────
-    page ( "上下文菜单", "管理当前用户资源管理器右键菜单及双击压缩包的默认动作" );
-    card (
-        "当前用户右键菜单 (HKCU)",
-        "通过调用 AstraZip --register-shell / --unregister-shell 管理右键菜单，默认便携模式不写入注册表。"
-    );
+    page ( "右键菜单", "管理文件右键菜单和双击操作" );
 #ifdef Q_OS_WIN
-    auto* shellStatus = new QLabel ( "未在此会话更改右键菜单状态。" );
+    card ( "资源管理器右键菜单", "只为当前用户添加菜单，默认关闭。" );
+    auto* shellStatus = new QLabel ( "暂未更改右键菜单。" );
     shellStatus->setObjectName ( "shellStatus" );
     shellStatus->setWordWrap ( true );
     shellStatus->setStyleSheet (
@@ -528,7 +522,8 @@ void SettingsDialog::initialize ()
         }
     );
 #else
-    description ( "文件管理器可通过“打开方式”调用 AstraZip，也可使用命令行 --smart 或 --pack。" );
+    card ( "文件管理器" );
+    description ( "从“打开方式”中选择 AstraZip，也可以使用命令行选项 --smart 或 --pack。" );
 #endif
     card ( "双击动作" );
     combo (
@@ -540,7 +535,7 @@ void SettingsDialog::initialize ()
     check ( "offerRecycleAfterSmartOpen", "双击解压完成后询问是否将原压缩包移至回收站" );
 
     // ── Page 3: Extraction ───────────────────────────────────────────────────
-    page ( "解压设置", "配置智能解压、字符编码、并行性能及冲突处理策略" );
+    page ( "解压设置", "选择解压方式、并行性能和同名文件处理方式" );
     card ( "解压行为" );
     check ( "enterRoot", "如果压缩文件中只有一个根文件夹，则直接显示文件夹中的文件" );
     check ( "openFolder", "解压后打开文件夹" );
@@ -611,7 +606,7 @@ void SettingsDialog::initialize ()
     description ( "解压时在同一磁盘暂存，校验成功后再移到目标位置。" );
 
     // ── Page 4: Compression ──────────────────────────────────────────────────
-    page ( "压缩设置", "配置默认压缩格式、级别、过滤规则与保存路径" );
+    page ( "压缩设置", "选择默认格式、压缩级别和保存位置" );
     card ( "默认格式与级别" );
     auto* format = new ComboBox;
     format->setMinimumWidth ( 210 );
@@ -628,7 +623,7 @@ void SettingsDialog::initialize ()
     );
     combo ( "level", "压缩级别", { "0   仅存储", "1   快速压缩", "2   标准压缩", "3   极限压缩" }, 3 );
     check ( "verify", "压缩后测试压缩文件", true );
-    check ( "stayPack", "压缩完成后不要关闭进度窗口" );
+    check ( "stayPack", "压缩完成后保留进度窗口" );
     check ( "morePack", "新建压缩文件时显示更多选项", true );
     check ( "rememberPackFolder", "未指定默认保存文件夹时，记住上次新建压缩包的位置" );
 

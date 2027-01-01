@@ -2,6 +2,7 @@
 
 #include "archive.h"
 
+#include <cmath>
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
@@ -12,7 +13,6 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QHBoxLayout>
-#include <QHoverEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLibraryInfo>
@@ -196,7 +196,7 @@ public:
             QRectF box = QRectF ( opt->rect ).adjusted ( 0.75, 0.75, -0.75, -0.75 );
             p->setPen ( QPen ( on ? accent : edge, 1.2 ) );
             p->setBrush ( on ? accent : hover ? scheme.hover : scheme.field );
-            const auto mark = accent.lightness () > 155 ? QColor ( "#0F172A" ) : QColor ( "#FFFFFF" );
+            const auto mark = accentInk ();
             if ( element == PE_IndicatorCheckBox )
             {
                 p->drawRoundedRect ( box, 4.0, 4.0 );
@@ -276,6 +276,13 @@ void frameTheme ( QWidget* w )
     DwmSetWindowAttribute ( reinterpret_cast<HWND> ( w->winId () ), 20, &dark, sizeof ( dark ) );
     const DWORD corner = qobject_cast<QMenu*> ( w ) ? 3 : 2;
     DwmSetWindowAttribute ( reinterpret_cast<HWND> ( w->winId () ), 33, &corner, sizeof ( corner ) );
+    if ( w->windowType () == Qt::Window || w->windowType () == Qt::Dialog )
+    {
+        const auto caption = RGB ( scheme.bg.red (), scheme.bg.green (), scheme.bg.blue () );
+        const auto text = RGB ( scheme.text.red (), scheme.text.green (), scheme.text.blue () );
+        DwmSetWindowAttribute ( reinterpret_cast<HWND> ( w->winId () ), 35, &caption, sizeof ( caption ) );
+        DwmSetWindowAttribute ( reinterpret_cast<HWND> ( w->winId () ), 36, &text, sizeof ( text ) );
+    }
 #else
     Q_UNUSED ( w )
 #endif
@@ -299,8 +306,7 @@ public:
     }
 };
 
-// Crisp dual-tone layered Win11 Fluent icon renderer on a 32x32 logical grid.
-// Fine 1.4-1.6px outlines + subtle translucent tinted fills for immediate visual clarity.
+// Commands share one outline weight. Document and folder types keep their identifying colours.
 void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone )
 {
     p.setRenderHint ( QPainter::Antialiasing, true );
@@ -308,6 +314,7 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
 
     const bool   dark    = scheme.dark;
     const QColor baseInk = forcedColor.isValid () ? forcedColor : scheme.text;
+    p.setBrush ( Qt::NoBrush );
     const QColor blue    = dualTone ? QColor ( dark ? "#60A5FA" : "#2563EB" ) : baseInk;
     const QColor cyan    = dualTone ? QColor ( dark ? "#38BDF8" : "#0284C7" ) : baseInk;
     const QColor amber   = dualTone ? QColor ( dark ? "#FBBF24" : "#D97706" ) : baseInk;
@@ -393,113 +400,62 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
 
     case Glyph::Open:
     {
-        // Dual-tone open archive folder + crisp sapphire outward arrow
-        QPainterPath back;
-        back.moveTo ( 3.0, 8.5 );
-        back.quadTo ( 3.0, 6.0, 5.5, 6.0 );
-        back.lineTo ( 11.4, 6.0 );
-        back.lineTo ( 14.6, 9.2 );
-        back.lineTo ( 26.2, 9.2 );
-        back.quadTo ( 28.8, 9.2, 28.8, 11.8 );
-        back.lineTo ( 28.8, 22.8 );
-        back.quadTo ( 28.8, 25.6, 26.0, 25.6 );
-        back.lineTo ( 5.8, 25.6 );
-        back.quadTo ( 3.0, 25.6, 3.0, 22.8 );
-        back.closeSubpath ();
-
-        p.setBrush ( tinted ( amber, dualTone ? 72 : 45 ) );
-        stroke ( amber, 1.5 );
-        p.drawPath ( back );
-
-        // Open tilted front flap
-        QPainterPath flap;
-        flap.moveTo ( 3.4, 24.4 );
-        flap.lineTo ( 6.8, 14.5 );
-        flap.quadTo ( 7.4, 12.8, 9.2, 12.8 );
-        flap.lineTo ( 27.6, 12.8 );
-        flap.quadTo ( 29.2, 12.8, 28.6, 14.5 );
-        flap.lineTo ( 25.8, 24.4 );
-        flap.quadTo ( 25.3, 26.0, 23.5, 26.0 );
-        flap.lineTo ( 5.2, 26.0 );
-        flap.quadTo ( 3.2, 26.0, 3.4, 24.4 );
-        flap.closeSubpath ();
-        p.setBrush ( tinted ( amber, dualTone ? 115 : 65 ) );
-        stroke ( amber, 1.5 );
-        p.drawPath ( flap );
-
-        // Up-right sapphire open arrow badge
-        p.setBrush ( dualTone ? QColor ( dark ? "#1E293B" : "#FFFFFF" ) : Qt::transparent );
-        p.setPen ( Qt::NoPen );
-        p.drawEllipse ( QPointF ( 22.5, 19.5 ), 6.8, 6.8 );
-        p.setBrush ( tinted ( blue, 48 ) );
-        stroke ( blue, 1.65 );
-        p.drawEllipse ( QPointF ( 22.5, 19.5 ), 6.0, 6.0 );
-        line ( 19.8, 21.8, 24.8, 17.2 );
-        p.drawPolyline ( QPolygonF{ { 21.2, 17.0 }, { 25.0, 17.0 }, { 25.0, 20.8 } } );
+        stroke ( baseInk, 2.1 );
+        QPainterPath folder;
+        folder.moveTo ( 3, 24 );
+        folder.lineTo ( 3, 8 );
+        folder.quadTo ( 3, 5, 6, 5 );
+        folder.lineTo ( 11, 5 );
+        folder.lineTo ( 15, 9 );
+        folder.lineTo ( 24, 9 );
+        folder.quadTo ( 27, 9, 27, 12 );
+        folder.moveTo ( 3, 25 );
+        folder.lineTo ( 8, 14 );
+        folder.lineTo ( 30, 14 );
+        folder.lineTo ( 25.5, 25 );
+        folder.quadTo ( 25, 26, 23, 26 );
+        folder.lineTo ( 5, 26 );
+        folder.quadTo ( 3, 26, 3, 24 );
+        p.drawPath ( folder );
         break;
     }
-
     case Glyph::New:
     {
-        // Archive box + emerald plus badge
-        p.setBrush ( tinted ( blue, fillAlpha ) );
-        stroke ( blue, 1.55 );
-        rounded ( 3.5, 5.0, 22.0, 21.5, 4.0 );
-
-        // Zipper teeth inside
-        p.setPen ( Qt::NoPen );
-        p.setBrush ( tinted ( cyan, 185 ) );
-        for ( int i = 0; i < 4; ++i )
-            rounded ( ( i % 2 ) ? 11.4 : 14.3, 6.4 + i * 3.0, 3.0, 2.2, 0.5 );
-        p.setBrush ( tinted ( blue, 42 ) );
-        stroke ( blue, 1.4 );
-        rounded ( 11.6, 18.6, 5.8, 5.0, 1.5 );
-
-        // Crisp emerald + badge
-        p.setBrush ( dualTone ? ( dark ? QColor ( "#0F172A" ) : QColor ( "#FFFFFF" ) ) : Qt::transparent );
-        p.setPen ( Qt::NoPen );
-        p.drawEllipse ( QPointF ( 24.0, 23.0 ), 6.8, 6.8 );
-        p.setBrush ( tinted ( emerald, 64 ) );
-        stroke ( emerald, 1.65 );
-        p.drawEllipse ( QPointF ( 24.0, 23.0 ), 5.8, 5.8 );
-        stroke ( emerald, 1.8 );
-        line ( 24.0, 20.3, 24.0, 25.7 );
-        line ( 21.3, 23.0, 26.7, 23.0 );
+        stroke ( baseInk, 2.1 );
+        QPainterPath doc;
+        doc.moveTo ( 19, 4 );
+        doc.lineTo ( 8, 4 );
+        doc.quadTo ( 5, 4, 5, 7 );
+        doc.lineTo ( 5, 25 );
+        doc.quadTo ( 5, 28, 8, 28 );
+        doc.lineTo ( 15, 28 );
+        doc.moveTo ( 19, 4 );
+        doc.lineTo ( 26, 11 );
+        doc.lineTo ( 26, 14 );
+        doc.moveTo ( 18, 4 );
+        doc.lineTo ( 18, 10 );
+        doc.quadTo ( 18, 12, 20, 12 );
+        doc.lineTo ( 26, 12 );
+        p.drawPath ( doc );
+        line ( 23, 18, 23, 29 );
+        line ( 17.5, 23.5, 28.5, 23.5 );
         break;
     }
-
     case Glyph::Extract:
-    {
-        // Open archive tray + bold sapphire/cyan downward extraction arrow
-        p.setBrush ( tinted ( cyan, fillAlpha ) );
-        stroke ( cyan, 1.55 );
-        QPainterPath tray;
-        tray.moveTo ( 4.5, 16.5 );
-        tray.lineTo ( 4.5, 24.0 );
-        tray.quadTo ( 4.5, 27.0, 7.5, 27.0 );
-        tray.lineTo ( 24.5, 27.0 );
-        tray.quadTo ( 27.5, 27.0, 27.5, 24.0 );
-        tray.lineTo ( 27.5, 16.5 );
-        tray.lineTo ( 22.8, 16.5 );
-        tray.lineTo ( 20.2, 20.5 );
-        tray.lineTo ( 11.8, 20.5 );
-        tray.lineTo ( 9.2, 16.5 );
-        tray.closeSubpath ();
-        p.drawPath ( tray );
-
-        // Back rim accent
-        p.setBrush ( tinted ( blue, 38 ) );
-        stroke ( blue, 1.35 );
-        p.drawPolyline ( QPolygonF{ { 4.8, 16.5 }, { 8.0, 9.0 }, { 12.2, 9.0 } } );
-        p.drawPolyline ( QPolygonF{ { 27.2, 16.5 }, { 24.0, 9.0 }, { 19.8, 9.0 } } );
-
-        // Crisp downward arrow
-        stroke ( blue, 2.0 );
-        line ( 16.0, 3.8, 16.0, 17.5 );
-        p.drawPolyline ( QPolygonF{ { 11.2, 13.0 }, { 16.0, 17.8 }, { 20.8, 13.0 } } );
+        stroke ( baseInk, 2.2 );
+        line ( 16, 3.5, 16, 19 );
+        p.drawPolyline ( QPolygonF{ { 9, 12 }, {16, 19}, {23, 12} } );
+        {
+            QPainterPath tray;
+            tray.moveTo ( 4, 18 );
+            tray.lineTo ( 4, 24 );
+            tray.quadTo ( 4, 27, 7, 27 );
+            tray.lineTo ( 25, 27 );
+            tray.quadTo ( 28, 27, 28, 24 );
+            tray.lineTo ( 28, 18 );
+            p.drawPath ( tray );
+        }
         break;
-    }
-
     case Glyph::Zip:
     {
         // Dual-tone crisp archive package icon
@@ -532,138 +488,66 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
     }
 
     case Glyph::Add:
-    {
-        // Document + emerald/sapphire plus circle
-        p.setBrush ( tinted ( blue, fillAlpha ) );
-        stroke ( blue, 1.55 );
-        rounded ( 4.5, 4.5, 23.0, 23.0, 6.0 );
-        stroke ( blue, 2.0 );
-        line ( 16.0, 10.2, 16.0, 21.8 );
-        line ( 10.2, 16.0, 21.8, 16.0 );
+        stroke ( baseInk, 2.2 );
+        line ( 5, 16, 27, 16 );
+        line ( 16, 5, 16, 27 );
         break;
-    }
-
     case Glyph::Delete:
-    {
-        // Refined crimson trash can
-        p.setBrush ( tinted ( crimson, fillAlpha ) );
-        stroke ( crimson, 1.55 );
-        QPainterPath bin;
-        bin.moveTo ( 7.8, 9.2 );
-        bin.lineTo ( 24.2, 9.2 );
-        bin.lineTo ( 22.8, 25.0 );
-        bin.quadTo ( 22.6, 27.2, 20.4, 27.2 );
-        bin.lineTo ( 11.6, 27.2 );
-        bin.quadTo ( 9.4, 27.2, 9.2, 25.0 );
-        bin.closeSubpath ();
-        p.drawPath ( bin );
-
-        line ( 5.0, 9.0, 27.0, 9.0 );
-        p.setBrush ( Qt::NoBrush );
-        rounded ( 12.0, 4.6, 8.0, 4.4, 1.8 );
-        stroke ( crimson, 1.45 );
-        line ( 13.0, 13.6, 13.4, 22.8 );
-        line ( 19.0, 13.6, 18.6, 22.8 );
+        stroke ( baseInk, 2.0 );
+        line ( 4, 9, 28, 9 );
+        p.drawPolyline ( QPolygonF{ { 11, 8 }, { 12, 4 }, { 20, 4 }, { 21, 8 } } );
+        p.drawPolyline ( QPolygonF{ { 7, 9 }, { 8, 26 }, { 10, 28 }, { 22, 28 }, { 24, 26 }, { 25, 9 } } );
+        line ( 13, 14, 13, 23 );
+        line ( 19, 14, 19, 23 );
         break;
-    }
-
     case Glyph::Test:
-    {
-        // Emerald checklist/verification sheet
-        p.setBrush ( tinted ( emerald, fillAlpha ) );
-        stroke ( emerald, 1.55 );
-        rounded ( 5.5, 3.8, 21.0, 24.4, 4.0 );
-        stroke ( emerald, 1.9 );
-        p.drawPolyline ( QPolygonF{ { 10.2, 15.8 }, { 14.4, 20.0 }, { 22.0, 11.4 } } );
-        stroke ( emerald, 1.4 );
-        line ( 10.2, 23.6, 21.8, 23.6 );
+        stroke ( baseInk, 2.1 );
+        p.drawEllipse ( QPointF ( 16, 16 ), 12, 12 );
+        p.drawPolyline ( QPolygonF{ { 10, 16 }, { 14, 20 }, { 22, 12 } } );
         break;
-    }
-
     case Glyph::Scan:
     case Glyph::Shield:
     {
-        // Dual-tone emerald security shield
+        stroke ( baseInk, 2.1 );
         QPainterPath shield;
-        shield.moveTo ( 16.0, 3.2 );
-        shield.lineTo ( 26.8, 7.2 );
-        shield.lineTo ( 26.2, 16.4 );
-        shield.quadTo ( 25.3, 23.6, 16.0, 28.8 );
-        shield.quadTo ( 6.7, 23.6, 5.8, 16.4 );
-        shield.lineTo ( 5.2, 7.2 );
+        shield.moveTo ( 16, 3 );
+        shield.lineTo ( 27, 7 );
+        shield.cubicTo ( 27, 18, 25, 24, 16, 29 );
+        shield.cubicTo ( 7, 24, 5, 18, 5, 7 );
         shield.closeSubpath ();
-        p.setBrush ( tinted ( emerald, g == Glyph::Shield ? 110 : fillAlpha ) );
-        stroke ( emerald, 1.6 );
         p.drawPath ( shield );
-        if ( g == Glyph::Scan )
+        p.drawPolyline ( QPolygonF{ { 11, 15.5 }, { 14.5, 19 }, { 21, 12.5 } } );
+        break;
+    }
+    case Glyph::Codepage:
+        stroke ( baseInk, 2.0 );
+        line ( 11, 4, 11, 8 );
+        line ( 3, 8, 19, 8 );
         {
-            stroke ( emerald, 1.9 );
-            p.drawPolyline ( QPolygonF{ { 11.0, 15.8 }, { 14.8, 19.6 }, { 21.5, 11.8 } } );
+            QPainterPath mark;
+            mark.moveTo ( 16, 8 );
+            mark.quadTo ( 15, 16, 4, 21 );
+            mark.moveTo ( 7, 11 );
+            mark.quadTo ( 9, 16, 15, 19 );
+            p.drawPath ( mark );
+        }
+        p.drawPolyline ( QPolygonF{ { 15, 28 }, {21.5, 13}, {28, 28} } );
+        line ( 17, 23, 26, 23 );
+        break;
+    case Glyph::View:
+        stroke ( baseInk, 2.1 );
+        for ( int y : { 7, 16, 25 } )
+        {
+            line ( 4, y, 6, y );
+            line ( 11, y, 28, y );
         }
         break;
-    }
-
-    case Glyph::Codepage:
-    {
-        // Refined sapphire globe + crisp meridian arcs
-        p.setBrush ( tinted ( cyan, fillAlpha ) );
-        stroke ( cyan, 1.55 );
-        p.drawEllipse ( QPointF ( 16.0, 16.0 ), 11.5, 11.5 );
-        p.setBrush ( Qt::NoBrush );
-        p.drawEllipse ( QPointF ( 16.0, 16.0 ), 5.3, 11.5 );
-        line ( 5.2, 12.2, 26.8, 12.2 );
-        line ( 5.2, 19.8, 26.8, 19.8 );
-        // Small language pill badge
-        p.setBrush ( dualTone ? QColor ( dark ? "#0F172A" : "#FFFFFF" ) : Qt::transparent );
-        p.setPen ( Qt::NoPen );
-        rounded ( 16.0, 17.5, 13.5, 11.0, 3.0 );
-        p.setBrush ( tinted ( blue, 65 ) );
-        stroke ( blue, 1.3 );
-        rounded ( 17.0, 18.4, 11.5, 9.2, 2.5 );
-        QFont f ( "Segoe UI", 8, QFont::Bold );
-        f.setPixelSize ( 8 );
-        p.setFont ( f );
-        p.setPen ( blue );
-        p.drawText ( QRectF ( 17.0, 18.2, 11.5, 9.2 ), Qt::AlignCenter, "文" );
-        break;
-    }
-
-    case Glyph::View:
-    {
-        // Clean dual-tone details table icon
-        p.setBrush ( tinted ( blue, fillAlpha ) );
-        stroke ( softInk, 1.45 );
-        rounded ( 3.8, 5.2, 24.4, 21.6, 3.8 );
-        p.setPen ( Qt::NoPen );
-        p.setBrush ( tinted ( blue, 95 ) );
-        rounded ( 4.6, 6.0, 22.8, 5.4, 2.4 );
-        stroke ( softInk, 1.45 );
-        line ( 4.5, 12.0, 27.5, 12.0 );
-        stroke ( blue, 1.6 );
-        line ( 8.5, 17.0, 23.5, 17.0 );
-        stroke ( softInk, 1.4 );
-        line ( 8.5, 22.0, 20.0, 22.0 );
-        break;
-    }
-
     case Glyph::Gallery:
-    {
-        // Layered 2x2 thumbnail grid
-        p.setBrush ( tinted ( blue, fillAlpha ) );
-        stroke ( blue, 1.5 );
-        rounded ( 4.5, 4.5, 10.2, 10.2, 2.6 );
-        p.setBrush ( tinted ( cyan, fillAlpha ) );
-        stroke ( cyan, 1.5 );
-        rounded ( 17.3, 4.5, 10.2, 10.2, 2.6 );
-        p.setBrush ( tinted ( teal, fillAlpha ) );
-        stroke ( teal, 1.5 );
-        rounded ( 4.5, 17.3, 10.2, 10.2, 2.6 );
-        p.setBrush ( tinted ( violet, fillAlpha ) );
-        stroke ( violet, 1.5 );
-        rounded ( 17.3, 17.3, 10.2, 10.2, 2.6 );
+        stroke ( baseInk, 2.0 );
+        for ( int x : { 4, 18 } )
+            for ( int y : { 4, 18 } )
+                rounded ( x, y, 10, 10, 2.4 );
         break;
-    }
-
     case Glyph::Picture:
     case Glyph::Photos:
     {
@@ -901,6 +785,11 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
         p.drawPolyline ( QPolygonF{ { 5.8, 16.2 }, { 12.8, 23.2 }, { 26.2, 9.2 } } );
         break;
 
+    case Glyph::Resume:
+        stroke ( baseInk, 2.2 );
+        p.drawPolygon ( QPolygonF{ { 9, 6 }, { 25, 16 }, { 9, 26 } } );
+        break;
+
     case Glyph::Pause:
         stroke ( forcedColor.isValid () ? baseInk : amber, 3.2 );
         line ( 11.2, 7.5, 11.2, 24.5 );
@@ -908,27 +797,11 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
         break;
 
     case Glyph::Star:
-    {
-        // Home icon (keeps Glyph::Star slot for toolbar Home button)
-        QPainterPath house;
-        house.moveTo ( 16.0, 4.8 );
-        house.lineTo ( 27.2, 14.2 );
-        house.lineTo ( 25.0, 14.2 );
-        house.lineTo ( 25.0, 25.2 );
-        house.quadTo ( 25.0, 27.0, 23.2, 27.0 );
-        house.lineTo ( 8.8, 27.0 );
-        house.quadTo ( 7.0, 27.0, 7.0, 25.2 );
-        house.lineTo ( 7.0, 14.2 );
-        house.lineTo ( 4.8, 14.2 );
-        house.closeSubpath ();
-        p.setBrush ( tinted ( amber, fillAlpha ) );
-        stroke ( amber, 1.55 );
-        p.drawPath ( house );
-        p.setBrush ( tinted ( amber, 90 ) );
-        rounded ( 13.0, 18.0, 6.0, 9.0, 1.4 );
+        stroke ( baseInk, 2.0 );
+        p.drawPolyline ( QPolygonF{ { 3, 14 }, { 16, 3 }, { 29, 14 } } );
+        p.drawPolyline ( QPolygonF{ { 6, 12 }, { 6, 27 }, { 13, 27 }, { 13, 18 },
+                                    { 19, 18 }, { 19, 27 }, { 26, 27 }, { 26, 12 } } );
         break;
-    }
-
     case Glyph::Maximize:
         stroke ( baseInk, 1.7 );
         rounded ( 5.5, 5.5, 21.0, 21.0, 2.5 );
@@ -968,36 +841,38 @@ void drawGlyph ( QPainter& p, Glyph g, const QColor& forcedColor, bool dualTone 
     }
 }
 
-class ActionCard final : public QAbstractButton
+class StartCommand final : public QAbstractButton
 {
-    Glyph   shape;
-    QString subtitle;
-    QString badge;
-    QColor  accentColor;
-    bool    keyboardFocus = false;
+    Glyph shape;
+    QString shortcut;
+    bool keyboardFocus = false;
 
 public:
-    ActionCard (
-        QWidget*       parent,
-        Glyph          g,
-        const QString& title,
-        const QString& sub,
-        const QString& shortcut,
-        const QColor&  accent
-    )
-        : QAbstractButton ( parent )
-        , shape ( g )
-        , subtitle ( sub )
-        , badge ( shortcut )
-        , accentColor ( accent )
+    StartCommand ( QWidget* parent, Glyph glyph, const QString& title, QAction* action )
+        : QAbstractButton ( parent ), shape ( glyph )
     {
         setText ( title );
         setFocusPolicy ( Qt::StrongFocus );
         setCursor ( Qt::PointingHandCursor );
         setAccessibleName ( title );
-        setFixedHeight ( 112 );
+        setFixedHeight ( 46 );
         setSizePolicy ( QSizePolicy::Expanding, QSizePolicy::Fixed );
         setAttribute ( Qt::WA_Hover );
+        if ( action )
+        {
+            auto sync = [ this, action ]
+            {
+                shortcut = action->shortcut ().toString ( QKeySequence::NativeText );
+                setToolTip ( shortcut.isEmpty () ? text () : text () + "  " + shortcut );
+                setEnabled ( action->isEnabled () );
+                update ();
+            };
+            connect ( action, &QAction::changed, this, sync );
+            sync ();
+            connect ( this, &QAbstractButton::clicked, action, &QAction::trigger );
+        }
+        else
+            setEnabled ( false );
     }
 
 protected:
@@ -1040,145 +915,173 @@ protected:
     {
         QPainter p ( this );
         p.setRenderHint ( QPainter::Antialiasing, true );
-        const bool   dark   = colors ().dark;
-        const bool   focus  = keyboardFocus && hasFocus ();
-        const bool   hover  = underMouse () || focus;
-        const bool   active = isDown ();
-        const QRectF r      = QRectF ( rect () ).adjusted ( 0.8, 0.8, -0.8, -0.8 );
-
-        // Card fill
-        QColor fill = active ? colors ().pressed : hover ? colors ().hover : colors ().raised;
-        if ( hover && !active )
-        {
-            // Subtle accent hover wash
-            fill = dark ? QColor ( "#252933" ) : QColor ( "#F8FAFF" );
-        }
-        p.setBrush ( fill );
-        QColor border = focus ? colors ().accent
-                      : hover ? tinted ( accentColor.isValid () ? accentColor : colors ().accent, dark ? 185 : 165 )
-                              : colors ().line;
-        p.setPen ( QPen ( border, focus ? 1.5 : hover ? 1.25 : 1.0 ) );
-        p.drawRoundedRect ( r, 9.0, 9.0 );
-
-        // Subtle top glow line on hover
-        if ( hover && !active )
-        {
-            QLinearGradient glow ( r.left () + 16, r.top (), r.right () - 16, r.top () );
-            const QColor    g = accentColor.isValid () ? accentColor : colors ().accent;
-            glow.setColorAt ( 0.0, QColor ( g.red (), g.green (), g.blue (), 0 ) );
-            glow.setColorAt ( 0.5, QColor ( g.red (), g.green (), g.blue (), dark ? 110 : 80 ) );
-            glow.setColorAt ( 1.0, QColor ( g.red (), g.green (), g.blue (), 0 ) );
-            p.setPen ( QPen ( QBrush ( glow ), 1.6 ) );
-            p.drawLine ( QPointF ( r.left () + 16, r.top () + 1.2 ), QPointF ( r.right () - 16, r.top () + 1.2 ) );
-        }
-
-        if ( active )
-            p.translate ( 0, 1 );
-
-        // Icon halo pill
-        const QRectF iconBox ( 18, 18, 42, 42 );
+        const auto& c = colors ();
+        const bool focus = keyboardFocus && hasFocus ();
+        const bool primary = shape == Glyph::Open;
+        const bool hot = isEnabled () && ( underMouse () || focus );
+        const auto ink = primary ? accentInk () : isEnabled () ? c.text : c.subdued;
+        const auto fill = primary ? isDown () ? c.accent.darker ( 109 ) : hot ? c.accent.lighter ( 107 ) : c.accent
+                                  : isDown () ? c.pressed : hot ? c.hover : QColor ( Qt::transparent );
         p.setPen ( Qt::NoPen );
-        const QColor halo = accentColor.isValid () ? accentColor : colors ().accent;
-        p.setBrush ( tinted ( halo, dark ? ( hover ? 46 : 30 ) : ( hover ? 34 : 22 ) ) );
-        p.drawRoundedRect ( iconBox, 10.0, 10.0 );
-        az::icon ( shape, 28 ).paint ( &p, iconBox.adjusted ( 7, 7, -7, -7 ).toRect () );
-
-        // Shortcut pill at top-right
-        if ( !badge.isEmpty () )
+        p.setBrush ( fill );
+        p.drawRoundedRect ( QRectF ( rect () ), 8, 8 );
+        if ( focus )
         {
-            QFont bf = p.font ();
-            bf.setPointSizeF ( 7.8 );
-            bf.setWeight ( QFont::Medium );
-            p.setFont ( bf );
-            const QFontMetrics fm ( bf );
-            const int          bw = fm.horizontalAdvance ( badge ) + 12;
-            const QRectF       br ( width () - bw - 14, 16, bw, 20 );
-            p.setBrush ( dark ? QColor ( "#181A1F" ) : QColor ( "#F1F5F9" ) );
-            p.setPen ( QPen ( colors ().line, 0.9 ) );
-            p.drawRoundedRect ( br, 5.0, 5.0 );
-            p.setPen ( colors ().subdued );
-            p.drawText ( br, Qt::AlignCenter, badge );
+            p.setPen ( QPen ( primary ? ink : c.accent, 1.5 ) );
+            p.setBrush ( Qt::NoBrush );
+            p.drawRoundedRect ( QRectF ( rect () ).adjusted ( 2, 2, -2, -2 ), 6, 6 );
         }
+        if ( isDown () )
+            p.translate ( 0, 1 );
+        az::icon ( shape, 22, ink ).paint ( &p, 13, ( height () - 22 ) / 2, 22, 22 );
+        QFont f = font ();
+        f.setPixelSize ( 14 );
+        f.setWeight ( primary ? QFont::DemiBold : QFont::Medium );
+        p.setFont ( f );
+        p.setPen ( ink );
+        constexpr int start = 46;
+        p.drawText ( rect ().adjusted ( start, 0, -8, 0 ), Qt::AlignVCenter | Qt::AlignLeft, text () );
+        const int right = start + p.fontMetrics ().horizontalAdvance ( text () );
+        f.setPixelSize ( 12 );
+        f.setWeight ( QFont::Normal );
+        p.setFont ( f );
+        p.setPen ( primary ? ink : c.subdued );
+        if ( right + p.fontMetrics ().horizontalAdvance ( shortcut ) + 24 <= width () )
+            p.drawText ( rect ().adjusted ( right, 0, -14, 0 ), Qt::AlignVCenter | Qt::AlignRight, shortcut );
+    }
+};
 
-        // Title
-        QFont tf = p.font ();
-        tf.setPointSizeF ( 10.5 );
-        tf.setWeight ( QFont::DemiBold );
-        p.setFont ( tf );
-        p.setPen ( colors ().text );
-        p.drawText ( QRectF ( 18, 66, width () - 32, 22 ), Qt::AlignLeft | Qt::AlignVCenter, text () );
-
-        // Subtitle
-        QFont sf = p.font ();
-        sf.setPointSizeF ( 8.5 );
-        sf.setWeight ( QFont::Normal );
-        p.setFont ( sf );
-        p.setPen ( colors ().subdued );
-        p.drawText ( QRectF ( 18, 86, width () - 32, 18 ), Qt::AlignLeft | Qt::AlignVCenter, subtitle );
+// The whole window accepts drops. Keep the empty area inert.
+class DropHint final : public QLabel
+{
+public:
+    DropHint ()
+    {
+        setObjectName ( "startDropZone" );
+        setAccessibleName ( "拖入压缩包可直接打开，拖入其他文件或文件夹可新建压缩包" );
+        setSizePolicy ( QSizePolicy::Expanding, QSizePolicy::Expanding );
+        setMinimumHeight ( 148 );
+    }
+protected:
+    void paintEvent ( QPaintEvent* ) override
+    {
+        const auto& c = colors ();
+        QPainter p ( this );
+        p.setRenderHint ( QPainter::Antialiasing );
+        const bool small = height () < 228;
+        const int y = ( height () - ( small ? 145 : 215 ) ) / 2;
+        p.save ();
+        p.translate ( width () / 2., y + ( small ? 28 : 46 ) );
+        if ( small )
+            p.scale ( .62, .62 );
+        p.setPen ( Qt::NoPen );
+        p.setBrush ( c.dark ? QColor ( "#34547B" ) : QColor ( "#B4D2FA" ) );
+        QPainterPath back;
+        back.moveTo ( -51, 25 );
+        back.lineTo ( -51, -21 );
+        back.quadTo ( -51, -28, -43, -28 );
+        back.lineTo ( -19, -28 );
+        back.cubicTo ( -12, -28, -11, -18, -4, -18 );
+        back.lineTo ( 44, -18 );
+        back.quadTo ( 51, -18, 51, -11 );
+        back.lineTo ( 51, 25 );
+        back.closeSubpath ();
+        p.drawPath ( back );
+        p.save ();
+        p.rotate ( 8 );
+        p.setBrush ( c.dark ? QColor ( "#B8D9FF" ) : QColor ( "#EAF3FF" ) );
+        p.setPen ( QPen ( c.dark ? QColor ( "#45648D" ) : QColor ( "#9CC3FA" ), 1.3 ) );
+        p.drawRoundedRect ( QRectF ( -21, -45, 53, 59 ), 6, 6 );
+        p.setPen ( Qt::NoPen );
+        p.setBrush ( QColor ( "#5188D2" ) );
+        for ( int i=0; i<7; ++i )
+            p.drawRoundedRect ( QRectF ( i % 2 ? 5 : 0, -45 + 4 * i, 5, 3.8 ), .6, .6 );
+        p.drawRoundedRect ( QRectF ( .5, -16, 9, 11 ), 2, 2 );
+        p.restore ();
+        QPainterPath front;
+        front.moveTo ( -49, 33 );
+        front.lineTo ( -56, -1 );
+        front.quadTo ( -57, -8, -49, -8 );
+        front.lineTo ( 49, -8 );
+        front.quadTo ( 57, -8, 56, -1 );
+        front.lineTo ( 49, 33 );
+        front.quadTo ( 48, 40, 40, 40 );
+        front.lineTo ( -40, 40 );
+        front.quadTo ( -48, 40, -49, 33 );
+        QLinearGradient face ( 0, -8, 0, 40 );
+        face.setColorAt ( 0, QColor ( c.dark ? "#659FE8" : "#6DA9FD" ) );
+        face.setColorAt ( 1, QColor ( c.dark ? "#4176BF" : "#3477DF" ) );
+        p.setBrush ( face );
+        p.drawPath ( front );
+        p.setPen ( QPen ( QColor ( "#F7FAFF" ), 2.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+        p.drawLine ( QPointF ( 0, 6 ), QPointF ( 0, 25 ) );
+        p.drawPolyline ( QPolygonF{ { -8, 17 }, { 0, 25 }, { 8, 17 } } );
+        p.restore ();
+        QFont title = font ();
+        title.setPixelSize ( small ? 16 : 18 );
+        title.setWeight ( QFont::DemiBold );
+        p.setFont ( title );
+        p.setPen ( c.text );
+        const int top = y + ( small ? 63 : 110 );
+        p.drawText ( QRect ( 0, top, width (), 26 ), Qt::AlignCenter, "拖放文件到这里" );
+        p.setFont ( font () );
+        p.setPen ( c.subdued );
+        p.drawText ( QRect ( 6, top + 33, width () - 12, 46 ), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                     width () < 334 ? "打开压缩包，或拖入文件新建压缩包" : "拖入压缩包即可打开，拖入其他文件或文件夹即可压缩" );
     }
 };
 
 class RecentRowWidget final : public QWidget
 {
+    QIcon fileIcon;
+    QString name, directory, bytes, timestamp;
+    bool available;
+
 public:
-    RecentRowWidget (
-        const QString&   path,
-        bool             exists,
-        qint64           size,
-        const QDateTime& modified,
-        QWidget*         parent = nullptr
-    )
+    RecentRowWidget ( const QString& path, bool exists, qint64 size, const QDateTime& modified, QWidget* parent )
         : QWidget ( parent )
+        , fileIcon ( entryIcon ( path, false, 20 ) )
+        , name ( QFileInfo ( path ).fileName () )
+        , directory ( QDir::toNativeSeparators ( QFileInfo ( path ).absolutePath () ) )
+        , bytes ( exists ? formatSize ( size ) : QStringLiteral ( "不存在" ) )
+        , timestamp ( modified.toString ( "yyyy-MM-dd HH:mm" ) )
+        , available ( exists )
     {
         setAttribute ( Qt::WA_TransparentForMouseEvents );
-        auto* row = new QHBoxLayout ( this );
-        row->setContentsMargins ( 10, 6, 12, 6 );
-        row->setSpacing ( 10 );
+    }
 
-        auto* ico = new QLabel;
-        ico->setFixedSize ( 22, 22 );
-        ico->setPixmap ( entryIcon ( path, false, 20 ).pixmap ( QSize ( 20, 20 ), devicePixelRatioF () ) );
-        row->addWidget ( ico );
-
-        auto* textCol = new QVBoxLayout;
-        textCol->setContentsMargins ( 0, 0, 0, 0 );
-        textCol->setSpacing ( 1 );
-        const QFileInfo fi ( path );
-        auto*           nameLabel = new QLabel ( fi.fileName () );
-        QFont           nf        = nameLabel->font ();
-        nf.setWeight ( QFont::Medium );
-        nameLabel->setFont ( nf );
-        if ( !exists )
-            nameLabel->setStyleSheet ( "color:" + colors ().subdued.name () + ";" );
-        auto* dirLabel = new QLabel ( QDir::toNativeSeparators ( fi.absolutePath () ) );
-        dirLabel->setObjectName ( "muted" );
-        QFont df = dirLabel->font ();
-        df.setPointSizeF ( std::max ( 7.5, df.pointSizeF () - 0.8 ) );
-        dirLabel->setFont ( df );
-        textCol->addWidget ( nameLabel );
-        textCol->addWidget ( dirLabel );
-        row->addLayout ( textCol, 1 );
-
-        auto* sizeLabel = new QLabel ( exists ? formatSize ( size ) : QStringLiteral ( "不存在" ) );
-        sizeLabel->setObjectName ( "muted" );
-        sizeLabel->setAlignment ( Qt::AlignRight | Qt::AlignVCenter );
-        sizeLabel->setMinimumWidth ( 72 );
-        row->addWidget ( sizeLabel );
-
-        if ( exists && modified.isValid () )
+    void paintEvent ( QPaintEvent* ) override
+    {
+        // Reserve space for the filename first. On narrow windows the timestamp
+        // and then the size can drop out; keep the missing-file warning visible.
+        const auto& c = colors ();
+        QPainter p ( this );
+        fileIcon.paint ( &p, QRect ( 10, ( height () - 20 ) / 2, 20, 20 ) );
+        p.setPen ( c.subdued );
+        constexpr int left = 42;
+        int end = width () - 12;
+        auto detail = [ & ] ( const QString& text, int room )
         {
-            auto* timeLabel = new QLabel ( modified.toString ( "yyyy-MM-dd HH:mm" ) );
-            timeLabel->setObjectName ( "muted" );
-            timeLabel->setAlignment ( Qt::AlignRight | Qt::AlignVCenter );
-            timeLabel->setMinimumWidth ( 112 );
-            row->addWidget ( timeLabel );
-        }
-        else
-        {
-            auto* spacer = new QLabel;
-            spacer->setMinimumWidth ( 112 );
-            row->addWidget ( spacer );
-        }
+            if ( text.isEmpty () || end - left < room )
+                return;
+            const int w = fontMetrics ().horizontalAdvance ( text ) + 4;
+            p.drawText ( QRect ( end - w, 0, w, height () ), Qt::AlignVCenter | Qt::AlignRight, text );
+            end -= w + 20;
+        };
+        detail ( timestamp, 436 );
+        detail ( bytes, available ? 250 : 100 );
+        const int space = std::max ( 0, end - left );
+        auto font = this->font ();
+        font.setPixelSize ( 12 );
+        p.setFont ( font );
+        p.drawText ( QRect ( left, height () / 2, space, 21 ), Qt::AlignVCenter,
+                     p.fontMetrics ().elidedText ( directory, Qt::ElideMiddle, space ) );
+        font = this->font ();
+        font.setWeight ( QFont::Medium );
+        p.setFont ( font );
+        p.setPen ( available ? c.text : c.subdued );
+        p.drawText ( QRect ( left, height () / 2 - 21, space, 21 ), Qt::AlignVCenter,
+                     p.fontMetrics ().elidedText ( name, Qt::ElideMiddle, space ) );
     }
 };
 } // namespace
@@ -1286,6 +1189,16 @@ const Colors& colors ()
     return scheme;
 }
 
+QColor accentInk ()
+{
+    // A user-selected accent may be very light or very dark.
+    const auto linear = [] ( double s ) { return s <= .04045 ? s / 12.92 : std::pow ( ( s + .055 ) / 1.055, 2.4 ); };
+    const auto& c = scheme.accent;
+    const double y = .2126 * linear ( c.redF () ) + .7152 * linear ( c.greenF () ) + .0722 * linear ( c.blueF () );
+    // Choose the higher contrast of black and white for the action label.
+    return y >= .17913 ? QColor ( Qt::black ) : QColor ( Qt::white );
+}
+
 void ComboBox::paintEvent ( QPaintEvent* event )
 {
     QComboBox::paintEvent ( event );
@@ -1304,6 +1217,22 @@ void SpinBox::paintEvent ( QPaintEvent* event )
     p.translate ( width () - 12., height () / 2. );
     p.drawPolyline ( QPolygonF{ { -2.8, -3.2 }, { 0, -6.2 }, { 2.8, -3.2 } } );
     p.drawPolyline ( QPolygonF{ { -2.8, 3.2 }, { 0, 6.2 }, { 2.8, 3.2 } } );
+}
+
+void drawFolderHighlight ( QPainter& p, const QRect& row, bool selected )
+{
+    const auto area = QRectF ( row ).adjusted ( 0, 1, 0, -1 );
+    p.save ();
+    p.setRenderHint ( QPainter::Antialiasing );
+    p.setPen ( Qt::NoPen );
+    p.setBrush ( selected ? colors ().selected : colors ().hover );
+    p.drawRoundedRect ( area, 6, 6 );
+    if ( selected )
+    {
+        p.setBrush ( colors ().accent );
+        p.drawRoundedRect ( QRectF ( area.left (), area.center ().y () - 7, 3, 14 ), 1.5, 1.5 );
+    }
+    p.restore ();
 }
 
 void installStyle ()
@@ -1331,7 +1260,8 @@ void installStyle ()
         QFontDatabase::addApplicationFont ( winFonts + "/msyhbd.ttc" );
     }
     QFont uiFont ( "Microsoft YaHei UI", 9 );
-    uiFont.setFamilies ( { "Segoe UI", "Microsoft YaHei UI" } );
+    uiFont.setFamilies ( { "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI" } );
+    uiFont.setPixelSize ( 13 );
     qApp->setFont ( uiFont );
 #else
     auto font = qApp->font ();
@@ -1359,42 +1289,18 @@ void applyTheme ( const Options& prefs )
 #endif
     }
     if ( dark )
-    {
-        scheme = Colors{
-            QColor ( "#181A1F" ), // bg: window base
-            QColor ( "#1B1E24" ), // field: list/tree surface
-            QColor ( "#20232A" ), // raised: cards/bars
-            QColor ( "#EEF1F6" ), // text
-            QColor ( "#9BA3B4" ), // subdued
-            QColor ( "#323742" ), // line: subtle 1px border
-            QColor ( "#272B34" ), // hover
-            QColor ( "#3B82F6" ), // accent: crisp Win11 blue
-            QColor ( "#1E3A5F" ), // selected
-            true,
-            QColor ( "#2F3440" ) // pressed
-        };
-    }
+        scheme = Colors{ QColor ( "#202125" ), QColor ( "#27282D" ), QColor ( "#303137" ),
+                         QColor ( "#F4F5F7" ), QColor ( "#B0B5C0" ), QColor ( "#3D3F46" ),
+                         QColor ( "#383A42" ), QColor ( "#91C2FF" ), QColor ( "#304664" ),
+                         true, QColor ( "#41444D" ) };
     else
-    {
-        scheme = Colors{
-            QColor ( "#F3F5F9" ), // bg
-            QColor ( "#FFFFFF" ), // field
-            QColor ( "#FFFFFF" ), // raised
-            QColor ( "#1B2028" ), // text
-            QColor ( "#5F6A7D" ), // subdued
-            QColor ( "#DCE2EC" ), // line
-            QColor ( "#EAEFF6" ), // hover
-            QColor ( "#2563EB" ), // accent
-            QColor ( "#DCEBFF" ), // selected
-            false,
-            QColor ( "#DFE6F1" ) // pressed
-        };
-    }
+        scheme = Colors{ QColor ( "#F4F5F8" ), QColor ( "#FFFFFF" ), QColor ( "#FFFFFF" ),
+                         QColor ( "#191D25" ), QColor ( "#596273" ), QColor ( "#DFE2E8" ),
+                         QColor ( "#E8ECF2" ), QColor ( "#175FCC" ), QColor ( "#DFECFF" ),
+                         false, QColor ( "#DCE2EC" ) };
     if ( QColor accent ( prefs.get ( "accent" ).toString () ); accent.isValid () )
     {
         scheme.accent = accent;
-        QColor sel    = accent;
-        sel.setAlpha ( dark ? 72 : 48 );
         scheme.selected = dark ? QColor (
                                      ( scheme.field.red () * ( 255 - 72 ) + accent.red () * 72 ) / 255,
                                      ( scheme.field.green () * ( 255 - 72 ) + accent.green () * 72 ) / 255,
@@ -1411,7 +1317,7 @@ void applyTheme ( const Options& prefs )
     pal.setColor ( QPalette::Window, c.bg );
     pal.setColor ( QPalette::WindowText, c.text );
     pal.setColor ( QPalette::Base, c.field );
-    pal.setColor ( QPalette::AlternateBase, dark ? QColor ( "#1E2128" ) : QColor ( "#F7F9FC" ) );
+    pal.setColor ( QPalette::AlternateBase, dark ? QColor ( "#2A2B30" ) : QColor ( "#F9FAFC" ) );
     pal.setColor ( QPalette::Button, c.raised );
     pal.setColor ( QPalette::Text, c.text );
     pal.setColor ( QPalette::ButtonText, c.text );
@@ -1422,26 +1328,30 @@ void applyTheme ( const Options& prefs )
     pal.setColor ( QPalette::ToolTipBase, c.raised );
     pal.setColor ( QPalette::ToolTipText, c.text );
     for ( auto role : { QPalette::Text, QPalette::ButtonText, QPalette::WindowText } )
-        pal.setColor ( QPalette::Disabled, role, dark ? QColor ( "#5E6575" ) : QColor ( "#9CA3AF" ) );
+        pal.setColor ( QPalette::Disabled, role, dark ? QColor ( "#838793" ) : QColor ( "#8D94A1" ) );
     qApp->setPalette ( pal );
 
     QPixmapCache::clear ();
 
     QString css = R"(
-QDialog { background: @bg; }
-QMenuBar { background: @bg; padding: 1px 4px; spacing: 2px; border-bottom: 1px solid @line; }
+QDialog, QMainWindow { background: @bg; }
+QLabel { color: @text; }
+QLabel:disabled { color: @disabled; }
+QMenuBar { background: @bg; padding: 1px 6px; spacing: 1px; border: none; }
 QMenuBar::item { background: transparent; padding: 2px 8px; border-radius: 5px; }
 QMenuBar::item:selected, QMenuBar::item:pressed { background: @hover; }
-QMenu { background: @raised; border: 1px solid @line; padding: 5px; border-radius: 8px; }
-QMenu::item { padding: 5px 44px 5px 24px; border-radius: 5px; }
-QMenu::item:selected { background: @hover; }
+QMenu { background: @popup; color: @text; border: 1px solid @line; padding: 5px; border-radius: 9px; }
+QMenu::item { padding: 6px 26px 6px 18px; border-radius: 5px; }
+QMenu::item:selected { background: @hover; color: @text; }
+QMenu::icon { padding-left: 5px; }
 QMenu::item:disabled { color: @disabled; }
 QMenu::separator { height: 1px; background: @line; margin: 4px 6px; }
 QToolTip { background: @raised; color: @text; border: 1px solid @line; border-radius: 6px; padding: 5px 9px; }
-QPushButton { border-radius: 6px; border: 1px solid @line; background: @raised; color: @text; min-height: 27px; padding: 2px 13px; }
+QPushButton { border-radius: 6px; border: 1px solid @control; background: @raised; color: @text; min-height: 27px; padding: 2px 13px; }
 QPushButton:hover { background: @hover; border-color: @lineStrong; }
 QPushButton:pressed { background: @pressed; }
-QPushButton:focus { border: 1px solid @accent; }
+QPushButton:focus, QToolButton:focus { border: 1px solid @accent; }
+QPushButton[primary="true"]:focus { border-color: @ink; }
 QPushButton:disabled { background: @bg; border-color: @line; color: @disabled; }
 QPushButton[primary="true"] { background: @accent; border: 1px solid @accent; color: @ink; font-weight: 600; }
 QPushButton[primary="true"]:hover { background: @lighter; border-color: @lighter; }
@@ -1450,14 +1360,14 @@ QPushButton[primary="true"]:disabled { background: @hover; border: 1px solid @li
 QToolButton { background: transparent; border: 1px solid transparent; padding: 4px 6px; border-radius: 6px; color: @text; }
 QToolButton:hover { background: @hover; }
 QToolButton:pressed { background: @pressed; }
-QToolButton:checked { background: @selected; border: 1px solid @accentSoft; }
+QToolButton:checked { background: @selected; color: @accent; }
 QToolButton:disabled { color: @disabled; }
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QComboBox {
-    background: @field; border: 1px solid @line; border-radius: 6px; padding: 4px 8px; color: @text;
+    background: @field; border: 1px solid @control; border-radius: 6px; padding: 5px 9px; color: @text;
     selection-background-color: @selected; selection-color: @text;
 }
 QLineEdit:hover, QPlainTextEdit:hover, QTextEdit:hover, QSpinBox:hover, QComboBox:hover { border-color: @lineStrong; }
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus { border: 1px solid @accent; }
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: @accent; }
 QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled { background: @bg; color: @disabled; border-color: @line; }
 QSpinBox { padding-right: 24px; }
 QSpinBox::up-button, QSpinBox::down-button { width: 20px; border: 0; background: transparent; border-radius: 4px; }
@@ -1487,8 +1397,8 @@ QGroupBox {
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: @text; font-weight: 600; }
 QCheckBox, QRadioButton { spacing: 8px; min-height: 22px; color: @text; }
 QCheckBox:disabled, QRadioButton:disabled { color: @disabled; }
-QCheckBox::indicator, QRadioButton::indicator { width: 15px; height: 15px; }
-QScrollBar:vertical { background: transparent; width: 10px; border: none; margin: 2px 1px; }
+QCheckBox::indicator, QRadioButton::indicator { width: 16px; height: 16px; }
+QScrollBar:vertical { background: transparent; width: 12px; border: none; margin: 4px 1px; }
 QScrollBar:horizontal { background: transparent; height: 10px; border: none; margin: 1px 2px; }
 QScrollBar::handle:vertical { background: @scroll; border-radius: 3px; min-height: 28px; margin: 0 2px; }
 QScrollBar::handle:horizontal { background: @scroll; border-radius: 3px; min-width: 28px; margin: 2px 0; }
@@ -1512,23 +1422,24 @@ QLabel#chip {
 )";
     css.replace ( "@bg", c.bg.name () )
         .replace ( "@field", c.field.name () )
+        .replace ( "@control", dark ? "#474951" : "#D5D9E2" )
+        .replace ( "@popup", dark ? "#2A2B30" : "#FFFFFF" )
         .replace ( "@raised", c.raised.name () )
-        .replace ( "@alt", dark ? "#1E2128" : "#F7F9FC" )
+        .replace ( "@alt", dark ? "#2A2B30" : "#F9FAFC" )
         .replace ( "@text", c.text.name () )
         .replace ( "@muted", c.subdued.name () )
-        .replace ( "@disabled", dark ? "#5E6575" : "#9CA3AF" )
-        .replace ( "@lineStrong", dark ? "#454C5C" : "#B8C2D4" )
+        .replace ( "@disabled", dark ? "#838793" : "#8D94A1" )
+        .replace ( "@lineStrong", dark ? "#666976" : "#A7AFBD" )
         .replace ( "@line", c.line.name () )
         .replace ( "@hover", c.hover.name () )
         .replace ( "@pressed", c.pressed.name () )
         .replace ( "@selected", c.selected.name () )
-        .replace ( "@accentSoft", tinted ( c.accent, dark ? 115 : 95 ).name ( QColor::HexArgb ) )
         .replace ( "@accent", c.accent.name () )
-        .replace ( "@ink", c.accent.lightness () > 160 ? "#0F172A" : "#FFFFFF" )
-        .replace ( "@lighter", c.accent.lighter ( 112 ).name () )
-        .replace ( "@darker", c.accent.darker ( 112 ).name () )
-        .replace ( "@scroll", dark ? "#434A59" : "#C1CBD9" )
-        .replace ( "@track", dark ? "#2A2F3A" : "#E2E8F0" );
+        .replace ( "@ink", accentInk ().name () )
+        .replace ( "@lighter", c.accent.lighter ( 107 ).name () )
+        .replace ( "@darker", c.accent.darker ( 109 ).name () )
+        .replace ( "@scroll", dark ? "#63666E" : "#AFB6C1" )
+        .replace ( "@track", dark ? "#41454D" : "#E1E6EF" );
     qApp->setStyleSheet ( css );
     for ( auto* top : QApplication::topLevelWidgets () )
     {
@@ -1700,104 +1611,79 @@ StartPage::StartPage (
     QMenu*                                 helpMenu,
     QAction*                               batchAction,
     Options*                               options,
-    std::function<void ( const QString& )> openRecent
+    std::function<void ( const QString& )> openRecent,
+    QAction* settingsAction
 )
     : prefs ( options )
     , openFileCallback ( std::move ( openRecent ) )
 {
-    setAttribute ( Qt::WA_Hover );
-    setAttribute ( Qt::WA_OpaquePaintEvent );
     setObjectName ( "startPage" );
-
-    auto* root = new QVBoxLayout ( this );
-    root->setContentsMargins ( 32, 24, 32, 16 );
-    root->setSpacing ( 0 );
-
-    auto* centerWrap = new QWidget;
-    centerWrap->setMaximumWidth ( 760 );
-    centerWrap->setSizePolicy ( QSizePolicy::Expanding, QSizePolicy::Preferred );
-    auto* col = new QVBoxLayout ( centerWrap );
-    col->setContentsMargins ( 0, 0, 0, 0 );
-    col->setSpacing ( 18 );
-
-    // 1. Compact Brand Header
-    auto* brandRow = new QHBoxLayout;
-    brandRow->setSpacing ( 14 );
-    auto* logo = new QLabel;
-    logo->setFixedSize ( 46, 46 );
+    auto* root = new QHBoxLayout ( this );
+    root->setContentsMargins ( 20, 10, 12, 12 );
+    root->setSpacing ( 20 );
+    auto* tools = new QWidget;
+    tools->setSizePolicy ( QSizePolicy::Preferred, QSizePolicy::Expanding );
+    tools->setMinimumWidth ( 224 );
+    tools->setMaximumWidth ( 290 );
+    root->addWidget ( tools, 1 );
+    auto* rail = new QVBoxLayout ( tools );
+    rail->setContentsMargins ( 0, 18, 0, 6 );
+    rail->setSpacing ( 4 );
+    auto* brand = new QHBoxLayout;
+    brand->setContentsMargins ( 9, 0, 0, 0 );
+    brand->setSpacing ( 12 );
+    auto* mark = new QLabel;
+    mark->setFixedSize ( 42, 42 );
     const QPixmap appPix ( ":/astra/app.png" );
-    if ( !appPix.isNull () )
-        logo->setPixmap ( appPix.scaled ( 46, 46, Qt::KeepAspectRatio, Qt::SmoothTransformation ) );
-    else
-        logo->setPixmap ( icon ( Glyph::Zip, 40 ).pixmap ( QSize ( 40, 40 ), devicePixelRatioF () ) );
-    brandRow->addWidget ( logo );
-
-    auto* brandText = new QVBoxLayout;
-    brandText->setSpacing ( 2 );
-    auto* titleRow = new QHBoxLayout;
-    titleRow->setSpacing ( 8 );
+    const auto logo = appPix.isNull () ? icon ( Glyph::Zip, 42 ) : QIcon ( appPix );
+    mark->setPixmap ( logo.pixmap ( QSize ( 42, 42 ), devicePixelRatioF () ) );
+    brand->addWidget ( mark );
     auto* title = new QLabel ( "AstraZip" );
-    QFont tf    = title->font ();
-    tf.setPointSizeF ( 17.5 );
-    tf.setWeight ( QFont::Bold );
-    title->setFont ( tf );
-    auto* ver = new QLabel ( "v2.0" );
-    ver->setObjectName ( "startVersionBadge" );
-    QFont vf = ver->font ();
-    vf.setPointSizeF ( 7.8 );
-    vf.setWeight ( QFont::DemiBold );
-    ver->setFont ( vf );
-    titleRow->addWidget ( title );
-    titleRow->addWidget ( ver, 0, Qt::AlignVCenter );
-    titleRow->addStretch ();
-    auto* hint = new QLabel ( "高速原生压缩与解压管理器 · 支持 ZIP / 7Z / TAR / RAR / ZIPX" );
-    hint->setObjectName ( "muted" );
-    brandText->addLayout ( titleRow );
-    brandText->addWidget ( hint );
-    brandRow->addLayout ( brandText, 1 );
-    col->addLayout ( brandRow );
-
-    // 2. Three Crisp Layered Action Cards
-    auto* cardsRow = new QHBoxLayout;
-    cardsRow->setSpacing ( 14 );
-    open = new ActionCard ( this, Glyph::Open, "打开压缩文件", "浏览、解压或编辑内容", "Ctrl+O", QColor ( "#F5B82E" ) );
-    create =
-        new ActionCard ( this, Glyph::New, "新建压缩文件", "标准单层 ZIP / 7Z / TAR", "Ctrl+N", QColor ( "#3B82F6" ) );
-    batch =
-        new ActionCard ( this, Glyph::Extract, "批量解压", "一次处理多个压缩包", "Ctrl+Shift+E", QColor ( "#0EA5E9" ) );
+    auto brandFont = title->font ();
+    brandFont.setPixelSize ( 24 );
+    brandFont.setWeight ( QFont::DemiBold );
+    title->setFont ( brandFont );
+    brand->addWidget ( title );
+    brand->addStretch ();
+    rail->addLayout ( brand );
+    rail->addSpacing ( 22 );
+    open = new StartCommand ( this, Glyph::Open, "打开压缩包", openAction );
+    create = new StartCommand ( this, Glyph::New, "新建压缩包", newAction );
+    batch = new StartCommand ( this, Glyph::Extract, "批量解压", batchAction );
     open->setObjectName ( "startOpen" );
     create->setObjectName ( "startNew" );
     batch->setObjectName ( "startBatch" );
-    open->setToolTip ( "打开压缩文件  Ctrl+O" );
-    create->setToolTip ( "新建压缩文件  Ctrl+N" );
-    batch->setToolTip ( "批量解压与测试  Ctrl+Shift+E" );
-    cardsRow->addWidget ( open, 1 );
-    cardsRow->addWidget ( create, 1 );
-    cardsRow->addWidget ( batch, 1 );
-    col->addLayout ( cardsRow );
+    rail->addWidget ( open );
+    rail->addWidget ( create );
+    rail->addWidget ( batch );
+    rail->addStretch ();
+    auto* footer = new QHBoxLayout;
+    footer->setSpacing ( 4 );
+    if ( settingsAction )
+    {
+        settings = new QPushButton ( "设置" );
+        settings->setObjectName ( "startSettings" );
+        settings->setIconSize ( QSize ( 18, 18 ) );
+        settings->setToolTip ( settingsAction->shortcut ().toString () );
+        settings->setCursor ( Qt::PointingHandCursor );
+        connect ( settings, &QAbstractButton::clicked, settingsAction, &QAction::trigger );
+        footer->addWidget ( settings );
+    }
 
-    connect ( open, &QAbstractButton::clicked, openAction, &QAction::trigger );
-    connect ( create, &QAbstractButton::clicked, newAction, &QAction::trigger );
-    if ( batchAction )
-        connect ( batch, &QAbstractButton::clicked, batchAction, &QAction::trigger );
-    else
-        batch->setEnabled ( false );
-
-    // 3. Recent Archives Card
     recentCard = new QFrame;
     recentCard->setObjectName ( "startRecentCard" );
     auto* recLayout = new QVBoxLayout ( recentCard );
-    recLayout->setContentsMargins ( 12, 10, 12, 10 );
+    recLayout->setContentsMargins ( 18, 16, 18, 14 );
     recLayout->setSpacing ( 6 );
 
     auto* recHead = new QHBoxLayout;
     recHead->setSpacing ( 8 );
-    auto* recTitle = new QLabel ( "最近打开的压缩文件" );
-    QFont rtf      = recTitle->font ();
-    rtf.setPointSizeF ( 9.6 );
+    recentTitle = new QLabel ( "最近打开" );
+    QFont rtf = recentTitle->font ();
+    rtf.setPixelSize ( 17 );
     rtf.setWeight ( QFont::DemiBold );
-    recTitle->setFont ( rtf );
-    recHead->addWidget ( recTitle );
+    recentTitle->setFont ( rtf );
+    recHead->addWidget ( recentTitle );
     recHead->addStretch ();
 
     clearRecent = new QPushButton ( "清除记录" );
@@ -1843,18 +1729,19 @@ StartPage::StartPage (
     recentList = new QListWidget;
     recentList->setObjectName ( "startRecentList" );
     recentList->setMinimumHeight ( 120 );
-    recentList->setMaximumHeight ( 220 );
     recentList->setFrameShape ( QFrame::NoFrame );
     recentList->setVerticalScrollMode ( QAbstractItemView::ScrollPerPixel );
     recentList->setHorizontalScrollBarPolicy ( Qt::ScrollBarAlwaysOff );
     recentList->setContextMenuPolicy ( Qt::CustomContextMenu );
     recLayout->addWidget ( recentList );
 
-    recentEmpty = new QLabel ( "暂无最近打开的文件，打开压缩包后会在此显示" );
-    recentEmpty->setObjectName ( "muted" );
-    recentEmpty->setAlignment ( Qt::AlignCenter );
-    recentEmpty->setMinimumHeight ( 74 );
-    recLayout->addWidget ( recentEmpty );
+    recentEmpty = new DropHint;
+    recLayout->addWidget ( recentEmpty, 1 );
+    dropTip = new QLabel ( "拖入压缩包以打开，拖入其他文件以压缩" );
+    dropTip->setAlignment ( Qt::AlignCenter );
+    dropTip->setObjectName ( "muted" );
+    dropTip->setWordWrap ( true );
+    recLayout->addWidget ( dropTip );
 
     connect (
         recentList,
@@ -1940,46 +1827,10 @@ StartPage::StartPage (
             menu.exec ( recentList->viewport ()->mapToGlobal ( pt ) );
         }
     );
-    col->addWidget ( recentCard );
-
-    // 4. Refined Drag-and-Drop Cue Zone
-    auto* dropZone = new QFrame;
-    dropZone->setObjectName ( "startDropZone" );
-    auto* dropRow = new QHBoxLayout ( dropZone );
-    dropRow->setContentsMargins ( 16, 10, 16, 10 );
-    dropRow->setSpacing ( 10 );
-    dropRow->addStretch ();
-    auto* dropIcon = new QLabel;
-    dropIcon->setPixmap ( icon ( Glyph::Zip, 18 ).pixmap ( QSize ( 18, 18 ), devicePixelRatioF () ) );
-    auto* dropText = new QLabel ( "拖放压缩文件至此直接打开 · 拖放文件或文件夹以新建压缩包" );
-    dropText->setObjectName ( "muted" );
-    dropRow->addWidget ( dropIcon );
-    dropRow->addWidget ( dropText );
-    dropRow->addStretch ();
-    col->addWidget ( dropZone );
-
-    root->addStretch ( 1 );
-    auto* hCenter = new QHBoxLayout;
-    hCenter->addStretch ();
-    hCenter->addWidget ( centerWrap, 1 );
-    hCenter->addStretch ();
-    root->addLayout ( hCenter );
-    root->addStretch ( 2 );
-
-    // Footer with subtle Help pill
-    auto* footer = new QHBoxLayout;
-    auto* tip    = new QLabel ( "快捷键：F5 设置 · F1 关于 · Ctrl+F 查找" );
-    tip->setObjectName ( "muted" );
-    QFont tipF = tip->font ();
-    tipF.setPointSizeF ( 8.0 );
-    tip->setFont ( tipF );
-    footer->addWidget ( tip );
-    footer->addStretch ();
-
-    help = new QPushButton ( " 帮助页面" );
+    root->addWidget ( recentCard, 2 );
+    help = new QPushButton ( "帮助" );
     help->setObjectName ( "startHelp" );
-    help->setIcon ( icon ( Glyph::Info, 16 ) );
-    help->setIconSize ( { 16, 16 } );
+    help->setIconSize ( { 18, 18 } );
     help->setCursor ( Qt::PointingHandCursor );
     connect (
         help,
@@ -1994,14 +1845,18 @@ StartPage::StartPage (
         }
     );
     footer->addWidget ( help );
-    root->addLayout ( footer );
+    footer->addStretch ();
+    rail->addLayout ( footer );
 
     // Explicit tab order: startOpen -> startNew must stay adjacent for keyboardStartPage test.
     setTabOrder ( open, create );
     setTabOrder ( create, batch );
     setTabOrder ( batch, recent );
-    setTabOrder ( recent, recentList );
-    setTabOrder ( recentList, help );
+    setTabOrder ( recent, clearRecent );
+    setTabOrder ( clearRecent, recentList );
+    if ( settings )
+        setTabOrder ( recentList, settings );
+    setTabOrder ( settings ? settings : static_cast<QWidget*> ( recentList ), help );
 
     applyTheme ();
     refreshRecent ();
@@ -2012,12 +1867,11 @@ void StartPage::refreshRecent ()
     if ( !recentCard || !recentList || !recentEmpty )
         return;
     const bool enabled = prefs && prefs->enabled ( "history", true );
-    recentCard->setVisible ( enabled );
-    if ( !enabled )
-        return;
-
+    recentTitle->setVisible ( enabled );
+    recent->setVisible ( enabled );
+    clearRecent->setVisible ( enabled );
     recentList->clear ();
-    const QStringList files = prefs->recent ();
+    const auto files = enabled ? prefs->recent () : QStringList{};
     for ( const auto& path : files )
     {
         const QFileInfo fi ( path );
@@ -2025,7 +1879,8 @@ void StartPage::refreshRecent ()
         auto*           item   = new QListWidgetItem ( recentList );
         item->setData ( Qt::UserRole, path );
         item->setToolTip ( QDir::toNativeSeparators ( path ) );
-        item->setSizeHint ( QSize ( 0, 44 ) );
+        item->setSizeHint ( QSize ( 0, 56 ) );
+        item->setData ( Qt::AccessibleTextRole, fi.fileName () );
         auto* rowWidget = new RecentRowWidget (
             path,
             exists,
@@ -2038,126 +1893,36 @@ void StartPage::refreshRecent ()
     const bool hasItems = recentList->count () > 0;
     recentList->setVisible ( hasItems );
     recentEmpty->setVisible ( !hasItems );
+    dropTip->setVisible ( hasItems );
     if ( clearRecent )
         clearRecent->setEnabled ( hasItems );
 }
 
 void StartPage::applyTheme ()
 {
-    const auto&   c       = colors ();
-    const QString badgeBg = c.dark ? "#1E3A5F" : "#DBEAFE";
-    const QString badgeFg = c.dark ? "#60A5FA" : "#1D4ED8";
-    const QString badgeBd = c.dark ? "#2E5485" : "#BFDBFE";
-    if ( auto* ver = findChild<QLabel*> ( "startVersionBadge" ) )
-        ver->setStyleSheet ( QString (
-            "QLabel#startVersionBadge{background:%1;color:%2;border:1px solid %3;border-radius:5px;padding:1px 7px;}"
-        )
-                .arg ( badgeBg, badgeFg, badgeBd ) );
-    if ( recentCard )
-        recentCard->setStyleSheet (
-            QString ( "QFrame#startRecentCard{background:%1;border:1px solid %2;border-radius:10px;}" )
-                .arg ( c.raised.name (), c.line.name () )
-        );
-    if ( recentList )
-        recentList->setStyleSheet ( QString (
-            "QListWidget#startRecentList{background:transparent;border:0;outline:none;}"
-            "QListWidget#startRecentList::item{border-radius:6px;margin:1px 0;}"
-            "QListWidget#startRecentList::item:hover{background:%1;}"
-            "QListWidget#startRecentList::item:selected{background:%2;}"
-        )
-                .arg ( c.hover.name (), c.selected.name () ) );
-    if ( clearRecent )
-        clearRecent->setStyleSheet ( QString (
-            "QPushButton#startClearRecent{background:transparent;border:0;color:%1;min-height:22px;padding:1px "
-            "6px;border-radius:4px;}"
-            "QPushButton#startClearRecent:hover{background:%2;color:%3;}"
-            "QPushButton#startClearRecent:disabled{color:%4;}"
-        )
-                .arg ( c.subdued.name (), c.hover.name (), c.text.name (), c.dark ? "#4E5566" : "#B0B8C7" ) );
-    if ( recent )
-    {
-        recent->setIcon ( icon ( Glyph::Down, 13, c.subdued ) );
-        recent->setStyleSheet ( QString (
-            "QPushButton#startHistory{background:transparent;border:0;min-height:22px;padding:0;border-radius:5px;}"
-            "QPushButton#startHistory:hover{background:%1;}"
-        )
-                .arg ( c.hover.name () ) );
-    }
-    if ( auto* dropZone = findChild<QFrame*> ( "startDropZone" ) )
-        dropZone->setStyleSheet (
-            QString ( "QFrame#startDropZone{background:%1;border:1px dashed %2;border-radius:8px;}" )
-                .arg ( c.dark ? "rgba(32,35,42,150)" : "rgba(255,255,255,165)", c.line.name () )
-        );
-    if ( help )
-    {
-        help->setIcon ( icon ( Glyph::Info, 15 ) );
-        help->setStyleSheet ( QString (
-            "QPushButton#startHelp{background:%1;border:1px solid %2;border-radius:6px;padding:3px "
-            "10px;min-height:26px;}"
-            "QPushButton#startHelp:hover{background:%3;}"
-        )
-                .arg ( c.raised.name (), c.line.name (), c.hover.name () ) );
-    }
+    const auto& c = colors ();
+    recentCard->setStyleSheet ( QString ( "QFrame#startRecentCard{background:%1;border:0;border-radius:12px;}" )
+                                .arg ( c.field.name () ) );
+    recentList->setStyleSheet ( QString (
+        "QListWidget#startRecentList{background:transparent;border:none;outline:none;}"
+        "QListWidget#startRecentList::item{border-radius:6px;margin:1px 0;}"
+        "QListWidget#startRecentList::item:hover{background:%1;}"
+        "QListWidget#startRecentList::item:selected{background:%2;}" )
+            .arg ( c.hover.name (), c.selected.name () ) );
+    recent->setIcon ( icon ( Glyph::Down, 14, c.subdued ) );
+    help->setIcon ( icon ( Glyph::Info, 18, c.subdued ) );
+    if ( settings )
+        settings->setIcon ( icon ( Glyph::Tool, 18, c.subdued ) );
+    const auto flat = QString (
+        "QPushButton{background:transparent;border:1px solid transparent;color:%1;min-height:22px;padding:3px 9px;}"
+        "QPushButton:hover{background:%2;color:%3;}QPushButton:pressed{background:%4;}"
+        "QPushButton:focus{border-color:%5;}QPushButton:disabled{color:%6;}"
+        "QPushButton#startHistory{padding:0;}" )
+        .arg ( c.subdued.name (), c.hover.name (), c.text.name (), c.pressed.name (), c.accent.name (),
+               palette ().color ( QPalette::Disabled, QPalette::Text ).name () );
+    for ( auto* b : { help, settings, recent, static_cast<QAbstractButton*> ( clearRecent ) } )
+        if ( b )
+            b->setStyleSheet ( flat );
     update ();
 }
-
-void StartPage::paintEvent ( QPaintEvent* )
-{
-    QPainter p ( this );
-    p.setRenderHint ( QPainter::Antialiasing, true );
-    if ( scheme.dark )
-    {
-        QLinearGradient fill ( 0, 0, width () * 0.4, height () );
-        fill.setColorAt ( 0.0, QColor ( "#1B1E25" ) );
-        fill.setColorAt ( 0.5, QColor ( "#181A1F" ) );
-        fill.setColorAt ( 1.0, QColor ( "#14161B" ) );
-        p.fillRect ( rect (), fill );
-
-        // Subtle ambient sapphire glow behind the top header
-        QRadialGradient ambient ( width () * 0.5, height () * 0.14, std::max ( 320.0, width () * 0.46 ) );
-        ambient.setColorAt ( 0.0, QColor ( 59, 130, 246, 30 ) );
-        ambient.setColorAt ( 1.0, QColor ( 59, 130, 246, 0 ) );
-        p.fillRect ( rect (), ambient );
-    }
-    else
-    {
-        QLinearGradient fill ( 0, 0, width () * 0.3, height () );
-        fill.setColorAt ( 0.0, QColor ( "#F7F9FD" ) );
-        fill.setColorAt ( 1.0, QColor ( "#EEF2F8" ) );
-        p.fillRect ( rect (), fill );
-
-        QRadialGradient ambient ( width () * 0.5, height () * 0.12, std::max ( 320.0, width () * 0.48 ) );
-        ambient.setColorAt ( 0.0, QColor ( 37, 99, 235, 22 ) );
-        ambient.setColorAt ( 1.0, QColor ( 37, 99, 235, 0 ) );
-        p.fillRect ( rect (), ambient );
-    }
-    if ( rect ().contains ( glowCenter ) )
-    {
-        QRadialGradient glow ( glowCenter, glowRadius );
-        const QColor    a = scheme.accent;
-        glow.setColorAt ( 0.0, QColor ( a.red (), a.green (), a.blue (), scheme.dark ? 28 : 18 ) );
-        glow.setColorAt ( 1.0, QColor ( a.red (), a.green (), a.blue (), 0 ) );
-        p.fillRect ( rect (), glow );
-    }
-}
-
-bool StartPage::event ( QEvent* event )
-{
-    if ( event->type () == QEvent::HoverMove || event->type () == QEvent::HoverEnter
-         || event->type () == QEvent::HoverLeave )
-    {
-        const QPoint next = event->type () == QEvent::HoverLeave
-                              ? QPoint ( -1, -1 )
-                              : static_cast<QHoverEvent*> ( event )->position ().toPoint ();
-        if ( next != glowCenter )
-        {
-            for ( const auto& pt : { glowCenter, next } )
-                if ( rect ().contains ( pt ) )
-                    update ( QRect ( pt, pt ).adjusted ( -glowRadius, -glowRadius, glowRadius, glowRadius ) );
-            glowCenter = next;
-        }
-    }
-    return QWidget::event ( event );
-}
-
 } // namespace az

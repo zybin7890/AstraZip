@@ -1,6 +1,6 @@
 # AstraZip
 
-> **2.0.1 预览版**　[下载 Windows 便携版和 Debian 安装包](https://github.com/zybin7890/AstraZip/releases/tag/preview-2.0.1)
+> **2.1.0 预览版**　更新了深浅色主题、文件导航和常用操作窗口。
 
 拖入压缩包就能浏览目录、看图、改文本。只需其中几份文件时，选中后按 `Ctrl+E`。不知道包里是否已经套了一层文件夹时，用智能解压。
 

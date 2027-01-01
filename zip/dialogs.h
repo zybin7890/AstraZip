@@ -44,6 +44,8 @@ class PackDialog final : public QDialog
     QCheckBox *                         useComment, *saveComment, *tarLinks;
     void                                loadCodec ();
     bool                                customName = false;
+    QString                             outputFolder () const;
+    QString                             outputPath () const;
     void                                updateName ( bool keepStem );
     void                                addFiles ( const QStringList& files );
     void                                createAdvancedPane ();

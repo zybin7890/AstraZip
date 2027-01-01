@@ -179,7 +179,6 @@ signals:
 class Toolbar final : public QWidget
 {
     QList<QWidget*> pieces;
-    QList<QRect>    rects;
     QList<int>      separators;
     bool            compact = false;
 

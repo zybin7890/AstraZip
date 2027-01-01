@@ -26,7 +26,7 @@ ctest --test-dir build --no-tests=error --output-on-failure
 ./packaging/windows.ps1 -Build build -Qt $env:QT_ROOT -Destination dist
 ```
 
-打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包（默认版本 `2.0.1`）。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。若需在原便携目录就地更新程序与运行库并**保留已有 `Data\` 配置目录**，请显式传入 `-Update -StageOnly`（`-Update` 强制与 `-StageOnly` 同用，避免误将个人配置打入发布包）。
+打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包（默认版本 `2.1.0`）。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。若需在原便携目录就地更新程序与运行库并**保留已有 `Data\` 配置目录**，请显式传入 `-Update -StageOnly`（`-Update` 强制与 `-StageOnly` 同用，避免误将个人配置打入发布包）。
 
 新便携包只从仓库的 `packaging/bandizip-keys.ini` 生成默认按键预设。更新已有目录时保留用户的配置文件。开发环境若没有安装 Inno Setup 6，可用 `-StageOnly` 生成便携目录。生成安装程序时请将 ISCC.exe 加入 PATH，或传入 `-Iscc` 指定路径。
 
@@ -44,7 +44,7 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_2.0.1_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_2.1.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```

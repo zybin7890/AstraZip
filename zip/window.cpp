@@ -61,6 +61,47 @@ namespace az
 {
 namespace
 {
+class ArchiveSummary final : public QLabel
+{
+    void paintEvent ( QPaintEvent* ) override
+    {
+        // Whole fields only: a clipped file size can hide its unit.
+        auto line = text ();
+        const auto metrics = fontMetrics ();
+        while ( metrics.horizontalAdvance ( line ) > width () )
+        {
+            const auto separator = line.lastIndexOf ( " · " );
+            if ( separator < 0 )
+            {
+                line = metrics.elidedText ( line, Qt::ElideRight, width () );
+                break;
+            }
+            line.truncate ( separator );
+        }
+        QPainter p ( this );
+        p.setPen ( colors ().subdued );
+        p.drawText ( rect (), Qt::AlignVCenter | Qt::AlignLeft, line );
+    }
+};
+
+// Keep mnemonic labels for layout, shortcuts and accessibility. Show hints on keyboard navigation.
+class MainMenuBar final : public QMenuBar
+{
+    bool painting = false;
+    void paintEvent ( QPaintEvent* event ) override
+    {
+        QScopedValueRollback guard ( painting, true );
+        QMenuBar::paintEvent ( event );
+    }
+    void initStyleOption ( QStyleOptionMenuItem* option, const QAction* action ) const override
+    {
+        QMenuBar::initStyleOption ( option, action );
+        const auto n = option->text.lastIndexOf ( "(&" );
+        if ( painting && n > 0 && !hasFocus () && !( QApplication::keyboardModifiers () & Qt::AltModifier ) )
+            option->text.truncate ( n );
+    }
+};
+
 // Keep QMenu's keyboard navigation, hit testing and platform popup behaviour.
 // Qt's stylesheet style left-aligns the shortcut column. Lay out the full
 // labels as usual, then paint the hints against the trailing edge.
@@ -205,6 +246,7 @@ QString Window::displayPath () const
 
 void Window::buildUi ()
 {
+    setMenuBar ( new MainMenuBar );
     menuBar ()->setNativeMenuBar ( false );
 #ifdef Q_OS_WIN
     menuBar ()->setFixedHeight ( std::max ( 28, menuBar ()->fontMetrics ().height () + 12 ) );
@@ -855,7 +897,8 @@ void Window::buildUi ()
         [ this ] ( const QString& path )
         {
             openFile ( path );
-        }
+        },
+        commands.value ( "settings" )
     );
     browser = new QWidget;
     browser->setObjectName ( "archivePage" );
@@ -942,22 +985,23 @@ void Window::buildUi ()
     );
 
     auto* strip = statusBar ();
-    strip->setFixedHeight ( 32 );
+    strip->setFixedHeight ( 36 );
     strip->setSizeGripEnabled ( true );
-    strip->setContentsMargins ( 8, 2, 6, 2 );
+    strip->setContentsMargins ( 10, 2, 6, 2 );
 
     formatChip = new QLabel;
     formatChip->setObjectName ( "chip" );
     ratioChip = new QLabel;
     ratioChip->setObjectName ( "chip" );
-    summary = new QLabel;
+    summary = new ArchiveSummary;
     summary->setObjectName ( "archiveSummary" );
     summary->setTextFormat ( Qt::PlainText );
+    summary->setSizePolicy ( QSizePolicy::Ignored, QSizePolicy::Preferred );
     // One container keeps Qt's temporary status messages from overlapping the chips.
     auto* info    = new QWidget;
     auto* infoRow = new QHBoxLayout ( info );
     infoRow->setContentsMargins ( 0, 0, 0, 0 );
-    infoRow->setSpacing ( 4 );
+    infoRow->setSpacing ( 8 );
     infoRow->addWidget ( formatChip );
     infoRow->addWidget ( ratioChip );
     infoRow->addWidget ( summary, 1 );
@@ -970,7 +1014,7 @@ void Window::buildUi ()
         b->setIconSize ( { 16, 16 } );
         b->setToolTip ( hint );
         b->setAccessibleName ( hint );
-        b->setFixedSize ( 26, 24 );
+        b->setFixedSize ( 30, 26 );
         connect ( b, &QToolButton::clicked, this, fn );
         strip->addPermanentWidget ( b );
         return b;
@@ -1139,7 +1183,25 @@ void Window::applyOptions ()
         action->setChecked ( true );
     detailToggle->setIcon ( icon ( Glyph::View, 16, colors ().subdued ) );
     iconToggle->setIcon ( icon ( Glyph::Gallery, 16, colors ().subdued ) );
-    location->setIcon ( icon ( Glyph::ArchiveLocation, 16 ) );
+    location->setIcon ( icon ( Glyph::ArchiveLocation, 17, colors ().subdued ) );
+    const auto actionIcon = [ this ] ( const QString& key, Glyph g )
+    {
+        if ( auto* action = commands.value ( key ) )
+            action->setIcon ( icon ( g, 18, colors ().text ) );
+    };
+    actionIcon ( "open", Glyph::Open );
+    actionIcon ( "new", Glyph::New );
+    actionIcon ( "extract", Glyph::Extract );
+    actionIcon ( "add", Glyph::Add );
+    actionIcon ( "remove", Glyph::Delete );
+    actionIcon ( "test", Glyph::Test );
+    actionIcon ( "scan", Glyph::Scan );
+    actionIcon ( "saveAs", Glyph::Save );
+    actionIcon ( "find", Glyph::Find );
+    actionIcon ( "settings", Glyph::Sliders );
+    actionIcon ( "copy", Glyph::Copy );
+    actionIcon ( "folder", Glyph::Folder );
+    actionIcon ( "home", Glyph::Star );
     tools->setSize ( prefs.number ( "toolbar" ) == 1 );
     tools->setVisible ( prefs.number ( "toolbar" ) != 2 );
     tools->showButtons ( prefs.get ( "hidden" ).toStringList () );
@@ -1151,21 +1213,15 @@ void Window::applyOptions ()
         home->refreshRecent ();
     }
     nav->applyOptions ();
+    const auto& c = colors ();
     statusBar ()->setStyleSheet ( QString (
         "QStatusBar{background:%1;border-top:1px solid %2;}"
         "QStatusBar::item{border:none;}"
-        "QLabel#chip{background:%3;border:1px solid %2;border-radius:4px;padding:1px 7px;color:%4;margin-right:4px;}"
-        "QToolButton{border-radius:5px;border:1px solid transparent;}"
-        "QToolButton:checked{background:%5;border:1px solid %6;}"
-    )
-            .arg (
-                colors ().raised.name (),
-                colors ().line.name (),
-                colors ().hover.name (),
-                colors ().subdued.name (),
-                colors ().selected.name (),
-                colors ().accent.name ()
-            ) );
+        "QLabel#chip{background:%3;border:none;border-radius:5px;padding:2px 7px;color:%4;}"
+        "QToolButton{border-radius:5px;border:1px solid transparent;padding:0;}"
+        "QToolButton:checked{background:%5;}"
+        "QToolButton:focus{border-color:%6;}" )
+         .arg ( c.bg.name (), c.line.name (), c.hover.name (), c.subdued.name (), c.selected.name (), c.accent.name () ) );
     statusBar ()->setVisible ( ready () && prefs.enabled ( "status", true ) );
     updateState ();
 }
@@ -1270,7 +1326,7 @@ void Window::updateSummary ()
                           .arg ( archive.folders )
                           .arg ( formatSize ( archive.size ) );
         else
-            message = QStringLiteral ( "  %1 个文件 · %2 个文件夹 · 包大小 %3 (原始 %4)" )
+            message = QStringLiteral ( "%1 个文件  ·  %2 个文件夹  ·  压缩后 %3  ·  原始 %4" )
                           .arg ( archive.files )
                           .arg ( archive.folders )
                           .arg ( formatSize ( archive.size ) )
@@ -1286,7 +1342,7 @@ void Window::updateSummary ()
     }
     summary->setText ( message );
     summary->setToolTip (
-        "格式  " + archive.format.toUpper () + "\n原始大小  " + formatSize ( archive.unpacked )
+        message + "\n格式  " + archive.format.toUpper () + "\n原始大小  " + formatSize ( archive.unpacked )
         + ( archive.adaptive ? QStringLiteral ( "\n自动双层压缩，解压一次即可还原。" ) : QString{} )
         + ( archive.encrypted ? "\n已加密" : "" ) + "\n"
         + ( archive.zpaq                         ? "libzpaq"
@@ -1918,7 +1974,11 @@ void Window::createPackages ( const QList<Pack>& plans, bool convert, bool recyc
         ( last.volumeMiB && !prefs.get ( "packSplitDirectory" ).toString ().isEmpty () )
         || ( !last.password.isEmpty () && !prefs.get ( "packEncryptedDirectory" ).toString ().isEmpty () );
     if ( !convert && !ownFolder && prefs.enabled ( "rememberPackFolder" ) )
-        prefs.set ( "lastPackFolder", QFileInfo ( output ).absolutePath () );
+    {
+        const auto folder = QFileInfo ( output ).absolutePath ();
+        if ( QFileInfo ( folder ) != QFileInfo ( QCoreApplication::applicationDirPath () ) )
+            prefs.set ( "lastPackFolder", folder );
+    }
     if ( recycle )
     {
         for ( const auto& p : plans )

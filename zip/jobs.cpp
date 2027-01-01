@@ -163,39 +163,30 @@ public:
         layout->setContentsMargins ( 20, 18, 20, 16 );
         layout->setSpacing ( 14 );
 
-        // Header row: status icon + current task label + percentage pill
         auto* top = new QHBoxLayout;
         top->setSpacing ( 10 );
         auto* badge = new QLabel;
-        badge->setFixedSize ( 28, 28 );
-        badge->setAlignment ( Qt::AlignCenter );
-        badge->setStyleSheet (
-            QString ( "background:%1;border-radius:7px;" ).arg ( c.dark ? "rgba(59,130,246,38)" : "rgba(37,99,235,24)" )
-        );
-        badge->setPixmap ( icon ( Glyph::Zip, 18 ).pixmap ( QSize ( 18, 18 ), devicePixelRatioF () ) );
+        badge->setPixmap ( icon ( Glyph::Zip, 23, c.accent ).pixmap ( QSize ( 23, 23 ), devicePixelRatioF () ) );
         top->addWidget ( badge );
-
         name = new QLabel ( title );
         name->setTextFormat ( Qt::PlainText );
         QFont nf = name->font ();
         nf.setWeight ( QFont::DemiBold );
+        nf.setPixelSize ( 15 );
         name->setFont ( nf );
+        name->setSizePolicy ( QSizePolicy::Ignored, QSizePolicy::Preferred );
         top->addWidget ( name, 1 );
 
         percent = new QLabel ( "处理中" );
         percent->setObjectName ( "jobPercentChip" );
         QFont pf = percent->font ();
         pf.setWeight ( QFont::DemiBold );
+        pf.setPixelSize ( 18 );
         pf.setFeature ( QFont::Tag ( "tnum" ), 1 );
         percent->setFont ( pf );
-        percent->setStyleSheet (
-            QString ( "QLabel#jobPercentChip{background:%1;color:%2;border-radius:5px;padding:2px 8px;}" )
-                .arg ( c.dark ? "#1E3A5F" : "#DBEAFE", c.dark ? "#60A5FA" : "#1D4ED8" )
-        );
+        percent->setStyleSheet ( QString ( "color:%1" ).arg ( c.accent.name () ) );
         top->addWidget ( percent );
         layout->addLayout ( top );
-
-        // Sleek 6px Fluent progress bar
         bar = new QProgressBar;
         bar->setTextVisible ( false );
         bar->setFixedHeight ( 6 );
@@ -204,42 +195,32 @@ public:
             "QProgressBar{background:%1;border:none;border-radius:3px;}"
             "QProgressBar::chunk{background:%2;border-radius:3px;}"
         )
-                .arg ( c.dark ? "#2A2F3A" : "#E2E8F0", c.accent.name () ) );
+                .arg ( c.line.name (), c.accent.name () ) );
         layout->addWidget ( bar );
 
-        // Telemetry mini-cards row
         auto* statsRow = new QHBoxLayout;
-        statsRow->setSpacing ( 8 );
-        auto makeCard = [ & ] ( const QString& caption, QLabel*& valueOut )
+        statsRow->setSpacing ( 10 );
+        auto addStat = [ & ] ( const QString& caption, QLabel*& valueOut )
         {
-            auto* card = new QFrame;
-            card->setObjectName ( "jobStatCard" );
-            card->setStyleSheet ( QString ( "QFrame#jobStatCard{background:%1;border:1px solid %2;border-radius:7px;}" )
-                    .arg ( c.raised.name (), c.line.name () ) );
-            auto* inner = new QVBoxLayout ( card );
-            inner->setContentsMargins ( 10, 7, 10, 7 );
-            inner->setSpacing ( 2 );
+            auto* column = new QVBoxLayout;
+            column->setSpacing ( 3 );
             auto* cap = new QLabel ( caption );
             cap->setObjectName ( "muted" );
-            QFont cf = cap->font ();
-            cf.setPointSizeF ( 7.8 );
-            cap->setFont ( cf );
-            cap->setStyleSheet ( "border:none;background:transparent;" );
             valueOut = new QLabel ( "—" );
             QFont vf = valueOut->font ();
+            vf.setPixelSize ( 15 );
             vf.setWeight ( QFont::DemiBold );
             vf.setFeature ( QFont::Tag ( "tnum" ), 1 );
             valueOut->setFont ( vf );
-            valueOut->setStyleSheet ( "border:none;background:transparent;" );
-            inner->addWidget ( cap );
-            inner->addWidget ( valueOut );
-            statsRow->addWidget ( card, 1 );
+            column->addWidget ( cap );
+            column->addWidget ( valueOut );
+            statsRow->addLayout ( column, 1 );
         };
-        makeCard ( "已用时间", time );
+        addStat ( "已用时间", time );
         time->setText ( "00:00" );
-        makeCard ( "预计剩余", eta );
+        addStat ( "预计剩余", eta );
         eta->setText ( "计算中" );
-        makeCard ( "状态", stateLabel );
+        addStat ( "状态", stateLabel );
         stateLabel->setText ( "正在运行" );
         layout->addLayout ( statsRow );
 
@@ -269,8 +250,10 @@ public:
         pause = button ( "暂停" );
         pause->setVisible ( allowPause );
         stop = button ( "停止" );
-        pause->setMinimumWidth ( 76 );
-        stop->setMinimumWidth ( 76 );
+        pause->setIcon ( icon ( Glyph::Pause, 16, c.text ) );
+        stop->setIcon ( icon ( Glyph::Stop, 16, c.text ) );
+        pause->setMinimumWidth ( 88 );
+        stop->setMinimumWidth ( 88 );
         bottom->addWidget ( pause );
         bottom->addWidget ( stop );
         layout->addLayout ( bottom );
@@ -284,6 +267,7 @@ public:
             {
                 paused = !paused.load ();
                 pause->setText ( paused ? "继续" : "暂停" );
+                pause->setIcon ( icon ( paused ? Glyph::Resume : Glyph::Pause, 16, colors ().text ) );
                 stateLabel->setText ( paused ? "已暂停" : "正在运行" );
                 wake.notify_all ();
             }
@@ -340,7 +324,7 @@ public:
             [ this, value, text ]
             {
                 name->setToolTip ( text );
-                name->setText ( name->fontMetrics ().elidedText ( text, Qt::ElideMiddle, 340 ) );
+                name->setText ( name->fontMetrics ().elidedText ( text, Qt::ElideMiddle, 326 ) );
                 lastPercent = value;
                 if ( value < 0 )
                 {
@@ -467,15 +451,33 @@ std::optional<QString> promptPassword ( QWidget* parent, bool repeat, const QStr
     QDialog dialog ( parent );
     dialog.setWindowTitle ( "输入密码" );
     dialog.setObjectName ( "passwordDialog" );
-    dialog.setMinimumWidth ( 400 );
+    dialog.setMinimumWidth ( 440 );
     auto* layout = new QVBoxLayout ( &dialog );
-    layout->setContentsMargins ( 15, 16, 15, 14 );
-    layout->setSpacing ( 12 );
-    auto* desc = new QLabel ( message );
-    desc->setTextFormat ( Qt::PlainText );
-    desc->setWordWrap ( true );
-    layout->addWidget ( desc );
-    auto* form   = new QFormLayout;
+    layout->setContentsMargins ( 20, 18, 20, 18 );
+    layout->setSpacing ( 14 );
+    auto* heading = new QHBoxLayout;
+    heading->setSpacing ( 10 );
+    auto* lock = new QLabel;
+    lock->setPixmap ( icon ( Glyph::Lock, 22, colors ().accent ).pixmap ( QSize ( 22, 22 ), dialog.devicePixelRatioF () ) );
+    heading->addWidget ( lock );
+    auto* title = new QLabel ( repeat ? "设置压缩包密码" : "输入压缩包密码" );
+    auto font = title->font ();
+    font.setPixelSize ( 16 );
+    font.setWeight ( QFont::DemiBold );
+    title->setFont ( font );
+    heading->addWidget ( title, 1 );
+    layout->addLayout ( heading );
+    if ( !message.isEmpty () )
+    {
+        auto* desc = new QLabel ( message );
+        desc->setObjectName ( "muted" );
+        desc->setTextFormat ( Qt::PlainText );
+        desc->setWordWrap ( true );
+        layout->addWidget ( desc );
+    }
+    auto* form = new QFormLayout;
+    form->setVerticalSpacing ( 10 );
+    form->setHorizontalSpacing ( 14 );
     auto* first  = new QLineEdit ( initial );
     auto* second = new QLineEdit ( initial );
     first->setObjectName ( "password" );
@@ -483,15 +485,18 @@ std::optional<QString> promptPassword ( QWidget* parent, bool repeat, const QStr
     first->setEchoMode ( QLineEdit::Password );
     second->setEchoMode ( QLineEdit::Password );
     form->addRow ( "输入密码", first );
-    form->addRow ( "重新输入密码", second );
+    form->addRow ( "确认密码", second );
     form->setRowVisible ( second, repeat );
     layout->addLayout ( form );
     auto* show = new QCheckBox ( "显示密码" );
-    layout->addWidget ( show );
-    auto* row     = new QHBoxLayout;
+    form->addRow ( show );
+    auto* row = new QHBoxLayout;
+    row->setSpacing ( 8 );
     auto* manager = button ( "密码管理器…" );
     auto* ok      = button ( "确定", true );
     auto* cancel  = button ( "取消" );
+    ok->setMinimumWidth ( 84 );
+    cancel->setMinimumWidth ( 84 );
     row->addWidget ( manager );
     row->addStretch ();
     row->addWidget ( ok );

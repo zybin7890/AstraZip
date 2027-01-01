@@ -68,6 +68,7 @@ struct Archive
     QList<Entry>                      entries;
     QHash<QString, int>               index;
     QHash<QString, QList<int>>        children;
+    QHash<quint64, QByteArray>         zipRestarts; // Only indexed large ZIP members, keyed by data offset.
     std::shared_ptr<const AlzipIndex> alzip;
     std::shared_ptr<const ExtraIndex> extra;
     std::shared_ptr<const ZpaqIndex>  zpaq;
@@ -124,6 +125,7 @@ struct Unpacked
     QStringList roots;
     int         streamedDeflate = 0;
     int         lzma2Blocks     = 0;
+    int         deflateSegments = 0;
 };
 struct Pack
 {
@@ -205,7 +207,9 @@ public:
     static QString                              executable ();
     Archive open ( const QString& path, const QString& password = {}, int codepage = 0 );
     // Returns the number of ZIP members verified with streaming Deflate.
-    int        test ( const Archive& archive, const QString& password = {}, int* lzma2Blocks = nullptr );
+    int        test (
+        const Archive& archive, const QString& password = {}, int* lzma2Blocks = nullptr, int* deflateSegments = nullptr
+    );
     QByteArray preview ( const Archive& archive, const QString& member, const QString& password = {} );
     Unpacked   extract ( const Archive& archive, const Unpack& opts, const QString& password = {} );
     QString    create ( const Pack& opts, QString* encoder = nullptr );
@@ -332,10 +336,12 @@ void reserveOutput ( QFile& file, qint64 bytes );
 #endif
 bool       readZip ( Archive& archive, const Engine& engine );
 void       readExternalZipComments ( Archive& archive, const Engine& engine );
-int        testZip ( const Archive& archive, const Engine& engine );
+int        testZip ( const Archive& archive, const Engine& engine, int* deflateSegments );
 QByteArray readMember ( const Archive& archive, const Entry& entry );
 void       setComment ( const QString& path, const QString& text, bool utf8 = true );
-int unpackZip ( const Archive& archive, const QList<int>& indices, const QString& destination, const Engine& engine );
+int unpackZip (
+    const Archive& archive, const QList<int>& indices, const QString& destination, const Engine& engine, int* deflateSegments
+);
 QStringList readFlags ( int codepage );
 void        markOrigin ( const Archive& archive, const QList<int>& indices, const QString& stage );
 void        copyOrigin ( const QString& source, const QString& destination );

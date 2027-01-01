@@ -4,6 +4,7 @@
 #include "safety.h"
 #include "seven_blocks.h"
 #include "tar_links.h"
+#include "worker_cpu.h"
 #include "zip_writer.h"
 #include "zipx_names.h"
 #include "zipx_parts.h"
@@ -1002,8 +1003,13 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
     return a;
 }
 
-int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
+int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks, int* deflateSegments )
 {
+    if ( deflateSegments )
+        *deflateSegments = 0;
+#ifdef Q_OS_WIN
+    const detail::WorkerPreference preference;
+#endif
     detail::unchanged ( a );
     checkDictionary ( a );
     notify ( "正在测试压缩包" );
@@ -1018,7 +1024,7 @@ int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks )
     }
     if ( a.nativeZip && !forceExternal )
     {
-        const int streamed = detail::testZip ( a, *this );
+        const int streamed = detail::testZip ( a, *this, deflateSegments );
         check ();
         detail::unchanged ( a );
         return streamed;
@@ -1218,6 +1224,9 @@ QStringList Engine::inputList (
 
 QString Engine::create ( const Pack& s, QString* encoder )
 {
+#ifdef Q_OS_WIN
+    const detail::WorkerPreference preference;
+#endif
     if ( encoder )
         *encoder = s.format == "zpaq" ? "libzpaq" : "7z";
     if ( s.path.isEmpty () || !packFormats ().contains ( s.format ) || s.level < 0 || s.level > 9 )

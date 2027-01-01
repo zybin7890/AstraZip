@@ -1438,6 +1438,11 @@ next_block:
 	/* Starting to read the next block */
 	;
 
+	/* Make room for any stored block before parsing its header. */
+	if (unlikely(d->astra_write && out_end - out_next < 65536) &&
+	    !astra_slide_window(d, out, &out_next))
+		return LIBDEFLATE_BAD_DATA;
+
 	STATIC_ASSERT(CAN_CONSUME(1 + 2 + 5 + 5 + 4 + 3));
 	REFILL_BITS();
 
@@ -1654,6 +1659,13 @@ next_block:
 		in_next += len;
 		out_next += len;
 
+		/* AstraZip: only accept a verified empty stored block ending
+		 * on the requested byte boundary, never a matching byte pattern. */
+		if (unlikely(d->astra_expect_sync && !is_final_block &&
+			     len == 0 && in_next == in_end))
+			return out_next == out_end ? LIBDEFLATE_SUCCESS :
+						     LIBDEFLATE_SHORT_OUTPUT;
+
 		goto block_done;
 
 	} else {
@@ -1761,6 +1773,11 @@ fastloop_done:
 		bitsleft = ctx.bitsleft;
 		if (res == FASTLOOP_BLOCK_DONE)
 			goto block_done;
+		if (unlikely(d->astra_write && out_next >= out_fastloop_end)) {
+			if (!astra_slide_window(d, out, &out_next))
+				return LIBDEFLATE_BAD_DATA;
+			goto have_decode_tables;
+		}
 	}
 
 	/*
@@ -1774,6 +1791,10 @@ fastloop_done:
 		u32 length, offset;
 		const u8 *src;
 		u8 *dst;
+
+		if (unlikely(d->astra_write && out_end - out_next < DEFLATE_MAX_MATCH_LEN) &&
+		    !astra_slide_window(d, out, &out_next))
+			return LIBDEFLATE_BAD_DATA;
 
 		REFILL_BITS();
 		entry = d->u.litlen_decode_table[(u32)bitbuf & litlen_tablemask];
@@ -1865,6 +1886,8 @@ block_done:
 		goto next_block;
 
 	/* That was the last block. */
+	if (unlikely(d->astra_expect_sync))
+		return LIBDEFLATE_BAD_DATA;
 
 	bitsleft = (u8)bitsleft;
 

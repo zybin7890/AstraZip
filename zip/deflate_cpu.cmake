@@ -8,7 +8,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$"
     set_target_properties(az_deflate_avx2 PROPERTIES AUTOMOC OFF C_STANDARD 11 C_EXTENSIONS ON)
     target_compile_options(az_deflate_avx2 PRIVATE -mavx2 -mbmi2)
     foreach(symbol IN ITEMS alloc_compressor alloc_compressor_ex free_compressor
-                            get_compression_level deflate_compress deflate_compress_bound)
+                            get_compression_level deflate_compress deflate_compress_bound
+                            deflate_compress_sync)
         target_compile_definitions(az_deflate_avx2 PRIVATE libdeflate_${symbol}=az_avx2_${symbol})
     endforeach()
     target_sources(az_deflate PRIVATE $<TARGET_OBJECTS:az_deflate_avx2>)

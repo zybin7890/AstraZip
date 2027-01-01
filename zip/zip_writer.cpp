@@ -1,9 +1,11 @@
 #include "zip_writer.h"
+#include "worker_cpu.h"
 
 #include "adaptive.h"
 #include "archive.h"
 #include "deflate_cpu.h"
 #include "seven_blocks.h"
+#include "zip_restart.h"
 
 #include <algorithm>
 #include <exception>
@@ -36,6 +38,7 @@ namespace
 {
 constexpr int MiB             = 1024 * 1024;
 constexpr int dictionaryBytes = 32768;
+constexpr int restartSpan     = 8 * MiB;
 
 QString decodeName ( QByteArrayView bytes )
 {
@@ -53,6 +56,7 @@ struct Member
 {
     QString    path;
     QByteArray name;
+    QByteArray restart;
     quint64    size = 0, modified = 0, accessed = 0, created = 0;
     quint32    attributes = 0, dosTime = 0;
     bool       directory = false;
@@ -429,9 +433,14 @@ void header ( Bytes& data, const Member& item, bool central, const Pack& setting
                               return c >= 128;
                           }
                       );
-    const auto extra = ( wideBytes ? 4 + wideBytes : 0 ) + ( times ? 36 : 0 ) + ( unicode ? 9 + item.name.size () : 0 );
+    auto extra = ( wideBytes ? 4 + wideBytes : 0 ) + ( times ? 36 : 0 ) + ( unicode ? 9 + item.name.size () : 0 );
     if ( extra > UINT16_MAX )
         throw Error{ "ZIP 文件名过长，无法写入 Unicode 扩展字段。", item.path };
+    // Never sacrifice names, ZIP64 or timestamps to fit the optional index.
+    const bool indexed = central && !item.restart.isEmpty ()
+                      && 46 + item.name.size () + extra + item.restart.size () <= UINT16_MAX;
+    if ( indexed )
+        extra += item.restart.size ();
     data.resize ( 0 );
     data.u32 ( central ? 0x02014b50u : 0x04034b50u );
     if ( central )
@@ -487,6 +496,8 @@ void header ( Bytes& data, const Member& item, bool central, const Pack& setting
         data.u32 ( libdeflate_crc32 ( 0, item.name.constData (), size_t ( item.name.size () ) ) );
         data += item.name;
     }
+    if ( indexed )
+        data += item.restart;
 }
 
 void endRecords ( Bytes& data, quint64 count, quint64 begin, quint64 end, bool wide )
@@ -566,9 +577,8 @@ public:
     }
 };
 
-// Independent entries need no continuation dictionary. Reuse one libdeflate
-// compressor per thread; automatic mode can store the file when it won't fit
-// in a buffer one byte smaller than its input.
+// Reuse one independent encoder per worker. Only a complete member may
+// switch to Store. A nonfinal chunk always emits a byte-aligned prefix.
 class WholeEncoder
 {
     const DeflateApi&                                                                api = deflateApi ();
@@ -576,7 +586,7 @@ class WholeEncoder
     int                                                                              level = 0;
 
 public:
-    bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic )
+    bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic, bool last )
     {
         if ( automatic && input.size () <= 2 )
             return false;
@@ -590,10 +600,11 @@ public:
             }
             level = requested;
         }
-        const auto size  = size_t ( input.size () );
-        const auto bound = automatic ? size - 1 : api.bound ( codec.get (), size );
+        const auto size   = size_t ( input.size () );
+        const auto bound  = automatic ? size - 1 : api.bound ( codec.get (), size ) + ( last ? 0 : 6 );
         resizeBuffer ( output, qsizetype ( bound ) );
-        const auto used = api.compress ( codec.get (), input.constData (), size, output.data (), bound );
+        const auto encode = last ? api.compress : api.compressSync;
+        const auto used   = encode ( codec.get (), input.constData (), size, output.data (), bound );
         if ( !used && !automatic )
             throw Error{ "Deflate 编码未完整结束。" };
         output.resize ( qsizetype ( used ) );
@@ -601,10 +612,49 @@ public:
     }
 };
 
+// The first, middle and last windows can all fall inside already packed
+// data even when much of the file is compressible. Probe a few interior
+// windows before applying the automatic Store shortcut to a whole member.
+bool confirmStore ( const Member& item )
+{
+    constexpr int sample = 16 * 1024;
+    QFile file ( item.path );
+    if ( !file.open ( QIODevice::ReadOnly ) || file.size () != qint64 ( item.size ) )
+        return false;
+    const auto& api = deflateApi ();
+    std::unique_ptr<libdeflate_compressor, decltype ( api.release )> codec ( api.allocate ( 1 ), api.release );
+    if ( !codec )
+        return false;
+    QByteArray input ( sample, Qt::Uninitialized ), output ( sample * 63 / 64, Qt::Uninitialized );
+    for ( int i = 1; i <= 12; ++i )
+    {
+        if ( !file.seek ( ( file.size () - sample ) / 13 * i ) || file.read ( input.data (), sample ) != sample
+             || api.compress ( codec.get (), input.constData (), sample, output.data (), size_t ( output.size () ) ) )
+            return false;
+    }
+    return true;
+}
+
+// Probe a sparse set of byte pairs. A balanced high bit with very few
+// runs or zeros is common in data that was already entropy coded.
+bool tryQuickDeflate ( const QByteArray& input )
+{
+    const auto* p = reinterpret_cast<const unsigned char*> ( input.constData () );
+    int high = 0, equal = 0, zero = 0, count = 0;
+    for ( qsizetype i = 1; i < input.size (); i += 19 )
+    {
+        high += p[ i ] >= 128;
+        equal += p[ i ] == p[ i - 1 ];
+        zero += p[ i ] == 0;
+        ++count;
+    }
+    return equal * 100 < count && zero * 120 < count && high * 100 > count * 48 && high * 100 < count * 52;
+}
+
 struct Job
 {
     Member*            item  = nullptr;
-    bool               first = true, last = true, deflated = false;
+    bool               first = true, last = true, deflated = false, restart = false;
     quint32            crc = 0;
     QByteArray         input, dictionary, output;
     QSemaphore         ready;
@@ -628,10 +678,21 @@ struct Job
             }
             crc      = libdeflate_crc32 ( 0, input.constData (), size_t ( input.size () ) );
             deflated = level > 0 && !item->directory && ( !automatic || !input.isEmpty () );
-            if ( deflated && first && last && whole )
+            if ( deflated && whole )
             {
                 thread_local WholeEncoder encoder;
-                deflated = encoder.run ( level, input, output, automatic );
+                bool quick = false;
+                if ( automatic && level >= 5 && level <= 8 && item->size >= 16 * MiB && input.size () >= MiB / 2
+                     && tryQuickDeflate ( input ) )
+                {
+                    thread_local WholeEncoder fast;
+                    fast.run ( 1, input, output, false, last );
+                    // Random-looking periodic data can still have many matches.
+                    // Re-encode a strongly compressible chunk at its normal level.
+                    quick = output.size () * 10 >= input.size () * 9;
+                }
+                if ( !quick )
+                    deflated = encoder.run ( level, input, output, automatic && first && last, last );
             }
             else if ( deflated )
             {
@@ -656,7 +717,7 @@ class Writer
     QFile&                 archive;
     const Engine&          engine;
     const Pack&            settings;
-    const int              level;
+    int                    level;
     int                    threads, block, capacity, head = 0, queued = 0;
     bool                   wide = false, whole = false;
     quint64                total, done         = 0;
@@ -664,6 +725,8 @@ class Writer
     Bytes                  record;
     QByteArray             outBuf;
     quint64                outPos = 0;
+    quint64                segmentStart = 0;
+    std::vector<quint32>   lengths;
     std::unique_ptr<Job[]> ring;
     QThreadPool            pool;
 
@@ -680,21 +743,19 @@ class Writer
         if ( data.isEmpty () )
             return;
         constexpr qsizetype cap = 4 * MiB;
-        if ( outBuf.size () + data.size () <= cap )
+        if ( data.size () >= MiB )
         {
-            outBuf.append ( data );
-            outPos += quint64 ( data.size () );
-            return;
-        }
-        flushOut ();
-        if ( data.size () >= cap )
-        {
+            // Large completed chunks can go straight from the ring to disk.
+            flushOut ();
             if ( archive.write ( data ) != data.size () )
                 throw Error{ "写入 ZIP 失败。", archive.errorString () };
-            outPos += quint64 ( data.size () );
-            return;
         }
-        outBuf.append ( data );
+        else
+        {
+            if ( outBuf.size () + data.size () > cap )
+                flushOut ();
+            outBuf.append ( data );
+        }
         outPos += quint64 ( data.size () );
     }
     void seek ( qint64 position )
@@ -715,6 +776,8 @@ class Writer
         const auto& data = job.deflated ? job.output : job.input;
         if ( job.first )
         {
+            lengths.clear ();
+            segmentStart = 0;
             if ( settings.forceZip64 )
                 wide = item.wide = true;
             item.crc     = job.crc;
@@ -730,8 +793,15 @@ class Writer
             item.packed += quint64 ( data.size () );
         }
         write ( data );
+        if ( job.restart )
+        {
+            lengths.push_back ( quint32 ( item.packed - segmentStart ) );
+            segmentStart = item.packed;
+        }
         if ( job.last && !job.first )
         {
+            if ( !lengths.empty () )
+                item.restart = zipRestartExtra ( item.size, item.packed, restartSpan, lengths );
             if ( !item.wide && item.packed >= UINT32_MAX )
                 throw Error{ "ZIP 文件长度超出预留范围。", item.path };
             const auto end = outPos;
@@ -758,6 +828,7 @@ class Writer
         auto& job = ring[ ( head + queued ) % capacity ];
         job.item  = &item;
         job.first = job.last = true;
+        job.restart = false;
         job.dictionary.resize ( 0 );
         return job;
     }
@@ -771,6 +842,7 @@ class Writer
             pool.start (
                 [ p = &job, compression, automatic, allowWhole = whole, sharedSources = engine.sharedSources ]
                 {
+                    thread_local const WorkerPreference preference;
                     p->process ( compression, automatic, allowWhole, sharedSources );
                 }
             );
@@ -789,18 +861,35 @@ class Writer
         if ( settings.method.isEmpty () && level && item.size >= 16 * MiB )
         {
             const int ratio = sampleRatio ( item.path, qint64 ( item.size ) );
-            if ( ratio >= 100 && settings.skipIncompressible )
+            if ( ratio >= 100 && settings.skipIncompressible && confirmStore ( item ) )
                 compression = 0;
-            else if ( ratio >= 0 && ratio <= 10 )
+            else if ( whole && level == 5 && threads >= 4 )
+                compression = 7;
+            else if ( whole && level == 9 )
+                // The local cost parser selects shorter Deflate sequences
+                // than the level 9 lazy matcher on mixed binary chunks.
+                compression = 8;
+            else if ( !whole && ratio >= 0 && ratio <= 10 )
                 group = std::min ( block, MiB / 2 );
-            else if ( item.size < 128 * MiB )
+            else if ( !whole && item.size < 128 * MiB )
                 group = std::min ( block, MiB );
         }
+        if ( compression && whole )
+        {
+            // Keep restart points aligned while feeding at least one round
+            // of work to the pool when a member is shorter than a full wave.
+            group = block >= 4 * MiB ? 4 * MiB : block >= 2 * MiB ? 2 * MiB : MiB;
+            while ( group > MiB / 2 && item.size < quint64 ( group ) * threads )
+                group /= 2;
+        }
+        const bool index = compression && whole && item.size >= 2 * restartSpan
+                        && zipRestartLayout ( item.size, restartSpan, ( item.size - 1 ) / restartSpan );
         // Reserve a wide local header early when the worst-case deflate
         // expansion could cross the classic size limit.
         const quint64 blocks = ( item.size + group - 1 ) / group;
-        item.wide            = item.size >= UINT32_MAX
-                            || ( compression && blocks * ( compressBound ( uLong ( group ) ) + 32 ) >= UINT32_MAX );
+        const quint64 bound  = whole ? libdeflate_deflate_compress_bound ( nullptr, group ) + 6
+                                     : compressBound ( uLong ( group ) ) + 32;
+        item.wide            = item.size >= UINT32_MAX || ( compression && blocks * bound >= UINT32_MAX );
         wide |= item.wide;
         QByteArray dictionary;
         for ( quint64 pos = 0; pos < item.size; )
@@ -812,7 +901,8 @@ class Writer
             file.read ( job.input, amount );
             pos += amount;
             job.last = pos == item.size;
-            if ( compression && !job.last )
+            job.restart = index && !job.last && pos % restartSpan == 0;
+            if ( compression && !whole && !job.last )
                 dictionary = QByteArray ( job.input.constData () + amount - dictionaryBytes, dictionaryBytes );
             submit ( job, compression );
         }
@@ -847,6 +937,8 @@ public:
         // Two buffers per slot and two slots per worker. Leave room for
         // dictionaries, zlib state and the small ZIP header scratch space.
         block = std::min ( 2 * MiB, budget * MiB / ( 6 * threads ) );
+        if ( largest >= 128 * MiB && ( budget - 4 ) / threads >= 19 )
+            block = 4 * MiB;
         // Keep independent medium files intact when multiple such jobs fit.
         // Reserve two input/output pairs and 2 MiB for the worker's codecs.
         if ( medium >= 4 && largest > 2 * MiB && largest <= 8 * MiB )
@@ -860,6 +952,38 @@ public:
         }
         whole    = budget / threads >= 6;
         capacity = threads == 1 ? 1 : 2 * threads;
+        // A larger chunk keeps more history across the input. On wide
+        // processors use a shorter queue rather than reserving two full
+        // input/output pairs per core. Leave space for both encoders.
+        if ( whole && largest >= 128 * MiB && block < 4 * MiB )
+        {
+            const int queueLimit = ( budget - 4 - 2 * threads ) * MiB / ( 8 * MiB + 65536 );
+            if ( queueLimit >= threads + ( threads + 1 ) / 2 )
+            {
+                block = 4 * MiB;
+                capacity = std::min ( capacity, queueLimit );
+            }
+        }
+        // More read-ahead hides uneven per-file costs. Each ring slot can
+        // retain two buffers as large as the largest independent member.
+        if ( threads > 1 && whole && largest && largest <= quint64 ( block ) && tasks >= 8 * quint64 ( threads )
+             && amount / tasks <= 16 * 1024 )
+        {
+            // libdeflate's optimal parser needs just under 9 MiB per worker.
+            // Its extra CPU work can overlap file opens on a busy queue.
+            const int slot = 2 * ( int ( largest ) + 32768 );
+            const int share = ( budget - 4 ) * MiB / threads;
+            const bool strong = level >= 5 && s.method.isEmpty () && share >= 10 * MiB + 2 * slot;
+            if ( strong )
+                level = level == 9 ? 12 : level >= 7 ? 11 : 10;
+            else if ( level == 5 && s.method.isEmpty () )
+                level = 7;
+            const int spare = share - ( strong ? 10 : 2 ) * MiB;
+            // A slot's maximum input cannot exceed the sum of all inputs
+            // it handles. This also bounds the whole ring for uneven trees.
+            const bool fits = 2 * amount + 8 * quint64 ( threads ) * 65536 <= quint64 ( spare ) * threads;
+            capacity = threads * ( fits ? 8 : std::clamp ( spare / slot, 2, 8 ) );
+        }
         outBuf.reserve ( 4 * MiB );
         ring = std::make_unique<Job[]> ( capacity );
         pool.setMaxThreadCount ( threads );

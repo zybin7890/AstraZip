@@ -290,6 +290,22 @@ else
 
       if (len[diff] == len[0])
       {
+#if defined(__GNUC__) && defined(MY_CPU_LE_UNALIGN_64)
+        while ((size_t)(lenLimit - len) >= 8)
+        {
+          UInt64 x, y;
+          __builtin_memcpy(&x, len + diff, 8);
+          __builtin_memcpy(&y, len, 8);
+          if (x != y)
+          {
+            len += (unsigned)__builtin_ctzll(x ^ y) / 8;
+            break;
+          }
+          len += 8;
+        }
+        while (len != lenLimit && len[diff] == len[0])
+          ++len;
+#else
         if (++len != lenLimit && len[diff] == len[0])
           while (++len != lenLimit)
           {
@@ -297,6 +313,7 @@ else
             if (len[diff] != len[0])
               break;
           }
+#endif
         if (maxLen < len)
         {
           maxLen = len;

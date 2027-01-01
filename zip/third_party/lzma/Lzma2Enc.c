@@ -129,7 +129,7 @@ UInt32 LzmaEnc_GetNumAvailableBytes(CLzmaEncHandle p);
 */
 
 static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
-    size_t *packSizeRes, ISeqOutStreamPtr outStream, UInt32 copySize, UInt32 nextCopy)
+    size_t *packSizeRes, ISeqOutStreamPtr outStream, UInt32 copySize, UInt32 nextCopy, const Byte *directCopy)
 {
   const size_t packSizeLimit = *packSizeRes;
   size_t packSize = packSizeLimit;
@@ -144,7 +144,10 @@ static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
   
   if (copySize)
   {
-    RINOK(LzmaEnc_AdvanceCopy(p->enc, copySize))
+    if (!directCopy)
+    {
+      RINOK(LzmaEnc_AdvanceCopy(p->enc, copySize))
+    }
     unpackSize = copySize;
     res = SZ_OK;
   }
@@ -174,7 +177,9 @@ static SRes Lzma2EncInt_EncodeSubblock(CLzma2EncInt *p, Byte *outBuf,
       outBuf[destPos++] = (Byte)(p->srcPos == 0 ? LZMA2_CONTROL_COPY_RESET_DIC : LZMA2_CONTROL_COPY_NO_RESET);
       outBuf[destPos++] = (Byte)((u - 1) >> 8);
       outBuf[destPos++] = (Byte)(u - 1);
-      memcpy(outBuf + destPos, LzmaEnc_GetCurBuf(p->enc) - unpackSize, u);
+      memcpy(outBuf + destPos, directCopy ? directCopy : LzmaEnc_GetCurBuf(p->enc) - unpackSize, u);
+      if (directCopy)
+        directCopy += u;
       unpackSize -= u;
       destPos += u;
       p->srcPos += u;
@@ -554,6 +559,7 @@ static SRes Lzma2Enc_EncodeMt1(
     SizeT inSizeCur = 0;
     const size_t page = AZ_COPY_PAGE_SIZE;
     Byte *copyPages = NULL;
+    size_t copyTail = 0;
 
     Lzma2EncInt_InitBlock(p);
     
@@ -600,11 +606,20 @@ static SRes Lzma2Enc_EncodeMt1(
     {
       copyPages = (Byte *)ISzAlloc_Alloc(me->alloc, inSizeCur / page);
       if (copyPages)
+      {
         me->props.planCopy(inData + (size_t)unpackTotal, inSizeCur, copyPages, page);
+        /* Only the final run in an independent block has no future
+           dictionary consumers. A partial final page must still be encoded. */
+        copyTail = inSizeCur;
+        if (inSizeCur % page == 0)
+          while (copyTail && copyPages[copyTail / page - 1])
+            copyTail -= page;
+      }
     }
     for (;;)
     {
       UInt32 copySize = 0, nextCopy = 0;
+      const Byte *directCopy = NULL;
       size_t packSize = LZMA2_CHUNK_SIZE_COMPRESSED_MAX;
       if (copyPages)
       {
@@ -616,6 +631,8 @@ static SRes Lzma2Enc_EncodeMt1(
         {
           const size_t span = i * page - pos;
           copySize = span >= LZMA2_COPY_CHUNK_SIZE ? LZMA2_COPY_CHUNK_SIZE : (UInt32)span;
+          if (pos >= copyTail && pos % page == 0)
+            directCopy = inData + (size_t)unpackTotal + pos;
         }
         else
         {
@@ -632,7 +649,7 @@ static SRes Lzma2Enc_EncodeMt1(
       
       res = Lzma2EncInt_EncodeSubblock(p,
           outBuf ? outBuf + (size_t)packTotal : me->tempBufLzma, &packSize,
-          outBuf ? NULL : outStream, copySize, nextCopy);
+          outBuf ? NULL : outStream, copySize, nextCopy, directCopy);
       
       if (res != SZ_OK)
         break;
@@ -650,7 +667,7 @@ static SRes Lzma2Enc_EncodeMt1(
         break;
       */
 
-      if (packSize == 0)
+      if (packSize == 0 || (directCopy && p->srcPos == inSizeCur))
         break;
     }
     
@@ -701,6 +718,17 @@ static SRes Lzma2Enc_MtCallback_Code(void *p, unsigned coderIndex, unsigned outB
   CMtProgressThunk progressThunk;
 
   Byte *dest = me->outBufs[outBufIndex];
+
+  #ifdef AZ_PREFER_PERFORMANCE_CORES
+  /* Reserve fast cores for the CPU-bound binary tree match finders first.
+     Single-threaded match finders run directly on this block worker. */
+  {
+    const CLzmaEncProps *lz = &me->props.lzmaProps;
+    extern void azPreferEncoderThread(unsigned);
+    azPreferEncoderThread(lz->numThreads > 1 && lz->btMode && lz->algo
+        ? (unsigned)me->props.numBlockThreads_Reduced : 0);
+  }
+  #endif
 
   me->outBufsDataSizes[outBufIndex] = 0;
 

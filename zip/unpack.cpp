@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "tar_links.h"
+#include "worker_cpu.h"
 
 #include <algorithm>
 #include <limits>
@@ -432,6 +433,9 @@ void detail::checkSpace ( const QString& directory, qint64 bytes, bool nativeZip
 
 Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& password )
 {
+#ifdef Q_OS_WIN
+    const detail::WorkerPreference preference;
+#endif
     detail::unchanged ( a );
     checkDictionary ( a );
     if ( opts.macNfc && a.nativeZip && a.macNames )
@@ -515,11 +519,11 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     QTemporaryDir stage ( QDir ( parent ).filePath ( ".astrazip-XXXXXX" ) );
     if ( !stage.isValid () )
         throw Error{ "无法在目标磁盘创建临时目录。", stage.errorString () };
-    int streamed = 0, blocks = 0;
+    int streamed = 0, blocks = 0, segments = 0;
     if ( a.nativeZip )
     {
         notify ( "正在并行解压 ZIP" );
-        streamed = detail::unpackZip ( a, indices, stage.path (), *this );
+        streamed = detail::unpackZip ( a, indices, stage.path (), *this, &segments );
     }
     else if ( a.extra || a.zpaq )
     {
@@ -618,6 +622,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     auto result            = merge ( a, opts, stage, target, roots, files, *this );
     result.streamedDeflate = streamed;
     result.lzma2Blocks     = blocks;
+    result.deflateSegments = segments;
     return result;
 }
 

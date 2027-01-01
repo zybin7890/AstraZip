@@ -262,19 +262,18 @@ int commandLine ( const QStringList& args )
             out[ "files" ]     = a.files;
             out[ "bytes" ]     = a.unpacked;
             out[ "listMs" ]    = timer.elapsed ();
-            auto reportStreams = [ & ] ( int streamed, int total )
+            auto reportStreams = [ & ] ( int streamed, int segments )
             {
                 if ( streamed )
-                {
-                    out[ "engine" ]          = streamed == total ? "zlib" : "libdeflate+zlib";
                     out[ "streamedDeflate" ] = streamed;
-                }
+                if ( segments )
+                    out[ "deflateSegments" ] = segments;
             };
             if ( op == "--extract-to" )
             {
                 options.selection = rest;
                 const auto info   = engine.extract ( a, options, password );
-                reportStreams ( info.streamedDeflate, info.written + info.skipped );
+                reportStreams ( info.streamedDeflate, info.deflateSegments );
                 if ( info.lzma2Blocks )
                 {
                     out[ "engine" ]      = "7z-sdk";
@@ -293,8 +292,9 @@ int commandLine ( const QStringList& args )
             }
             else if ( op == "--test" )
             {
-                int blocks = 0;
-                reportStreams ( engine.test ( a, password, &blocks ), a.files );
+                int        blocks = 0, segments = 0;
+                const auto streamed = engine.test ( a, password, &blocks, &segments );
+                reportStreams ( streamed, segments );
                 if ( blocks )
                 {
                     out[ "engine" ]      = "7z-sdk";

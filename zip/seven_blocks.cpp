@@ -3,6 +3,7 @@
 #include "seven_blocks.h"
 
 #include "adaptive.h"
+#include "worker_cpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -205,6 +207,7 @@ struct Block
 {
     const Byte* input;
     size_t      packed, size, offset;
+    size_t      stored;
     quint32     crc = 0;
 };
 
@@ -222,7 +225,7 @@ bool plan (
 {
     CLzma2Dec parser{};
     Lzma2Dec_Init ( &parser );
-    size_t pos = 0, start = 0, produced = 0;
+    size_t pos = 0, start = 0, produced = 0, lastCopied = 0;
     while ( pos < bytes )
     {
         size_t    n     = bytes - pos;
@@ -246,7 +249,8 @@ bool plan (
         {
             if ( parser.decoder.dicPos <= produced || blocks.size () >= 65536 )
                 return false;
-            blocks.push_back ( { p + start, stop - start, parser.decoder.dicPos - produced, produced } );
+            blocks.push_back ( { p + start, stop - start, parser.decoder.dicPos - produced, produced, copied - lastCopied } );
+            lastCopied = copied;
             produced = parser.decoder.dicPos;
             start    = stop;
         }
@@ -369,6 +373,20 @@ int streamSingle (
     size_t              viewSize
 )
 {
+    // Keep most reads sequential. Near EOF dispatch the expensive range-coded
+    // blocks first, so a last CPU-heavy block cannot hold up every other core.
+    // Offsets, end markers and CRC combination still use original block order.
+    const size_t tail = std::min ( blocks.size (), size_t ( count ) * 3 );
+    const size_t begin = blocks.size () - tail;
+    std::vector<size_t> pending ( tail );
+    std::iota ( pending.begin (), pending.end (), begin );
+    const auto work = [ &blocks ] ( size_t i )
+    {
+        const auto& b = blocks[ i ];
+        return b.packed - std::min ( b.packed, b.stored ) + b.size / 32;
+    };
+    std::stable_sort ( pending.begin (), pending.end (), [ & ] ( size_t x, size_t y ) { return work ( x ) > work ( y ); } );
+    const auto order = [ & ] ( size_t i ) { return i < begin ? i : pending[ i - begin ]; };
     auto workers = std::make_unique<Window[]> ( count );
     for ( int i = 0; i < count; ++i )
     {
@@ -376,7 +394,7 @@ int streamSingle (
         w.alloc = alloc;
         if ( Lzma2Dec_AllocateProbs ( &w.state, prop, alloc ) != SZ_OK || w.state.decoder.prop.dicSize > window )
             return 0;
-        w.reset ( size_t ( i ) );
+        w.reset ( order ( size_t ( i ) ) );
     }
     QFile*               stage = viewSize ? prepare () : nullptr;
     std::atomic<quint32> ready{ 0 };
@@ -410,6 +428,7 @@ int streamSingle (
         pool.start (
             [ &, i ]
             {
+                thread_local const WorkerPreference preference;
                 auto& w = workers[ i ];
                 decodeWindow ( w, blocks[ w.index ], w.index + 1 == blocks.size () );
                 if ( !ready.fetch_or ( quint32 ( 1 ) << i ) )
@@ -463,7 +482,7 @@ int streamSingle (
                 ++finished;
                 if ( next == blocks.size () )
                     continue;
-                w.reset ( next++ );
+                w.reset ( order ( next++ ) );
             }
             launch ( i );
         }
@@ -725,13 +744,7 @@ void planStoredPages ( const Byte* data, size_t size, Byte* pages, size_t pageSi
     for ( size_t i = 0; i < count; ++i )
     {
         const auto* p = data + i * pageSize;
-        quint16     hist[ 256 ]{};
-        quint32     pairs = 0;
-        for ( size_t j = 0; j < pageSize; ++j )
-            pairs += hist[ p[ j ] ]++;
-        // Expected byte collisions are n*(n-1)/512. A margin of at least
-        // four standard deviations keeps biased pages in the LZMA path.
-        if ( pairs > pageSize * ( pageSize - 1 ) / 512 + pageSize / 5 )
+        if ( !flatHistogram ( p, pageSize ) )
             continue;
         bool repeated = false;
         for ( size_t j = 0; j + 8 <= pageSize; ++j )
@@ -1680,6 +1693,19 @@ int decodeSevenBlocks (
         // Use at least one handoff interval for small dictionaries.
         size_t    window  = std::max ( 2 * MiB, dict );
         const int streams = std::min ( { limit, int ( blocks.size () ), int ( budget / ( window + 65536 ) ) } );
+        // A tight ring can stall every worker behind a single slow block.
+        // When a whole reset span fits the dictionary, recycle each worker
+        // as soon as its CRC is ready; the final CRC still follows file order.
+        if ( streams >= 2 && streams == count && largest >= 16 * MiB && largest <= window
+             && size_t ( streams ) < blocks.size () && budget / ( largest + 65536 ) == size_t ( streams ) )
+        {
+            size_t view = 0;
+#if ( defined( __MINGW64__ ) && defined( __x86_64__ ) ) || defined( _MSC_VER )
+            if ( prepare && writeAt && budget / streams >= largest + 131072 )
+                view = largest;
+#endif
+            return streamSingle ( a, engine, h, blocks, prop, window, streams, &alloc, write, writeAt, prepare, view );
+        }
         if ( streams >= 2 && streams > count )
         {
             // If full dictionaries would leave most cores idle across
@@ -1738,6 +1764,7 @@ int decodeSevenBlocks (
         pool.start (
             [ &, index ]
             {
+                thread_local const WorkerPreference preference;
                 auto&       out      = ring[ index % capacity ];
                 const auto& b        = blocks[ index ];
                 const bool  last     = index + 1 == blocks.size ();
@@ -1934,7 +1961,7 @@ bool writeFastSeven (
     maxThreads     = std::clamp ( maxThreads, 1, 64 );
 
     // Apply adaptive tuning only for automatic single-file large LZMA2 jobs when caller gave no explicit method.
-    bool       mixedBinary = false;
+    SevenPages pagePlan = SevenPages::Encode;
     const bool autoTune    = s.method.isEmpty () && s.solid && numNonEmpty == 1 && totalBytes >= 128 * MiB
                           && ( s.level == 5 || s.level == 9 ) && !spec.store && maxThreads >= 2;
     if ( autoTune )
@@ -1944,7 +1971,7 @@ bool writeFastSeven (
             workers = std::min ( workers, int ( avail / ( 512 * MiB ) ) );
         if ( workers >= 2 )
         {
-            bool          useCopy = false;
+            SevenPages    useCopy = SevenPages::Encode;
             const QString tuned = sevenMethod ( ordered[ 0 ].path, qint64 ( totalBytes ), s.level, workers, &useCopy );
             if ( !tuned.isEmpty () )
             {
@@ -1952,7 +1979,20 @@ bool writeFastSeven (
                 if ( parseSevenMethod ( tuned, s.level, parsed ) )
                 {
                     spec        = parsed;
-                    mixedBinary = useCopy;
+                    pagePlan    = useCopy;
+                    // BT4 uses an encoder and a match finder per block. Allow
+                    // more blocks on wide CPUs only if the working sets fit.
+                    if ( useCopy == SevenPages::Structured && !s.threads
+                         && ( s.independentThreads || !engine.threads ) && !spec.hasMt )
+                    {
+                        const size_t available = availablePhysicalBytes ();
+                        const size_t perBlock = 32 * MiB + 11 * spec.dictBytes + 3 * spec.blockBytes;
+                        if ( available && perBlock )
+                        {
+                            const int fit = int ( std::min<size_t> ( 12, available / 2 / perBlock ) );
+                            maxThreads = std::clamp ( cores, 1, std::max ( 2, fit * 2 ) );
+                        }
+                    }
                 }
             }
         }
@@ -1966,15 +2006,15 @@ bool writeFastSeven (
          && !spec.store && numNonEmpty == 1 && totalBytes >= 128 * MiB && engine.memoryMiB >= 256
          && hasCopyPlanningHeadroom () )
     {
-        bool            useCopy = false;
+        SevenPages      useCopy = SevenPages::Encode;
         const QString   tuned   = sevenMethod ( ordered[ 0 ].path, qint64 ( totalBytes ), s.level, 2, &useCopy );
         SevenMethodSpec parsed;
-        if ( useCopy && parseSevenMethod ( tuned, s.level, parsed ) )
+        if ( useCopy == SevenPages::Mixed && parseSevenMethod ( tuned, s.level, parsed ) )
         {
             parsed.blockBytes = 16 * MiB;
             parsed.dictBytes  = 4 * MiB;
             spec              = parsed;
-            mixedBinary       = true;
+            pagePlan          = useCopy;
             maxThreads        = 2;
         }
     }
@@ -1982,7 +2022,8 @@ bool writeFastSeven (
 
     // Sample the existing file list without walking the inputs twice. Independent
     // small files can run in parallel, but snapshots must share a dictionary.
-    if ( s.method.isEmpty () && s.solid && !s.threads && ( !engine.threads || s.independentThreads ) && s.level == 5
+    if ( s.method.isEmpty () && s.solid && !s.threads && ( !engine.threads || s.independentThreads )
+         && ( s.level == 5 || s.level == 9 )
          && folders.size () == 1 && numNonEmpty >= 512 && totalBytes >= 4 * MiB && totalBytes < 128 * MiB
          && totalBytes / numNonEmpty <= 64 * 1024 )
     {
@@ -1998,11 +2039,8 @@ bool writeFastSeven (
                 pair.append ( item.path );
         }
         SevenMethodSpec parsed;
-        if ( parseSevenMethod (
-                 documentMethod ( samples, qint64 ( totalBytes ), qsizetype ( numNonEmpty ) ),
-                 s.level,
-                 parsed
-             ) )
+        const auto method = documentMethod ( samples, qint64 ( totalBytes ), qsizetype ( numNonEmpty ), s.level );
+        if ( !method.isEmpty () && parseSevenMethod ( method, s.level, parsed ) )
         {
             // No explicit chunk size in the tuned method means solid, never auto-split.
             parsed.hasBlock = true;
@@ -2132,9 +2170,11 @@ bool writeFastSeven (
                     props.blockSize = quint64 ( props.lzmaProps.dictSize ) * 4;
             }
 
+            const bool mixedBinary = pagePlan == SevenPages::Mixed;
+            if ( pagePlan != SevenPages::Encode )
+                props.planCopy = planStoredPages;
             if ( mixedBinary )
             {
-                props.planCopy               = planStoredPages;
                 props.lzmaProps.btMode       = 0;
                 props.lzmaProps.numHashBytes = 4;
             }

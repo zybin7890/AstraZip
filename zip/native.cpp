@@ -2,11 +2,14 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "archive.h"
+#include "worker_cpu.h"
 #include "zip_index.h"
+#include "zip_restart.h"
 #include "zipx_names.h"
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <libdeflate.h>
 #include <mutex>
 #include <QFile>
@@ -23,12 +26,57 @@
 #endif
 // clang-format on
 
+extern "C" libdeflate_result az_inflate_sync ( libdeflate_decompressor*, const void*, size_t, void*, size_t );
+extern "C" libdeflate_result az_inflate_stream (
+    libdeflate_decompressor*, const void*, size_t, void*, size_t, void*, int ( * ) ( void*, const void*, size_t )
+);
+
 namespace az::detail
 {
 namespace
 {
 constexpr qint64 workerMemory = 384 * 1024 * 1024;
 constexpr qint64 chunk        = 1024 * 1024;
+
+// The optional index is a hint, never a source of file sizes. Ignore unknown,
+// truncated, duplicate or inconsistent hints and use the regular ZIP reader.
+QByteArray restartTable ( const uchar* header, const az_record& r )
+{
+    auto left = qFromLittleEndian<quint16> ( header + 30 );
+    auto p    = r.comment - left; // az_record_read validated this central record.
+    QByteArray table;
+    while ( left >= 4 )
+    {
+        const auto id = qFromLittleEndian<quint16> ( p );
+        const auto n  = qFromLittleEndian<quint16> ( p + 2 );
+        if ( n > left - 4 )
+            return {};
+        p += 4;
+        left -= 4 + n;
+        if ( id == zipRestartId )
+        {
+            if ( !table.isEmpty () || n < 16 || n % 4 || qFromLittleEndian<quint32> ( p ) != zipRestartMagic )
+                return {};
+            const auto span = qFromLittleEndian<quint32> ( p + 4 );
+            if ( !zipRestartLayout ( r.size, span, ( n - 12 ) / 4 )
+                 || libdeflate_crc32 ( 0, p, n - 4 ) != qFromLittleEndian<quint32> ( p + n - 4 ) )
+                return {};
+            quint64 remaining = r.packed;
+            for ( int i = 8; i < n - 4; i += 4 )
+            {
+                const auto length = qFromLittleEndian<quint32> ( p + i );
+                if ( length < 5 || length > 2 * span || length >= remaining )
+                    return {};
+                remaining -= length;
+            }
+            if ( remaining < 2 || remaining > 2 * span )
+                return {};
+            table = QByteArray ( reinterpret_cast<const char*> ( p + 4 ), n - 8 );
+        }
+        p += n;
+    }
+    return left ? QByteArray{} : table;
+}
 
 qint64 zipBytes ( const Archive& a )
 {
@@ -142,16 +190,98 @@ void inflateMapped ( const QString& path, const void* data, const Entry& item, l
 }
 #endif
 
+struct InvalidRestart
+{
+};
+
+// One output buffer per worker. Each worker runs ahead by at most one segment.
+// Only ordered writes, CRC combination and progress updates are serialized.
+template <typename Write>
+void inflateSegments ( const uchar* data, const Entry& item, const QByteArray& table, int workers, Write write )
+{
+    const int count = int ( table.size () / 4 );
+    const auto span = qFromLittleEndian<quint32> ( table.constData () );
+    std::vector<quint64> offsets ( count + 1 );
+    for ( int i = 1; i < count; ++i )
+        offsets[ i ] = offsets[ i - 1 ] + qFromLittleEndian<quint32> ( table.constData () + 4 * i );
+    offsets[ count ] = item.packed;
+
+    std::atomic<int> cursor{ 0 };
+    int next = 0;
+    std::mutex order;
+    std::condition_variable ready;
+    std::exception_ptr failure;
+    auto decode = [ & ]
+    {
+        const WorkerPreference preference;
+        try
+        {
+            const std::unique_ptr<libdeflate_decompressor, decltype ( &libdeflate_free_decompressor )> codec (
+                libdeflate_alloc_decompressor (), libdeflate_free_decompressor
+            );
+            if ( !codec )
+                throw Error{ "无法分配解压缓冲区。" };
+            auto buffer = std::make_unique_for_overwrite<uchar[]> ( span );
+            for ( ;; )
+            {
+                const int i = cursor.fetch_add ( 1, std::memory_order_relaxed );
+                if ( i >= count )
+                    break;
+                const auto* src = data + offsets[ i ];
+                const auto packed = size_t ( offsets[ i + 1 ] - offsets[ i ] );
+                const auto raw = size_t ( std::min<qint64> ( span, item.size - qint64 ( i ) * span ) );
+                size_t used = 0;
+                if ( i != count - 1 )
+                {
+                    if ( az_inflate_sync ( codec.get (), src, packed, buffer.get (), raw ) != LIBDEFLATE_SUCCESS )
+                        throw InvalidRestart{};
+                }
+                else if ( libdeflate_deflate_decompress_ex (
+                              codec.get (), src, packed, buffer.get (), raw, &used, nullptr
+                          ) != LIBDEFLATE_SUCCESS || used != packed )
+                    throw InvalidRestart{};
+                const auto crc = libdeflate_crc32 ( 0, buffer.get (), raw );
+                std::unique_lock guard ( order );
+                ready.wait ( guard, [ & ] { return failure || i == next; } );
+                if ( failure )
+                    return;
+                write ( buffer.get (), qint64 ( raw ), crc );
+                ++next;
+                guard.unlock ();
+                ready.notify_all ();
+            }
+        }
+        catch ( ... )
+        {
+            std::lock_guard guard ( order );
+            if ( !failure )
+                failure = std::current_exception ();
+            ready.notify_all ();
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        threads.reserve ( workers - 1 );
+        for ( int i = 1; i < workers; ++i )
+            threads.emplace_back ( decode );
+        decode ();
+    }
+    if ( failure )
+        std::rethrow_exception ( failure );
+}
+
 // Entries larger than the decode budget stay local and use bounded buffers.
 // An empty output path requests verification only, with no temporary files.
 template <typename Report>
-void streamFile (
+int streamFile (
     const QString&        path,
     const QString&        archive,
     const uchar*          data,
     const Entry&          item,
     [[maybe_unused]] bool preallocate,
-    Report                report
+    Report                report,
+    const QByteArray&     restarts = {},
+    int                   workers = 1
 )
 {
 #ifdef Q_OS_LINUX
@@ -169,55 +299,75 @@ void streamFile (
     if ( !verify && preallocate )
         reserveOutput ( out, item.size );
 #endif
-    qint64  left  = item.size;
+    qint64  left  = item.size, reported = 0;
     quint32 crc   = 0;
-    auto    write = [ & ] ( const uchar* src, qint64 n )
+    auto    write = [ & ] ( const uchar* src, qint64 n, quint32 segmentCrc = 0 )
     {
         if ( n > left )
             throw Error{ "解压长度与目录不一致。", item.path };
         if ( !verify && n && out.write ( reinterpret_cast<const char*> ( src ), n ) != n )
             throw Error{ "写入文件失败。", path + "\n" + out.errorString () };
-        crc = libdeflate_crc32 ( crc, src, size_t ( n ) );
+        crc = workers > 1 ? quint32 ( crc32_combine ( crc, segmentCrc, n ) )
+                          : libdeflate_crc32 ( crc, src, size_t ( n ) );
         left -= n;
-        report ( n );
+        const qint64 done = item.size - left;
+        report ( std::max<qint64> ( 0, done - reported ) );
+        reported = std::max ( done, reported );
     };
-    if ( item.deflated )
+    if ( workers > 1 )
     {
-        z_stream z{};
-        if ( inflateInit2 ( &z, -MAX_WBITS ) != Z_OK )
-            throw Error{ "无法创建流式解压器。" };
-        struct End
+        try
         {
-            z_stream* s;
-            ~End ()
-            {
-                inflateEnd ( s );
-            }
-        } end{ &z };
-        auto   block = std::make_unique_for_overwrite<uchar[]> ( blockBytes );
-        qint64 input = item.packed;
-        for ( ;; )
-        {
-            if ( !z.avail_in && input )
-            {
-                z.avail_in = uInt ( std::min ( input, chunk ) );
-                z.next_in  = const_cast<uchar*> ( data );
-                input -= z.avail_in;
-                data += z.avail_in;
-            }
-            z.next_out    = block.get ();
-            z.avail_out   = uInt ( blockBytes );
-            const auto rc = inflate ( &z, Z_NO_FLUSH );
-            if ( rc != Z_OK && rc != Z_STREAM_END )
-                throw Error{ "压缩数据损坏。", item.path };
-            write ( block.get (), blockBytes - z.avail_out );
-            if ( rc == Z_STREAM_END )
-                break;
+            inflateSegments ( data, item, restarts, workers, write );
         }
-        if ( input || z.avail_in )
-            throw Error{ "压缩长度与目录不一致。", item.path };
+        catch ( const InvalidRestart& )
+        {
+            // An editor can recompress a standard member and preserve its old
+            // extra fields. Retry only bad split points, never I/O or cancellation.
+            // Workers have joined and the only output is our private stage.
+            if ( !verify && !out.seek ( 0 ) )
+                throw Error{ "无法重写解压文件。", path };
+            workers = 1;
+            left = item.size;
+            crc = 0;
+        }
     }
-    else if ( verify )
+    if ( item.deflated && workers == 1 )
+    {
+        std::unique_ptr<libdeflate_decompressor, decltype ( &libdeflate_free_decompressor )> codec (
+            libdeflate_alloc_decompressor (), libdeflate_free_decompressor
+        );
+        if ( !codec )
+            throw Error{ "无法分配解压缓冲区。" };
+        auto block = std::make_unique_for_overwrite<uchar[]> ( blockBytes );
+        struct Sink
+        {
+            decltype ( write )& sink;
+            std::exception_ptr  error;
+        } sink{ write, {} };
+        const auto result = az_inflate_stream (
+            codec.get (), data, size_t ( item.packed ), block.get (), size_t ( blockBytes ), &sink,
+            [] ( void* opaque, const void* bytes, size_t n ) noexcept
+            {
+                auto& target = *static_cast<Sink*> ( opaque );
+                try
+                {
+                    target.sink ( static_cast<const uchar*> ( bytes ), qint64 ( n ) );
+                    return 1;
+                }
+                catch ( ... )
+                {
+                    target.error = std::current_exception ();
+                    return 0;
+                }
+            }
+        );
+        if ( sink.error )
+            std::rethrow_exception ( sink.error );
+        if ( result != LIBDEFLATE_SUCCESS )
+            throw Error{ "压缩数据损坏或长度与目录不一致。", item.path };
+    }
+    else if ( !item.deflated && verify )
     {
         while ( left )
         {
@@ -226,7 +376,7 @@ void streamFile (
             data += n;
         }
     }
-    else
+    else if ( !item.deflated )
     {
         // Reuse a sequential read buffer instead of faulting the input mapping
         // a second time during a large, uncompressed copy on Windows.
@@ -245,8 +395,10 @@ void streamFile (
     }
     if ( left || crc != item.dataCrc )
         throw Error{ "压缩内容或 CRC 校验失败。", item.path };
+    // A stale restart table retries serially. Count only completed parallel segments.
+    const int segments = workers > 1 ? int ( restarts.size () / 4 ) : 0;
     if ( verify )
-        return;
+        return segments;
     if ( !out.flush () )
         throw Error{ "写入文件失败。", path };
     if ( item.modifiedMs )
@@ -257,6 +409,7 @@ void streamFile (
     out.close ();
     if ( out.error () != QFileDevice::NoError )
         throw Error{ "写入文件失败。", path };
+    return segments;
 }
 
 } // namespace
@@ -408,6 +561,7 @@ bool readZip ( Archive& a, const Engine& engine )
     std::vector<std::pair<quint64, quint64>> ranges;
     ranges.reserve ( d.count );
     QList<Entry> items;
+    QHash<quint64, QByteArray> restarts;
     items.reserve ( d.count );
     bool macNames = false;
     // Bind the local zone once per archive. Resolving the system zone for
@@ -426,6 +580,12 @@ bool readZip ( Archive& a, const Engine& engine )
             return false;
         if ( state != AZ_OK )
             throw Error{ "ZIP 文件头或数据范围不一致。" };
+        if ( r.method == 8 && r.size > chunk )
+        {
+            auto table = restartTable ( map.data + pos, r );
+            if ( !table.isEmpty () )
+                restarts.insert ( r.offset, std::move ( table ) );
+        }
         ranges.emplace_back ( r.start, r.end );
         pos = r.next;
         QByteArrayView name ( reinterpret_cast<const char*> ( r.name ), qsizetype ( r.name_len ) );
@@ -510,6 +670,7 @@ bool readZip ( Archive& a, const Engine& engine )
         if ( ranges[ i ].first < ranges[ i - 1 ].second )
             throw Error{ "ZIP 条目数据重叠，无法安全解压。" };
     a.entries   = std::move ( items );
+    a.zipRestarts = std::move ( restarts );
     a.format    = "zip";
     a.nativeZip = true;
     a.macNames  = macNames;
@@ -620,7 +781,9 @@ static void verifyIndex ( const Archive& a, const uchar* data, const Engine& eng
         throw Error{ "ZIP 中央目录不完整。", a.path };
 }
 
-static int processZip ( const Archive& a, const QList<int>& indices, const QString* destination, const Engine& engine )
+static int processZip (
+    const Archive& a, const QList<int>& indices, const QString* destination, const Engine& engine, int* deflateSegments
+)
 {
     ZipMap map ( a );
     if ( !map.data )
@@ -634,6 +797,23 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     files.reserve ( jobs );
     QSet<QString> folders;
     const auto    memory = std::min ( workerMemory, qint64 ( std::max ( 1, engine.memoryMiB ) ) * chunk );
+    const int threadLimit = std::min (
+        std::max ( QThread::idealThreadCount (), 1 ), engine.threads > 0 ? std::min ( engine.threads, 32 ) : 10
+    );
+    QList<std::pair<int, int>> segmented;
+    auto segmentWorkers = [ & ] ( const Entry& e )
+    {
+        // Prefer the existing whole-member pool for many independent files
+        // that already fit in the memory budget together.
+        if ( !e.deflated || threadLimit <= 1 || a.zipRestarts.isEmpty ()
+             || ( jobs >= threadLimit && a.zipRestarts.size () >= threadLimit && e.size <= memory / threadLimit ) )
+            return 1;
+        const auto it = a.zipRestarts.constFind ( e.dataOffset );
+        if ( it == a.zipRestarts.cend () )
+            return 1;
+        const auto span = qFromLittleEndian<quint32> ( it->constData () );
+        return std::min ( { threadLimit, int ( it->size () / 4 ), int ( memory / span ) } );
+    };
 #ifdef Q_OS_LINUX
     // Keep the full worker pool budget, but avoid faulting a large anonymous
     // buffer for one member when the staged file can be written in chunks.
@@ -654,8 +834,8 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                 memberLimit = only.size;
         }
     }
-    // Single-file verify can use libdeflate up to the configured memory budget
-    // instead of falling back to single-threaded zlib streaming above 64 MiB.
+    // Single-file tests can inflate the whole member in one pass when
+    // its output fits the budget, without sliding the history window.
     if ( verify && jobs == 1 && sizeof ( void* ) == 8 )
     {
         const auto& only = a.entries.at ( 0 );
@@ -679,9 +859,15 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
         const auto& e = a.entries.at ( i );
         if ( !e.folder )
         {
-            files.append ( i );
+            const auto workers = segmentWorkers ( e );
+            if ( workers > 1 )
+                segmented.emplaceBack ( i, workers );
+            else
+            {
+                files.append ( i );
+                largest = std::max ( largest, needed ( i ) );
+            }
             bytes += e.size;
-            largest = std::max ( largest, needed ( i ) );
             if ( e.deflated && e.size > memberLimit )
                 ++streamed;
         }
@@ -744,7 +930,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
             throw Error{ "无法创建文件夹。", base + folder };
     }
 #endif
-    if ( files.isEmpty () )
+    if ( files.isEmpty () && segmented.isEmpty () )
     {
         if ( verify && engine.progress )
             engine.progress ( 100, a.name () );
@@ -753,11 +939,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
 
     // A single read-only mapping plus one reusable output buffer per worker.
     // Bound the sum of buffer capacities even for very uneven member sizes.
-    int count = std::min (
-        { std::max ( QThread::idealThreadCount (), 1 ),
-            engine.threads > 0 ? std::min ( engine.threads, 32 ) : 10,
-            int ( files.size () ) }
-    );
+    int count = std::min ( threadLimit, int ( files.size () ) );
     // Allocate the largest entries first. With descending sizes, each worker's
     // first item bounds its buffer, so we only need to budget the top N.
     const bool uneven   = largest * count > memory;
@@ -812,16 +994,23 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     // directories. Keep several runs per worker for load balancing.
     int batch = 1;
 #ifdef Q_OS_WIN
-    if ( !uneven && count > 1 && folders.size () > 1 && files.size () >= count * 8
-         && std::all_of (
-             files.cbegin (),
-             files.cend (),
-             [ & ] ( int i )
-             {
-                 return a.entries.at ( i ).size <= 64 * 1024;
-             }
-         ) )
-        batch = std::min ( 64, int ( files.size () ) / ( count * 4 ) );
+    if ( !uneven && count > 1 && folders.size () > 1 && files.size () >= count * 8 )
+    {
+        const auto large = [ & ] ( int i ) { return a.entries.at ( i ).size > 64 * 1024; };
+        const int bigger = int ( std::count_if ( files.cbegin (), files.cend (), large ) );
+        const int small = int ( files.size () ) - bigger;
+        if ( small >= count * 8 && small >= bigger )
+        {
+            // A few larger members should not disable directory locality
+            // for the entire archive. Claim those individually first.
+            if ( bigger )
+            {
+                std::stable_partition ( files.begin (), files.end (), large );
+                heavyEnd = bigger;
+            }
+            batch = std::min ( 64, small / ( count * 4 ) );
+        }
+    }
 #endif
 #ifdef Q_OS_WIN
     // Faulting a large input view and tearing it down after the workers join
@@ -870,7 +1059,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
         if ( !engine.progress )
             return;
         const auto current = done.fetch_add ( add, std::memory_order_relaxed ) + add;
-        const auto total   = quint64 ( bytes ) + quint64 ( files.size () );
+        const auto total   = quint64 ( bytes ) + quint64 ( files.size () + segmented.size () );
         const int  percent =
             current == total ? 100 : std::min ( 99, int ( 100.0 * double ( current ) / double ( total ) ) );
         if ( percent <= previous.load ( std::memory_order_relaxed ) )
@@ -882,8 +1071,33 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
             engine.progress ( percent, name );
         }
     };
+    // Run one large member at a time so its buffers and threads never
+    // multiply the whole-member pool's memory or concurrency limits.
+    for ( const auto& [ index, workers ] : std::as_const ( segmented ) )
+    {
+        if ( engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        const auto& e = a.entries.at ( index );
+        const int decoded = streamFile (
+            verify ? QString () : base + e.path, a.source (), map.data + e.dataOffset, e, engine.preallocate,
+            [ & ] ( qint64 n )
+            {
+                if ( engine.cancelled && engine.cancelled () )
+                    throw Error{ "已取消", {}, Error::Cancelled };
+                advance ( quint64 ( n ), e.path );
+            },
+            a.zipRestarts.constFind ( e.dataOffset ).value (), workers
+        );
+        if ( deflateSegments )
+            *deflateSegments += decoded;
+        advance ( 1, e.path );
+    }
+    if ( files.isEmpty () )
+        return streamed;
+
     auto worker = [ & ] ( bool takeHeavy )
     {
+        const WorkerPreference preference;
         try
         {
             const std::unique_ptr<libdeflate_decompressor, decltype ( &libdeflate_free_decompressor )> codec (
@@ -913,7 +1127,7 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
                         next = cursor.fetch_add ( batch, std::memory_order_relaxed );
                     if ( next >= files.size () )
                         break;
-                    end = std::min ( next + batch, int ( files.size () ) );
+                    end = std::min ( next + ( takeHeavy ? 1 : batch ), int ( files.size () ) );
                 }
                 if ( engine.cancelled && engine.cancelled () )
                     throw Error{ "已取消", {}, Error::Cancelled };
@@ -1019,14 +1233,16 @@ static int processZip ( const Archive& a, const QList<int>& indices, const QStri
     return streamed;
 }
 
-int testZip ( const Archive& a, const Engine& engine )
+int testZip ( const Archive& a, const Engine& engine, int* deflateSegments )
 {
-    return processZip ( a, {}, nullptr, engine );
+    return processZip ( a, {}, nullptr, engine, deflateSegments );
 }
 
-int unpackZip ( const Archive& a, const QList<int>& indices, const QString& destination, const Engine& engine )
+int unpackZip (
+    const Archive& a, const QList<int>& indices, const QString& destination, const Engine& engine, int* deflateSegments
+)
 {
-    return processZip ( a, indices, &destination, engine );
+    return processZip ( a, indices, &destination, engine, deflateSegments );
 }
 
 } // namespace az::detail

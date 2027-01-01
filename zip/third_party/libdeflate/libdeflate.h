@@ -91,6 +91,17 @@ libdeflate_deflate_compress(struct libdeflate_compressor *compressor,
 			    void *out, size_t out_nbytes_avail);
 
 /*
+ * AstraZip extension. Emit a non-final, byte-aligned raw DEFLATE prefix
+ * terminated by an empty stored block. Append another prefix or one final
+ * libdeflate_deflate_compress() result. Allow six bytes beyond the regular
+ * compression bound. As above, 0 means insufficient output space.
+ */
+LIBDEFLATEAPI size_t
+libdeflate_deflate_compress_sync(struct libdeflate_compressor *compressor,
+				 const void *in, size_t in_nbytes,
+				 void *out, size_t out_nbytes_avail);
+
+/*
  * libdeflate_deflate_compress_bound() returns a worst-case upper bound on the
  * number of bytes of compressed data that may be produced by compressing any
  * buffer of length less than or equal to 'in_nbytes' using

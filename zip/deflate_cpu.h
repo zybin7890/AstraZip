@@ -10,6 +10,7 @@ struct DeflateApi
     decltype ( &libdeflate_free_compressor )        release;
     decltype ( &libdeflate_deflate_compress_bound ) bound;
     decltype ( &libdeflate_deflate_compress )       compress;
+    decltype ( &libdeflate_deflate_compress_sync )  compressSync;
 };
 
 #ifdef ASTRA_DEFLATE_AVX2
@@ -19,6 +20,7 @@ extern "C"
     decltype ( libdeflate_free_compressor )        az_avx2_free_compressor;
     decltype ( libdeflate_deflate_compress_bound ) az_avx2_deflate_compress_bound;
     decltype ( libdeflate_deflate_compress )       az_avx2_deflate_compress;
+    decltype ( libdeflate_deflate_compress_sync )  az_avx2_deflate_compress_sync;
 }
 #endif
 
@@ -29,14 +31,16 @@ inline const DeflateApi& deflateApi ()
         libdeflate_alloc_compressor,
         libdeflate_free_compressor,
         libdeflate_deflate_compress_bound,
-        libdeflate_deflate_compress
+        libdeflate_deflate_compress,
+        libdeflate_deflate_compress_sync
     };
 #ifdef ASTRA_DEFLATE_AVX2
     static constexpr DeflateApi avx2{
         az_avx2_alloc_compressor,
         az_avx2_free_compressor,
         az_avx2_deflate_compress_bound,
-        az_avx2_deflate_compress
+        az_avx2_deflate_compress,
+        az_avx2_deflate_compress_sync
     };
     // The compiler runtime checks CPU support and OS support for YMM state.
     static const auto& selected =

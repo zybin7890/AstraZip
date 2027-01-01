@@ -1,5 +1,6 @@
 #include "adaptive.h"
 #include "archive.h"
+#include "zip_restart.h"
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
 #include "third_party/libdeflate/libdeflate.h"
 #include "third_party/lzma/Alloc.h"
@@ -22,6 +23,7 @@
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <QTest>
+#include <QThread>
 #include <thread>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -2873,6 +2875,12 @@ private slots:
             write ( it.value ().last (), QByteArray ( it.key (), 'b' ) );
         }
         QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=2m:d=2m:mc=16:fb=128:pb=0:lc=4" ) );
+        // Equal forwarding headers should not serialize an entire SDK.
+        const auto small = samples.take ( 4100 );
+        for ( const auto& path : small )
+            write ( path, QByteArray ( 64, 'x' ) );
+        samples.insert ( 64, small );
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=4m:d=4m:mc=64:fb=128:pb=0:lc=4" ) );
         write ( pair.last (), bytes ( pair.first () ) );
         QCOMPARE ( method (), QStringLiteral ( "LZMA2:mc=8:fb=128:pb=0:lc=4:mf=bt3" ) );
         QVERIFY ( QFile::remove ( pair.last () ) );
@@ -3522,6 +3530,57 @@ private slots:
             QFAIL ( qPrintable ( e.message + " " + e.detail ) );
         }
     }
+    void indexedDeflate_data ()
+    {
+        QTest::addColumn<int> ( "level" );
+        QTest::newRow ( "standard" ) << 5;
+        QTest::newRow ( "maximum" ) << 9;
+    }
+    void indexedDeflate ()
+    {
+        QFETCH ( int, level );
+        try
+        {
+            // All three quick probes hit noise. A mixed file still has to
+            // compress, and a short final segment must finish the same stream.
+            constexpr int MiB = 1024 * 1024;
+            QByteArray raw ( 16 * MiB + 513, 'A' );
+            QRandomGenerator random ( 497 );
+            constexpr int sample = 64 * 1024;
+            for ( int i = 0; i < 3; ++i )
+            {
+                const auto offset = i * ( ( raw.size () - sample ) / 2 );
+                for ( int j = 0; j < sample; ++j )
+                    raw[ offset + j ] = char ( random.generate () );
+            }
+            const auto path = f ( "segments.bin" );
+            write ( path, raw );
+            Pack plan{ f ( QString ( "segments-%1.zip" ).arg ( level ) ), { path } };
+            plan.level = level;
+            plan.threads = 4;
+            Engine reader;
+            reader.threads = 4;
+            reader.memoryMiB = 64;
+            const auto archive = reader.open ( reader.create ( plan ) );
+            QVERIFY ( archive.nativeZip && archive.size < MiB );
+            const auto& item = archive.entry ( "segments.bin" );
+            QVERIFY ( item.deflated );
+            QCOMPARE ( archive.zipRestarts.value ( item.dataOffset ).size (), 12 );
+            for ( int workers : { 1, 4 } )
+            {
+                reader.threads = workers;
+                const auto out = f ( QString ( "segments-%1-%2" ).arg ( level ).arg ( workers ) );
+                const auto stats = reader.extract ( archive, { out, {} } );
+                QCOMPARE ( stats.written, 1 );
+                QCOMPARE ( stats.deflateSegments, workers > 1 && QThread::idealThreadCount () > 1 ? 3 : 0 );
+                QCOMPARE ( bytes ( out + "/segments.bin" ), raw );
+            }
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void mixedSizeZip ()
     {
         try
@@ -3661,7 +3720,7 @@ private slots:
         // Independent raw Deflate fixtures. Both headers deliberately agree,
         // so the decoder itself must check byte consumption, output size and CRC.
         const auto path    = f ( "native-test.zip" );
-        auto       fixture = [ & ] ( QByteArray name, QByteArray packed, quint32 size, quint32 crc )
+        auto       fixture = [ & ] ( QByteArray name, QByteArray packed, quint32 size, quint32 crc, QByteArray extra = {} )
         {
             QByteArray  raw;
             QDataStream out ( &raw, QIODevice::WriteOnly );
@@ -3672,9 +3731,10 @@ private slots:
             out.writeRawData ( name.constData (), name.size () );
             out.writeRawData ( packed.constData (), packed.size () );
             const auto central = quint32 ( raw.size () );
-            out << 0x02014b50u << v << v << flags << method << 0u << crc << bytes << size << length << 0u << 0u << 0u
-                << 0u;
+            out << 0x02014b50u << v << v << flags << method << 0u << crc << bytes << size << length
+                << quint16 ( extra.size () ) << quint16 ( 0 ) << 0u << 0u << 0u;
             out.writeRawData ( name.constData (), name.size () );
+            out.writeRawData ( extra.constData (), extra.size () );
             const auto span = quint32 ( raw.size () ) - central;
             out << 0x06054b50u << 0u << quint16 ( 1 ) << quint16 ( 1 ) << span << central << quint16 ( 0 );
             write ( path, raw );
@@ -3714,6 +3774,66 @@ private slots:
             reject ( fixture ( "item", abc.chopped ( 1 ), 3, crc ) );
             reject ( fixture ( "folder/", empty + "!", 0, 0 ) );
             reject ( fixture ( "folder/", abc, 0, 0 ) );
+
+            // Independent method-8 stream: 32 stored blocks, an aligned
+            // non-final empty block and a short final Huffman block.
+            const auto part = QByteArray ( 32768, 'A' );
+            const auto raw = part.repeated ( 32 ) + "abc";
+            auto prefix = ( QByteArray::fromHex ( "000080ff7f" ) + part ).repeated ( 32 );
+            prefix += QByteArray::fromHex ( "000000ffff" );
+            const quint32 fullCrc = libdeflate_crc32 ( 0, raw.constData (), raw.size () );
+            auto extra = detail::zipRestartExtra (
+                raw.size (), prefix.size () + abc.size (), 1024 * 1024, { quint32 ( prefix.size () ) }
+            );
+            const auto good = fixture ( "item.bin", prefix + abc, raw.size (), fullCrc, extra );
+            QCOMPARE ( good.zipRestarts.size (), 1 );
+            Engine reader;
+            reader.threads = 2;
+            reader.memoryMiB = 2;
+            int segments = 0;
+            QCOMPARE ( reader.test ( good, {}, nullptr, &segments ), 0 );
+            QCOMPARE ( segments, QThread::idealThreadCount () > 1 ? 2 : 0 );
+            const auto out = f ( "restart" );
+            QCOMPARE ( reader.extract ( good, { out, {} } ).written, 1 );
+            QCOMPARE ( bytes ( out + "/item.bin" ), raw );
+            write ( out + "/item.bin", "preserve" );
+            if ( QThread::idealThreadCount () > 1 )
+            {
+                std::atomic_bool stop{ false };
+                reader.progress = [ & ] ( int value, const QString& name )
+                {
+                    if ( name == "item.bin" && value > 0 && value < 100 )
+                        stop = true;
+                };
+                reader.cancelled = [ & ] { return stop.load (); };
+                QVERIFY ( fails ( [ & ] { reader.extract ( good, { out, {}, Conflict::Replace } ); }, Error::Cancelled ) );
+                QCOMPARE ( bytes ( out + "/item.bin" ), QByteArray ( "preserve" ) );
+                reader.cancelled = {};
+                reader.progress = {};
+            }
+            const auto wrongCrc = fixture ( "item.bin", prefix + abc, raw.size (), fullCrc ^ 1, extra );
+            QVERIFY ( fails ( [ & ] { reader.extract ( wrongCrc, { out, {}, Conflict::Replace } ); } ) );
+            QCOMPARE ( bytes ( out + "/item.bin" ), QByteArray ( "preserve" ) );
+            reject ( fixture ( "item.bin", prefix + abc + "!", raw.size (), fullCrc, extra ) );
+            reject ( fixture ( "item.bin", prefix + abc.chopped ( 1 ), raw.size (), fullCrc, extra ) );
+            auto earlyEnd = prefix;
+            earlyEnd[ earlyEnd.size () - 5 ] = 1;
+            reject ( fixture ( "item.bin", earlyEnd + abc, raw.size (), fullCrc, extra ) );
+            // A ZIP editor can keep the extra field after rewriting Deflate.
+            // A valid member must survive a well-formed but stale split point.
+            const auto stale = detail::zipRestartExtra (
+                raw.size (), prefix.size () + abc.size (), 1024 * 1024, { quint32 ( prefix.size () - 1 ) }
+            );
+            const auto edited = fixture ( "item.bin", prefix + abc, raw.size (), fullCrc, stale );
+            QCOMPARE ( edited.zipRestarts.size (), 1 );
+            QCOMPARE ( reader.test ( edited, {}, nullptr, &segments ), 0 );
+            QCOMPARE ( segments, 0 );
+            QCOMPARE ( reader.extract ( edited, { out, {}, Conflict::Replace } ).written, 1 );
+            QCOMPARE ( bytes ( out + "/item.bin" ), raw );
+            extra.back () ^= 1;
+            const auto damagedHint = fixture ( "item.bin", prefix + abc, raw.size (), fullCrc, extra );
+            QVERIFY ( damagedHint.zipRestarts.isEmpty () );
+            QCOMPARE ( reader.test ( damagedHint ), 0 );
         }
         catch ( const Error& e )
         {

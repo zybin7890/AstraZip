@@ -951,11 +951,30 @@ struct libdeflate_decompressor {
 	u16 sorted_syms[DEFLATE_MAX_NUM_SYMS];
 
 	bool static_codes_loaded;
+	bool astra_expect_sync; /* AstraZip: bounded, non-final ZIP segment */
 	unsigned litlen_tablebits;
+	int (*astra_write)(void *, const void *, size_t);
+	void *astra_opaque;
 
 	/* The free() function for this struct, chosen at allocation time */
 	free_func_t free_func;
 };
+
+/* A normal Deflate stream may refer to the preceding 32 KiB even when
+ * crossing block boundaries. Keep that suffix in the work buffer until
+ * the next flush. No boundary scan or reset of the bit reader is needed. */
+static bool
+astra_slide_window(struct libdeflate_decompressor *d, u8 *out, u8 **next)
+{
+	size_t n = (size_t)(*next - out);
+
+	if (n <= DEFLATE_MAX_MATCH_OFFSET ||
+	    !d->astra_write(d->astra_opaque, out, n - DEFLATE_MAX_MATCH_OFFSET))
+		return false;
+	memmove(out, *next - DEFLATE_MAX_MATCH_OFFSET, DEFLATE_MAX_MATCH_OFFSET);
+	*next = out + DEFLATE_MAX_MATCH_OFFSET;
+	return true;
+}
 
 /*****************************************************************************
  *                         Main decompression routine
@@ -1085,6 +1104,45 @@ libdeflate_deflate_decompress(struct libdeflate_decompressor *d,
 	return libdeflate_deflate_decompress_ex(d, in, in_nbytes,
 						out, out_nbytes_avail,
 						NULL, actual_out_nbytes_ret);
+}
+
+/* AstraZip private entry point. Unlike the public API, require a complete
+ * non-final sync flush, at exactly the given input and output lengths. */
+enum libdeflate_result
+az_inflate_sync(struct libdeflate_decompressor *d, const void *in,
+		size_t in_nbytes, void *out, size_t out_nbytes)
+{
+	enum libdeflate_result result;
+
+	d->astra_expect_sync = true;
+	result = libdeflate_deflate_decompress_ex(d, in, in_nbytes,
+						 out, out_nbytes, NULL, NULL);
+	d->astra_expect_sync = false;
+	return result;
+}
+
+/* AstraZip streaming entry point. The sink checks the uncompressed length
+ * and CRC. Reject trailing compressed data, including after the final block. */
+enum libdeflate_result
+az_inflate_stream(struct libdeflate_decompressor *d, const void *in, size_t n,
+		  void *buf, size_t capacity, void *opaque,
+		  int (*write)(void *, const void *, size_t))
+{
+	size_t used, tail;
+	enum libdeflate_result result;
+
+	if (!write || capacity < 131072)
+		return LIBDEFLATE_INSUFFICIENT_SPACE;
+	d->astra_opaque = opaque;
+	d->astra_write = write;
+	result = libdeflate_deflate_decompress_ex(d, in, n, buf, capacity, &used, &tail);
+	d->astra_write = NULL;
+	d->astra_opaque = NULL;
+	if (result != LIBDEFLATE_SUCCESS)
+		return result;
+	if (used != n || !write(opaque, buf, tail))
+		return LIBDEFLATE_BAD_DATA;
+	return LIBDEFLATE_SUCCESS;
 }
 
 LIBDEFLATEAPI struct libdeflate_decompressor *

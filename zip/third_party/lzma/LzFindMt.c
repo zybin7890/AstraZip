@@ -845,6 +845,10 @@ static THREAD_FUNC_DECL BtThreadFunc2(void *p)
 {
   Byte allocaDummy[0x180];
   unsigned i = 0;
+  #ifdef AZ_PREFER_PERFORMANCE_CORES
+  extern void azPreferEncoderThread(unsigned);
+  azPreferEncoderThread(0);
+  #endif
   for (i = 0; i < 16; i++)
     allocaDummy[i] = (Byte)0;
   if (allocaDummy[0] == 0)

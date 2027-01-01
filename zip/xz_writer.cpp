@@ -359,17 +359,25 @@ bool writeFastXz (
         tuned = 128 * MiB;
         defaults.lzmaProps.mc = 6;
     }
-    // Use the same long history as the large structured 7z profile.
-    const bool wide = structured && level == 9 && size >= 2048 * MiB && threads >= 8 && tuned == 128 * MiB
-                    && budget >= 8192 * MiB && engine.maxDictionaryGiB >= 2;
-    if ( wide )
+    // Use the same history as 7z, accounting for the XZ output bound
+    // and the extra input/output pair held by this pipeline.
+    WideLzmaPlan plan;
+    if ( structured && level == 9 && size >= 2048 * MiB && threads >= 8 && tuned == 128 * MiB )
     {
-        tuned = 256 * MiB;
-        auto& lz = defaults.lzmaProps;
-        lz.dictSize = 152 * MiB;
-        lz.fb = 96;
-        lz.mc = 8;
+        constexpr qint64 block = 256 * MiB;
+        const qint64 pair = block + encodedLimit ( block );
+        plan = wideLzmaPlan ( threads / 2, budget, engine.maxDictionaryGiB * 1024 * MiB,
+                              pair + 32 * MiB, pair + MiB );
+        if ( plan.workers )
+        {
+            tuned = block;
+            auto& lz = defaults.lzmaProps;
+            lz.dictSize = plan.dictionary;
+            lz.fb = plan.fastBytes;
+            lz.mc = plan.cycles;
+        }
     }
+    const bool wide = plan.workers != 0;
     const int perBlock = !splitCode && level >= 5 && threads >= 2 && defaults.lzmaProps.btMode != 0 ? 2 : 1;
     // A single worker gains nothing by resetting its dictionary. Preserve
     // one continuous stream for that case, delegating very large inputs.
@@ -386,16 +394,6 @@ bool writeFastXz (
         props.reduceSize = UInt64 ( bytes );
         return 12 * qint64 ( LzmaEncProps_GetDictSize ( &props ) ) + 3 * bytes + 32 * MiB;
     };
-    if ( wide )
-    {
-        // A larger dictionary is worthwhile only if we can keep the same
-        // parallelism (up to five BT4 jobs) and one spare output slot.
-        const qint64 spare = tuned + encodedLimit ( tuned ) + MiB;
-        const auto workers = std::min<qint64> ( { 5, threads / perBlock, ( budget - spare ) / cost ( tuned ) } );
-        defaults.lzmaProps.dictSize = 192 * MiB;
-        if ( workers * cost ( tuned ) + spare > budget )
-            defaults.lzmaProps.dictSize = 152 * MiB;
-    }
     // The file sizes exclude TAR headers and padding. Thousands of short
     // members can push the stream past size + 1 MiB and reset the dictionary.
     // Materialize only a TAR that fits one ordinary XZ block. Release the
@@ -411,6 +409,8 @@ bool writeFastXz (
     const qint64 blockCount = wrapped && !singleTar ? 16 : 1 + std::max<qint64> ( 0, size - 1 ) / chunk;
     const qint64 worker = cost ( chunk );
     int count = int ( std::min<qint64> ( { threads / perBlock, budget / worker, blockCount } ) );
+    if ( wide )
+        count = std::min ( count, plan.workers );
     if ( count < 1 || ( count == 1 && size > chunk ) )
         return false;
     int capacity = count;

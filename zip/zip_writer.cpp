@@ -793,7 +793,10 @@ struct Job
                     fast.run ( 1, input, output, false, last );
                     // Random-looking periodic data can still have many matches.
                     // Re-encode a strongly compressible chunk at its normal level.
-                    quick = output.size () * 10 >= input.size () * 9;
+                    // Skewed byte distributions may have few string matches.
+                    // At the highest level, also optimize their Huffman blocks.
+                    const int cutoff = level == 12 ? 99 : 90;
+                    quick = output.size () * 100 >= input.size () * cutoff;
                 }
                 if ( !quick )
                     deflated = encoder.run ( level, input, output, automatic && first && last, last, mode == ChunkMode::Local );
@@ -1109,7 +1112,7 @@ public:
             // Reserve scratch space and one codec per worker, then fit
             // complete input/output pairs into the remaining ring budget.
             const int room = ( budget - 4 - ( dense ? 10 : 2 ) * threads ) * MiB;
-            capacity = std::min ( ( dense ? 2 : 3 ) * threads, room / ( 2 * block + 65536 ) );
+            capacity = std::min ( 3 * threads, room / ( 2 * block + 65536 ) );
         }
         else if ( whole && largest >= 128 * MiB && block < 4 * MiB )
         {

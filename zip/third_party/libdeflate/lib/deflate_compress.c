@@ -3967,6 +3967,64 @@ deflate_find_min_cost_path(struct libdeflate_compressor *c,
 	return cost;
 }
 
+/* A literal-heavy block can contain two distinct byte distributions.
+ * Price both codebooks and the extra block header before committing a
+ * cut. Keep the current parse and its frequencies intact if it wins. */
+static NOINLINE bool
+deflate_split_literal_block(struct libdeflate_compressor *c,
+			    struct deflate_output_bitstream *os,
+			    const u8 *begin, u32 length, u32 best_cost,
+			    bool is_final)
+{
+	struct deflate_freqs freqs = c->freqs;
+	struct deflate_codes codes = c->codes;
+	u32 left[DEFLATE_NUM_LITERALS] = {0};
+	u32 right[DEFLATE_NUM_LITERALS] = {0};
+	u32 i, pos = 0, cut = 0;
+
+	STATIC_ASSERT(MIN_BLOCK_LENGTH <= 8192);
+	for (i = 0; i < length; i++)
+		right[begin[i]]++;
+	deflate_reset_symbol_frequencies(c);
+	c->freqs.litlen[DEFLATE_END_OF_BLOCK] = 1;
+	for (i = 8192; i + 8192 <= length; i += 4096) {
+		u32 cost;
+
+		while (pos < i) {
+			const u8 sym = begin[pos++];
+
+			left[sym]++;
+			right[sym]--;
+		}
+		memcpy(c->freqs.litlen, left, sizeof(left));
+		deflate_make_huffman_codes(&c->freqs, &c->codes);
+		cost = deflate_compute_true_cost(c);
+		memcpy(c->freqs.litlen, right, sizeof(right));
+		deflate_make_huffman_codes(&c->freqs, &c->codes);
+		cost += deflate_compute_true_cost(c) + 3;
+		if (cost < best_cost) {
+			best_cost = cost;
+			cut = i;
+		}
+	}
+	if (cut) {
+		struct deflate_sequence seq = { cut, 0, 0 };
+
+		deflate_choose_all_literals(c, begin, cut);
+		deflate_flush_block(c, os, begin, cut, &seq, false);
+		if (!os->overflow) {
+			seq.litrunlen_and_length = length - cut;
+			deflate_choose_all_literals(c, begin + cut, length - cut);
+			deflate_flush_block(c, os, begin + cut, length - cut,
+					    &seq, is_final);
+		}
+		return true;
+	}
+	c->freqs = freqs;
+	c->codes = codes;
+	return false;
+}
+
 /*
  * Choose the literals and matches for the current block, then output the block.
  *
@@ -3987,10 +4045,11 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 				 struct deflate_output_bitstream *os,
 				 const u8 *block_begin, u32 block_length,
 				 const struct lz_match *cache_ptr,
-				 bool is_first_block, bool is_final_block,
+				 bool is_first_block, bool is_final_block, bool bulk,
 				 bool *used_only_literals)
 {
-	unsigned num_passes_remaining = c->p.n.max_optim_passes;
+	unsigned num_passes_remaining = bulk ? 4 : c->p.n.max_optim_passes;
+	const u32 min_gain = bulk ? 12 : c->p.n.min_improvement_to_continue;
 	u32 best_true_cost = UINT32_MAX;
 	u32 true_cost;
 	u32 only_lits_cost;
@@ -4081,8 +4140,7 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		 * If the cost didn't improve much from the previous pass, then
 		 * doing more passes probably won't be helpful, so stop early.
 		 */
-		if (true_cost + c->p.n.min_improvement_to_continue >
-		    best_true_cost)
+		if (true_cost + min_gain > best_true_cost)
 			break;
 
 		best_true_cost = true_cost;
@@ -4130,6 +4188,15 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		deflate_find_min_cost_path(c, block_length, cache_ptr);
 		deflate_set_costs_from_codes(c, &c->codes.lens);
 	}
+	/* Test splitting when an all-literal parse is within a quarter bit
+	 * per byte. Avoid the extra work on unbiased stored blocks. */
+	if (bulk && block_length >= 16384 &&
+	    only_lits_cost <= best_true_cost + block_length / 4 &&
+	    only_lits_cost < 8 * block_length - block_length / 100 &&
+	    deflate_split_literal_block(c, os, block_begin, block_length,
+			MIN(only_lits_cost, MIN(best_true_cost, true_cost)),
+			is_final_block))
+		return;
 	/* Level 12 restores the best path even for a one-bit gain.
 	 * Skip tree compaction when the literal or static path wins. */
 	if (c->compression_level == 12 &&
@@ -4211,7 +4278,11 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 	const u8 *in_next_slide =
 		in_next + MIN(in_end - in_next, MATCHFINDER_WINDOW_SIZE);
 	u32 max_len = DEFLATE_MAX_MATCH_LEN;
-	u32 nice_len = MIN(c->nice_match_length, max_len);
+	/* On large independent chunks, bound the long searches that
+	 * otherwise hold up the other workers' output. */
+	const bool bulk = c->compression_level == 12 && in_nbytes >= 524288;
+	const u32 depth = bulk ? 64 : c->max_search_depth;
+	u32 nice_len = bulk ? 112 : MIN(c->nice_match_length, max_len);
 	struct lz_match *cache_ptr = c->p.n.match_cache;
 	u32 next_hashes[2] = {0, 0};
 	bool prev_block_used_only_literals = false;
@@ -4245,7 +4316,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 			min_len = calculate_min_match_len(
 					in_block_begin,
 					in_max_block_end - in_block_begin,
-					c->max_search_depth);
+					depth);
 
 		/*
 		 * Find matches until we decide to end the block.  We end the
@@ -4294,7 +4365,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 						in_next - in_cur_base,
 						max_len,
 						nice_len,
-						c->max_search_depth,
+						depth,
 						next_hashes,
 						matches);
 				if (cache_ptr > matches)
@@ -4351,7 +4422,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 							in_cur_base,
 							in_next - in_cur_base,
 							nice_len,
-							c->max_search_depth,
+							depth,
 							next_hashes);
 					}
 					cache_ptr->length = 0;
@@ -4373,12 +4444,19 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 						  in_end))
 				continue;
 			/* Check if it would be worthwhile to end the block. */
-			if (do_end_block_check(&c->split_stats,
-					       in_next - in_block_begin, 210)) {
+			/* A high proportion of single-byte observations makes the
+			 * codebook more sensitive to changes in literal frequencies. */
+			const u32 bytes = in_next - in_block_begin;
+			const u32 observations = c->split_stats.num_observations +
+						 c->split_stats.num_new_observations;
+			const bool literal_heavy = bulk && observations * 10 > bytes * 9;
+			if (do_end_block_check(&c->split_stats, bytes,
+					       literal_heavy ? 150 : 210)) {
 				change_detected = true;
 				break;
 			}
-			/* Ending the block doesn't seem worthwhile here. */
+			if (literal_heavy && bytes >= 65535)
+				break;
 			deflate_near_optimal_merge_stats(c);
 			prev_end_block_check = in_next;
 		}
@@ -4420,7 +4498,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 			deflate_optimize_and_flush_block(
 						c, os, in_block_begin,
 						block_length, cache_ptr,
-						is_first, is_final,
+						is_first, is_final, bulk,
 						&prev_block_used_only_literals);
 			memmove(c->p.n.match_cache, cache_ptr,
 				cache_len_rewound * sizeof(*cache_ptr));
@@ -4446,7 +4524,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 			deflate_optimize_and_flush_block(
 						c, os, in_block_begin,
 						block_length, cache_ptr,
-						is_first, is_final,
+						is_first, is_final, bulk,
 						&prev_block_used_only_literals);
 			cache_ptr = &c->p.n.match_cache[0];
 			deflate_near_optimal_save_stats(c);

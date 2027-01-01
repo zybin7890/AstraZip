@@ -869,7 +869,7 @@ struct SevenMethodSpec
 
 // The largest automatic 7z profile has distinct BT4 and output queues.
 // Keep headroom for the OS and for other processes, including their commit.
-int fitStructuredWorkers ( SevenMethodSpec& spec, const Engine& engine, bool large, bool standard )
+int fitStructuredWorkers ( SevenMethodSpec& spec, const Engine& engine, int maxWideWorkers, bool standard )
 {
     const size_t cap = maxDictionaryBytes ( engine );
     size_t room = 2048 * MiB;
@@ -878,7 +878,7 @@ int fitStructuredWorkers ( SevenMethodSpec& spec, const Engine& engine, bool lar
     status.dwLength = sizeof ( status );
     if ( GlobalMemoryStatusEx ( &status ) )
     {
-        const auto physical = large || standard ? status.ullAvailPhys * 2 / 3 : status.ullAvailPhys / 2;
+        const auto physical = maxWideWorkers || standard ? status.ullAvailPhys * 2 / 3 : status.ullAvailPhys / 2;
         room = size_t ( std::min<quint64> ( { physical, status.ullAvailPageFile * 3 / 4,
                                                std::numeric_limits<size_t>::max () } ) );
     }
@@ -887,32 +887,32 @@ int fitStructuredWorkers ( SevenMethodSpec& spec, const Engine& engine, bool lar
         room = available / 2;
 #endif
     const size_t budget = std::min ( std::max ( cap, 4096 * MiB ), room );
-    // Wide BT4 jobs keep one input, the match tree and its rounded
-    // hash table per worker. Bound the output ring reserved by MtCoder.
-    if ( ( large && spec.blockBytes == 128 * MiB && cap >= 1793 * MiB )
-         || ( standard && spec.blockBytes == 64 * MiB && cap >= 1153 * MiB && budget >= 8192 * MiB ) )
+    // The 256 MiB blocks keep at least a quarter-block history. Smaller
+    // dictionaries can save a worker without going back to 128 MiB blocks.
+    if ( maxWideWorkers && spec.blockBytes == 128 * MiB )
     {
-        const size_t block = ( large ? 256 : 128 ) * MiB;
-        const size_t output = block + ( large ? 2 : 1 ) * MiB;
-        for ( int n = large ? 5 : 12; n >= ( large ? 4 : 5 ); --n )
+        constexpr size_t block = 256 * MiB;
+        constexpr size_t output = block + 2 * MiB;
+        const auto plan = wideLzmaPlan ( maxWideWorkers, budget, cap, block + 16 * MiB + output, output + 4 * MiB );
+        if ( plan.workers )
         {
-            const int outputs = large ? n + 1 : 2 * n;
-            const auto fits = [ & ] ( size_t dict )
-            {
-                const size_t worker = block + 8 * dict + std::bit_ceil ( dict ) + 16 * MiB;
-                return 4 * MiB + n * worker + outputs * output <= budget;
-            };
-            // Keep five block workers before spending more on history.
-            const size_t dict = large ? ( fits ( 192 * MiB ) ? 192 : 152 ) * MiB : 64 * MiB;
-            if ( fits ( dict ) )
-            {
-                spec.blockBytes = block;
-                spec.dictBytes  = dict;
-                spec.fb         = 96;
-                spec.mc         = large ? 8 : 6;
-                return n;
-            }
+            spec.blockBytes = block;
+            spec.dictBytes  = plan.dictionary;
+            spec.fb         = plan.fastBytes;
+            spec.mc         = plan.cycles;
+            return plan.workers;
         }
+    }
+    if ( standard && spec.blockBytes == 64 * MiB && cap >= 1153 * MiB && budget >= 8192 * MiB )
+    {
+        constexpr size_t block = 128 * MiB, dict = 64 * MiB;
+        // The normal-level pipeline queues two outputs for each worker.
+        constexpr size_t worker = block + 8 * dict + std::bit_ceil ( dict ) + 16 * MiB + 2 * ( block + MiB );
+        spec.blockBytes = block;
+        spec.dictBytes  = dict;
+        spec.fb         = 96;
+        spec.mc         = 6;
+        return int ( std::min<size_t> ( 12, ( budget - 4 * MiB ) / worker ) );
     }
     if ( spec.blockBytes == 64 * MiB )
     {
@@ -2060,9 +2060,9 @@ std::vector<size_t> planLzmaBlocks (
     const int n = int ( ( size + MiB - 1 ) / MiB );
     // Sample by content instead of absolute page alignment. A matching
     // sequence in an extent placed at a different sector can still vote.
-    // The widest dictionary can reference more input. Keep a
-    // comparable number of anchors per job by taking one in 1024 words.
-    const unsigned bits = dict >= 192 * MiB ? 10 : 8;
+    // With a long history or the shorter 128 MiB match search, a
+    // sparser set of anchors is sufficient to price the split points.
+    const unsigned bits = dict >= 192 * MiB || dict == 128 * MiB ? 10 : 8;
     const int perMiB = int ( MiB >> ( bits + 2 ) );
     std::vector<int> loss ( n + 1 );
     {
@@ -2327,7 +2327,8 @@ bool writeFastSeven (
                     if ( useCopy == SevenPages::Structured && !spec.hasMt )
                     {
                         const bool wide = totalBytes >= 2048 * MiB && maxThreads >= 8 && !s.threads && !engine.threads;
-                        const int fit = fitStructuredWorkers ( spec, engine, wide && s.level == 9, wide && s.level == 5 );
+                        const int jobs = wide && s.level == 9 ? maxThreads / 2 : 0;
+                        const int fit = fitStructuredWorkers ( spec, engine, jobs, wide && s.level == 5 );
                         if ( !s.threads && ( s.independentThreads || !engine.threads ) )
                             maxThreads = std::clamp ( cores, 1, fit * 2 );
                         else

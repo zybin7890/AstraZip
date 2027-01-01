@@ -2,6 +2,7 @@
 #include "archive.h"
 #include "zip_restart.h"
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+#include "lzma_tune.h"
 #include "third_party/libdeflate/libdeflate.h"
 #include "third_party/lzma/Alloc.h"
 #include "third_party/lzma/Lzma2Enc.h"
@@ -3645,6 +3646,93 @@ private slots:
         }
     }
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    void structuredMemoryTiers ()
+    {
+        constexpr qint64 unit = 1 << 20;
+        const auto seven = [ & ] ( int budget, int workers = 8, int limit = 12 )
+        {
+            return detail::wideLzmaPlan (
+                workers, budget * unit, limit * 1024 * unit, 530 * unit, 262 * unit
+            );
+        };
+        // Check the five- and four-worker plans, including budgets that
+        // used to drop directly from 152 MiB to 48 MiB of history.
+        QCOMPARE ( seven ( 12288 ).dictionary, 192 * unit );
+        QCOMPARE ( seven ( 12288 ).workers, 5 );
+        QCOMPARE ( seven ( 10240 ).dictionary, 128 * unit );
+        QCOMPARE ( seven ( 10240, 4 ).dictionary, 192 * unit );
+        QCOMPARE ( seven ( 8192 ).dictionary, 128 * unit );
+        QCOMPARE ( seven ( 8192 ).workers, 4 );
+        QCOMPARE ( seven ( 7168 ).dictionary, 128 * unit );
+        QCOMPARE ( seven ( 6144 ).dictionary, 128 * unit );
+        QCOMPARE ( seven ( 6144 ).workers, 3 );
+        QCOMPARE ( seven ( 5120 ).dictionary, 96 * unit );
+        QCOMPARE ( seven ( 4096 ).dictionary, 64 * unit );
+        for ( int budget = 2 * 1024; budget < 12 * 1024; budget += 32 )
+            QVERIFY ( seven ( budget + 32 ).dictionary >= seven ( budget ).dictionary );
+        QCOMPARE ( seven ( 8192, 8, 1 ).dictionary, 96 * unit );
+        QCOMPARE ( seven ( 2473 ).workers, 0 );
+        QCOMPARE ( seven ( 2474 ).workers, 2 );
+        QCOMPARE ( seven ( 12288, 1 ).workers, 0 );
+
+        // XZ needs an extra pair of buffers, including the encoded
+        // bound. Crossing this threshold must also limit the job count.
+        const qint64 pair = 520 * unit + 65536;
+        const auto xz = [ & ] ( qint64 budget )
+        {
+            return detail::wideLzmaPlan ( 12, budget, 12288 * unit, pair + 32 * unit, pair + unit );
+        };
+        QCOMPARE ( xz ( 12288 * unit ).dictionary, 192 * unit );
+        QCOMPARE ( xz ( 12288 * unit ).workers, 5 );
+        QCOMPARE ( xz ( 12160 * unit ).dictionary, 152 * unit );
+        QCOMPARE ( xz ( 8900 * unit ).workers, 4 );
+        QCOMPARE ( xz ( 2560 * unit ).workers, 0 );
+    }
+
+    void shiftingLiteralCodes ()
+    {
+        // Alternate two disjoint alphabets with identical high bits and
+        // parity. A single codebook would charge an extra bit per symbol.
+        QByteArray raw ( 512 * 1024 + 17, Qt::Uninitialized );
+        QRandomGenerator rng ( 776655 );
+        for ( qsizetype i = 0; i < raw.size (); ++i )
+        {
+            const unsigned symbol = rng.generate () & 0x7du;
+            raw[ i ] = char ( symbol | ( ( i / 32768 % 2 ) << 1 ) );
+        }
+
+        auto* encoder = libdeflate_alloc_compressor ( 12 );
+        QVERIFY ( encoder );
+        const auto release = qScopeGuard ( [ & ] { libdeflate_free_compressor ( encoder ); } );
+        QByteArray encoded ( raw.size () + 256, Qt::Uninitialized );
+        const size_t packed = libdeflate_deflate_compress (
+            encoder, raw.constData (), raw.size (), encoded.data (), encoded.size ()
+        );
+        QVERIFY ( packed && packed * 100 < size_t ( raw.size () ) * 82 );
+        z_stream stream{};
+        QCOMPARE ( inflateInit2 ( &stream, -15 ), Z_OK );
+        const auto close = qScopeGuard ( [ & ] { inflateEnd ( &stream ); } );
+        QByteArray decoded ( raw.size (), Qt::Uninitialized );
+        stream.next_in   = reinterpret_cast<Bytef*> ( encoded.data () );
+        stream.avail_in  = uInt ( packed );
+        stream.next_out  = reinterpret_cast<Bytef*> ( decoded.data () );
+        stream.avail_out = uInt ( decoded.size () );
+        QCOMPARE ( inflate ( &stream, Z_FINISH ), Z_STREAM_END );
+        QCOMPARE ( stream.avail_in, 0U );
+        QCOMPARE ( stream.avail_out, 0U );
+        QCOMPARE ( decoded, raw );
+
+        // Neither half of a split block may write past the caller's limit.
+        for ( size_t limit : { size_t ( 12000 ), packed - 1 } )
+        {
+            encoded.fill ( char ( 0x5a ) );
+            QCOMPARE ( libdeflate_deflate_compress ( encoder, raw.constData (), raw.size (), encoded.data (), limit ),
+                       size_t ( 0 ) );
+            const QByteArray sentinel ( encoded.size () - qsizetype ( limit ), char ( 0x5a ) );
+            QCOMPARE ( encoded.mid ( qsizetype ( limit ) ), sentinel );
+        }
+    }
+
     void independentDeflateChunks ()
     {
         // Read a pair of independently compressed chunks as one raw Deflate

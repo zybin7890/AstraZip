@@ -76,7 +76,7 @@ def fixtures():
 
 
 def large_fixture():
-    """Eight unaligned x86 spans, a tiny tail and a bad final CRC64.
+    """Unaligned BCJ and plain blocks, short tails and bad final checks.
 
     The 384 MiB default private budget fits seven full-size BCJ spans.
     A sufficiently large NTFS output can instead be the decoder history.
@@ -90,6 +90,17 @@ def large_fixture():
     damaged = bytearray(data)
     damaged[-13 - 4 * (backward + 1)] ^= 0x40
     yield "bad-wide", damaged, None, 0
+
+    # A small dictionary fits in every worker. Exercise all 24 mapped slots
+    # plus one reuse, including an unaligned tail whose CRC must still pass.
+    chunk = raw[:16 * mib + 3]
+    parts = [(raw[:32 * mib + 1], None)] + [(chunk, None)] * 23 + [(b"next-slot", None)]
+    data = make_archive(parts, lzma.CHECK_CRC32)
+    yield "many", data, b"".join(part for part, _ in parts), len(parts)
+    backward = struct.unpack_from("<I", data, len(data) - 8)[0]
+    damaged = bytearray(data)
+    damaged[-13 - 4 * (backward + 1)] ^= 0x20
+    yield "bad-many", damaged, None, 0
 
 
 def run(executable, archive, args, expected, count, require_parallel):
@@ -126,7 +137,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--require-parallel", action="store_true")
-    parser.add_argument("--large", action="store_true", help="Also check a 384 MiB mapped output boundary")
+    parser.add_argument("--large", action="store_true", help="Also check large mapped outputs and slot reuse")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     with tempfile.TemporaryDirectory() as folder:

@@ -260,7 +260,7 @@ struct Plan
 #ifdef AZ_XZ_MAPPED
 int mappedWorkers ( const QString& stage, const Engine& engine, quint64 largest, int limit, int count )
 {
-    if ( !engine.preallocate || engine.threads || engine.memoryMiB != 384 || limit <= count
+    if ( !engine.preallocate || engine.threads || engine.memoryMiB != 384
          || largest < 32 * MiB || largest > 512 * MiB || stage.startsWith ( "//" ) )
         return 0;
     MEMORYSTATUSEX status{};
@@ -275,7 +275,9 @@ int mappedWorkers ( const QString& stage, const Engine& engine, quint64 largest,
     const auto budget = largest >= 128 * MiB ? std::min<quint64> ( 6144 * MiB, headroom / 3 )
                                               : std::min<quint64> ( 2048 * MiB, headroom / 8 );
     const int workers = std::min ( limit, int ( budget / ( largest + inputSize + 256 * 1024 ) ) );
-    if ( workers < 2 || workers <= count )
+    // With equally many workers, mapping still avoids feeding each
+    // dictionary slice through a single writer on the caller's thread.
+    if ( workers < 2 || workers < count )
         return 0;
     const QStorageInfo volume ( stage );
     if ( volume.fileSystemType () != "NTFS"
@@ -483,8 +485,8 @@ int decodeXzBlocks ( const Archive& a, const Engine& engine, const QString& stag
     if ( metadata >= budget )
         return 0;
     const quint64 perWorker = plan.window + inputSize + 128 * 1024;
-    limit = std::min ( { 16, limit, int ( plan.blocks.size () ) } );
-    int count = std::min ( limit, int ( ( budget - metadata ) / perWorker ) );
+    limit = std::min ( { 24, limit, int ( plan.blocks.size () ) } );
+    int count = std::min ( { 16, limit, int ( ( budget - metadata ) / perWorker ) } );
     int candidate = 0;
 #ifdef AZ_XZ_MAPPED
     if ( !stage.isEmpty () && quint64 ( entry.size ) > budget )

@@ -38,7 +38,7 @@ mkdir -p -- "$build"
 build=$(realpath -- "$build")
 
 cmake -S "$src" -B "$build" -G Ninja -DASTRA_APPS=zip -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-nice -n 10 cmake --build "$build" --target AstraZip AstraZipEntry archive_test zip_ui_test --parallel 2
+nice -n 10 cmake --build "$build" --target AstraZip AstraZipEntry archive_test zip_ui_test lzma_plan --parallel 2
 ctest --test-dir "$build" -R '^zip_' --output-on-failure -j1
 
 cd "$staging"
@@ -70,19 +70,21 @@ mkdir -p "$doc" "$pkg/DEBIAN" debian
     cat "$src/zip/third_party/libzpaq/COPYING"
     printf '\n\nLZMA2 encoder adapted from the public-domain 7-Zip LZMA SDK 26.06 by Igor Pavlov.\n'
     printf '%s\n' 'https://www.7-zip.org/sdk.html'
-    printf '\nQt 6 and the 7-Zip CLI and decoder are provided by Debian packages.\n'
-    printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright, /usr/share/doc/zlib1g/copyright and /usr/share/doc/7zip/copyright.'
+    printf '\nQt 6, libarchive and the 7-Zip CLI and decoder are provided by Debian packages.\n'
+    printf '%s\n' 'See /usr/share/doc/libqt6widgets6/copyright, /usr/share/doc/zlib1g/copyright, /usr/share/doc/libarchive13t64/copyright and /usr/share/doc/7zip/copyright.'
 } > "$doc/copyright"
 cat > "$doc/README.Debian" <<'NOTES'
-AstraZip uses the system 7zip package. Debian's DFSG build excludes
-the unRAR decoder. Compressed RAR and CBR content needs the optional
-7zip-rar plugin from non-free and a plugin-capable 7z executable.
+AstraZip uses the system 7zip and libarchive packages. Ordinary unencrypted
+single-volume RAR4 and RAR5 archives can be read through libarchive.
+Other RAR features may need the optional 7zip-rar plugin from non-free
+and a plugin-capable 7z executable.
 ClamAV is optional for on-demand scanning.
 The command entry /usr/bin/astrazip locates the sibling astrazip-gui
 through /proc/self/exe for desktop operations. Keep both files installed.
 
-AstraZip 使用系统的 7zip 软件包。提取压缩的 RAR、CBR 内容需另备
-non-free 区的 7zip-rar 插件和可加载插件的 7z。按需扫描使用 ClamAV。
+AstraZip 使用系统的 7zip 和 libarchive 软件包。普通未加密的单卷 RAR4、RAR5
+可由 libarchive 提取。其他 RAR 特性可能需要 non-free 区的 7zip-rar 插件
+和可加载插件的 7z。按需扫描使用 ClamAV。
 桌面入口通过 /proc/self/exe 定位同目录的 astrazip-gui，请保留两个程序。
 NOTES
 gzip -9n < "$src/zip/README.md" > "$doc/README.md.gz"

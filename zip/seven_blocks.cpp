@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <QDir>
 #include <QFile>
@@ -23,6 +24,7 @@
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QSet>
+#include <QStorageInfo>
 #include <QStringDecoder>
 #include <QtEndian>
 #include <QThread>
@@ -51,11 +53,73 @@
 
 #ifdef ASTRA_NATIVE_7Z_ENC
 #include "third_party/lzma/7zCrc.h"
-#include "third_party/lzma/Lzma2Enc.h"
+#include "lzma_tune.h"
 #endif
 
 namespace az::detail
 {
+#ifdef Q_OS_LINUX
+// Only opt in on a readable unified hierarchy. A parent's memory budget
+// may be tighter than either the host's or the leaf cgroup's.
+qint64 linuxEncoderHeadroom ()
+{
+    const auto read = [] ( const QString& path )
+    {
+        QFile file ( path );
+        if ( !file.open ( QIODevice::ReadOnly ) )
+            return QByteArray{};
+        auto data = file.readAll ();
+        if ( file.error () != QFileDevice::NoError || !data.endsWith ( '\n' ) )
+            return QByteArray{};
+        data.chop ( 1 );
+        return data;
+    };
+
+    quint64 availableKiB = 0;
+    for ( const auto& line : read ( "/proc/meminfo" ).split ( '\n' ) )
+        if ( line.startsWith ( "MemAvailable:" ) && line.endsWith ( " kB" ) )
+            availableKiB = line.simplified ().split ( ' ' ).value ( 1 ).toULongLong ();
+    if ( !availableKiB || availableKiB > quint64 ( INT64_MAX ) / 1024 )
+        return -1;
+    quint64 available = availableKiB * 1024;
+
+    const auto member = read ( "/proc/self/cgroup" );
+    if ( !member.startsWith ( "0::/" ) || member.contains ( '\n' ) || !member.isValidUtf8 () )
+        return -1;
+    const QString root = QStringLiteral ( "/sys/fs/cgroup" );
+    QString       path = root + QString::fromUtf8 ( member.mid ( 3 ) );
+    if ( path == root + '/' )
+        path = root;
+    if ( QDir::cleanPath ( path ) != path )
+        return -1;
+    for ( ;; )
+    {
+        // The true hierarchy root has no memory limits. A namespace root can.
+        if ( path == root && !QFileInfo::exists ( path + "/memory.current" )
+             && !QFileInfo::exists ( path + "/memory.max" ) && !QFileInfo::exists ( path + "/memory.high" ) )
+            return read ( root + "/cgroup.controllers" ).split ( ' ' ).contains ( "memory" )
+                     ? qint64 ( available ) : -1;
+        bool          ok   = false;
+        const quint64 used = read ( path + "/memory.current" ).toULongLong ( &ok );
+        if ( !ok )
+            return -1;
+        for ( const auto* name : { "/memory.max", "/memory.high" } )
+        {
+            const auto value = read ( path + name );
+            if ( value == "max" )
+                continue;
+            const quint64 limit = value.toULongLong ( &ok );
+            if ( !ok )
+                return -1;
+            available = std::min ( available, used >= limit ? quint64 ( 0 ) : limit - used );
+        }
+        if ( path == root )
+            return qint64 ( available );
+        path.truncate ( path.lastIndexOf ( '/' ) );
+    }
+}
+#endif
+
 namespace
 {
 constexpr size_t MiB = size_t ( 1 ) << 20;
@@ -85,6 +149,9 @@ size_t availablePhysicalBytes ()
     status.dwLength = sizeof ( status );
     if ( GlobalMemoryStatusEx ( &status ) && status.ullAvailPhys > 0 )
         return size_t ( std::min<quint64> ( status.ullAvailPhys, std::numeric_limits<size_t>::max () ) );
+#elif defined ( Q_OS_LINUX )
+    if ( const qint64 headroom = linuxEncoderHeadroom (); headroom > 0 )
+        return size_t ( std::min<quint64> ( quint64 ( headroom ), std::numeric_limits<size_t>::max () ) );
 #endif
     return 0;
 }
@@ -370,7 +437,8 @@ int streamSingle (
     const SevenWrite&   write,
     const SevenWriteAt& writeAt,
     const SevenStage&   prepare,
-    size_t              viewSize
+    size_t              viewSize,
+    int                 privateCount = 0
 )
 {
     // Keep most reads sequential. Near EOF dispatch the expensive range-coded
@@ -396,7 +464,12 @@ int streamSingle (
             return 0;
         w.reset ( order ( size_t ( i ) ) );
     }
-    QFile*               stage = viewSize ? prepare () : nullptr;
+    // prepare() may have opened the private output even when it cannot map it.
+    // After this point finish on the same sink, within the private RAM limit.
+    QFile* stage = viewSize ? prepare () : nullptr;
+    if ( !stage && privateCount > 0 )
+        count = std::min ( count, privateCount );
+    size_t               scratch = 0;
     std::atomic<quint32> ready{ 0 };
     QSemaphore           wake;
     // Destruction joins all outstanding slices before releasing any of the
@@ -413,6 +486,10 @@ int streamSingle (
             // The SDK keeps absolute probability/position state. Rebase only
             // the storage and keep precisely the reachable match history.
             const size_t history = std::min<size_t> ( worker.produced, dic.prop.dicSize );
+            // A mapped dictionary never wraps in place. There must be room
+            // for new output after the live history, even on a partial view.
+            if ( history >= viewSize )
+                throw Error{ "7Z 映射窗口无法容纳字典和新数据。", a.path };
             dic.dicPos           = history;
             dic.dicBufSize       = std::min ( viewSize, history + b.size - worker.produced );
             dic.dic = stage->map ( qint64 ( b.offset + worker.produced - history ), qint64 ( dic.dicBufSize ) );
@@ -421,6 +498,11 @@ int streamSingle (
         }
         if ( !worker.buffer && !dic.dic )
         {
+            // A mapped view is backed by the output file. If mapping is
+            // unavailable, keep private fallback buffers within the RAM limit.
+            if ( window + scratch > size_t ( engine.memoryMiB ) * MiB )
+                throw Error{ "可用解压缓冲不足，无法继续写入。" };
+            scratch += window;
             worker.buffer  = std::make_unique_for_overwrite<Byte[]> ( window );
             dic.dic        = worker.buffer.get ();
             dic.dicBufSize = window;
@@ -761,66 +843,6 @@ void planStoredPages ( const Byte* data, size_t size, Byte* pages, size_t pageSi
     }
 }
 
-#ifdef Q_OS_LINUX
-// Only opt in on a readable unified hierarchy. A parent's memory budget
-// may be tighter than either the host's or the leaf cgroup's.
-bool hasCopyPlanningHeadroom ()
-{
-    constexpr quint64 reserve = 1024 * MiB;
-    const auto read = [] ( const QString& path )
-    {
-        QFile file ( path );
-        if ( !file.open ( QIODevice::ReadOnly ) )
-            return QByteArray{};
-        auto data = file.readAll ();
-        if ( file.error () != QFileDevice::NoError || !data.endsWith ( '\n' ) )
-            return QByteArray{};
-        data.chop ( 1 );
-        return data;
-    };
-
-    quint64 availableKiB = 0;
-    for ( const auto& line : read ( "/proc/meminfo" ).split ( '\n' ) )
-        if ( line.startsWith ( "MemAvailable:" ) && line.endsWith ( " kB" ) )
-            availableKiB = line.simplified ().split ( ' ' ).value ( 1 ).toULongLong ();
-    if ( availableKiB < reserve / 1024 )
-        return false;
-
-    const auto member = read ( "/proc/self/cgroup" );
-    if ( !member.startsWith ( "0::/" ) || member.contains ( '\n' ) || !member.isValidUtf8 () )
-        return false;
-    const QString root = QStringLiteral ( "/sys/fs/cgroup" );
-    QString       path = root + QString::fromUtf8 ( member.mid ( 3 ) );
-    if ( path == root + '/' )
-        path = root;
-    if ( QDir::cleanPath ( path ) != path )
-        return false;
-    for ( ;; )
-    {
-        // The true hierarchy root has no memory limits. A namespace root can.
-        if ( path == root && !QFileInfo::exists ( path + "/memory.current" )
-             && !QFileInfo::exists ( path + "/memory.max" ) && !QFileInfo::exists ( path + "/memory.high" ) )
-            return read ( root + "/cgroup.controllers" ).split ( ' ' ).contains ( "memory" );
-        bool          ok   = false;
-        const quint64 used = read ( path + "/memory.current" ).toULongLong ( &ok );
-        if ( !ok )
-            return false;
-        for ( const auto* name : { "/memory.max", "/memory.high" } )
-        {
-            const auto value = read ( path + name );
-            if ( value == "max" )
-                continue;
-            const quint64 limit = value.toULongLong ( &ok );
-            if ( !ok || used > limit || limit - used < reserve )
-                return false;
-        }
-        if ( path == root )
-            return true;
-        path.truncate ( path.lastIndexOf ( '/' ) );
-    }
-}
-#endif
-
 struct SevenMethodSpec
 {
     bool    store      = false;
@@ -844,6 +866,67 @@ struct SevenMethodSpec
     int     algo       = 1;
     int     mt         = 0;
 };
+
+// The largest automatic 7z profile has distinct BT4 and output queues.
+// Keep headroom for the OS and for other processes, including their commit.
+int fitStructuredWorkers ( SevenMethodSpec& spec, const Engine& engine, bool large, bool standard )
+{
+    const size_t cap = maxDictionaryBytes ( engine );
+    size_t room = 2048 * MiB;
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof ( status );
+    if ( GlobalMemoryStatusEx ( &status ) )
+    {
+        const auto physical = large || standard ? status.ullAvailPhys * 2 / 3 : status.ullAvailPhys / 2;
+        room = size_t ( std::min<quint64> ( { physical, status.ullAvailPageFile * 3 / 4,
+                                               std::numeric_limits<size_t>::max () } ) );
+    }
+#else
+    if ( const size_t available = availablePhysicalBytes () )
+        room = available / 2;
+#endif
+    const size_t budget = std::min ( std::max ( cap, 4096 * MiB ), room );
+    // Wide BT4 jobs keep one input, the match tree and its rounded
+    // hash table per worker. Bound the output ring reserved by MtCoder.
+    if ( ( large && spec.blockBytes == 128 * MiB && cap >= 1793 * MiB )
+         || ( standard && spec.blockBytes == 64 * MiB && cap >= 1153 * MiB && budget >= 8192 * MiB ) )
+    {
+        const size_t block = ( large ? 256 : 128 ) * MiB;
+        const size_t output = block + ( large ? 2 : 1 ) * MiB;
+        for ( int n = large ? 5 : 12; n >= ( large ? 4 : 5 ); --n )
+        {
+            const int outputs = large ? n + 1 : 2 * n;
+            const auto fits = [ & ] ( size_t dict )
+            {
+                const size_t worker = block + 8 * dict + std::bit_ceil ( dict ) + 16 * MiB;
+                return 4 * MiB + n * worker + outputs * output <= budget;
+            };
+            // Keep five block workers before spending more on history.
+            const size_t dict = large ? ( fits ( 192 * MiB ) ? 192 : 152 ) * MiB : 64 * MiB;
+            if ( fits ( dict ) )
+            {
+                spec.blockBytes = block;
+                spec.dictBytes  = dict;
+                spec.fb         = 96;
+                spec.mc         = large ? 8 : 6;
+                return n;
+            }
+        }
+    }
+    if ( spec.blockBytes == 64 * MiB )
+    {
+        if ( budget < 4096 * MiB )
+            spec.dictBytes = 24 * MiB;
+        else if ( budget < 8192 * MiB )
+            spec.dictBytes = 32 * MiB;
+    }
+    // One input and at most two outputs per worker. BT4 uses two 32-bit
+    // links per dictionary position plus a power-of-two hash table.
+    const size_t dict = size_t ( spec.dictBytes );
+    const size_t perBlock = 32 * MiB + 8 * dict + std::bit_ceil ( dict ) + 3 * spec.blockBytes;
+    return int ( std::clamp<size_t> ( budget / perBlock, 1, 12 ) );
+}
 
 bool parseSizeToken ( QStringView text, quint64& out )
 {
@@ -1070,7 +1153,6 @@ struct SevenFolder
     std::vector<size_t> itemIndices;
     quint64             packSize   = 0;
     quint64             unpackSize = 0;
-    quint32             folderCrc  = 0;
     bool                store      = false;
     Byte                lzma2Prop  = 0;
 };
@@ -1144,14 +1226,15 @@ public:
     }
     ~SourceReader ()
     {
-        close ();
+        // Explicit close verifies the snapshot. Never retry a failed check on unwind.
+        close ( false );
     }
-    void close ()
+    void close ( bool verify = true )
     {
 #ifdef Q_OS_WIN
         if ( handle != INVALID_HANDLE_VALUE )
         {
-            if ( shared && item )
+            if ( verify && shared && item )
                 verifyWin ();
             CloseHandle ( handle );
             handle = INVALID_HANDLE_VALUE;
@@ -1159,7 +1242,7 @@ public:
 #else
         if ( fd >= 0 )
         {
-            if ( item )
+            if ( verify && item )
                 verifyPosix ();
             ::close ( fd );
             fd = -1;
@@ -1249,20 +1332,6 @@ private:
 #endif
 };
 
-quint32 combineCrc64 ( quint32 crc1, quint32 crc2, quint64 len2 )
-{
-    constexpr quint64 maxChunk = 1ULL << 30;
-    if ( len2 <= maxChunk )
-        return quint32 ( crc32_combine ( crc1, crc2, z_off_t ( len2 ) ) );
-    quint64 left = len2;
-    while ( left > maxChunk )
-    {
-        crc1 = quint32 ( crc32_combine ( crc1, 0, z_off_t ( maxChunk ) ) );
-        left -= maxChunk;
-    }
-    return quint32 ( crc32_combine ( crc1, 0, z_off_t ( left ) ) ) ^ crc2;
-}
-
 struct FolderFeedStream : ISeqInStream
 {
     std::vector<SevenItem>&    items;
@@ -1272,7 +1341,6 @@ struct FolderFeedStream : ISeqInStream
     size_t                     pos      = 0;
     quint64                    left     = 0;
     quint32                    fileCrc  = 0;
-    quint32                    totalCrc = 0;
     quint64                    done     = 0;
     quint64                    grand    = 0;
     int                        lastPct  = -1;
@@ -1295,6 +1363,90 @@ struct FolderFeedStream : ISeqInStream
         Read = &FolderFeedStream::readThunk;
     }
 
+    void report ( quint64 processed )
+    {
+        if ( !engine.progress )
+            return;
+        const int pct = std::min ( 99, int ( 100.0 * double ( processed ) / double ( grand ) ) );
+        if ( pct > lastPct )
+            engine.progress ( lastPct = pct, "正在压缩 7Z" );
+    }
+
+    std::unique_ptr<Byte[]> prefetch ( quint64 bytes, int threads )
+    {
+        if ( threads < 2 || engine.memoryMiB < 128 || indices.size () < 256
+             || bytes > std::min<quint64> ( 64 * MiB, quint64 ( engine.memoryMiB ) * MiB / 4 )
+             || bytes > indices.size () * quint64 ( 64 * 1024 )
+             || std::any_of ( indices.begin (), indices.end (), [ & ] ( size_t i ) { return items[ i ].size > 2 * MiB; } ) )
+            return {};
+        std::unique_ptr<Byte[]> data ( new ( std::nothrow ) Byte[ size_t ( bytes ) ] );
+        if ( !data )
+            return {};
+
+        // Split by file count: opening many small files dominates the cost.
+        // Each reader fills a disjoint range in the original solid order.
+        const int readers = std::min ( 4, threads );
+        std::atomic_bool stop{ false };
+        std::atomic<size_t> loaded{ 0 };
+        QThreadPool pool;
+        pool.setMaxThreadCount ( readers );
+        auto drain = qScopeGuard ( [ & ] { stop = true; pool.waitForDone (); } );
+        size_t offset = 0;
+        for ( int i = 0; i < readers; ++i )
+        {
+            const size_t begin = indices.size () * i / readers;
+            const size_t end = indices.size () * ( i + 1 ) / readers;
+            auto* const dest = data.get () + offset;
+            for ( size_t j = begin; j < end; ++j )
+                offset += size_t ( items[ indices[ j ] ].size );
+            pool.start ( [ &, begin, end, dest ]
+            {
+                try
+                {
+                    const WorkerPreference preference;
+                    SourceReader source ( engine.sharedSources );
+                    auto* p = dest;
+                    for ( size_t j = begin; j < end && !stop; ++j )
+                    {
+                        auto& item = items[ indices[ j ] ];
+                        source.open ( item );
+                        const size_t length = size_t ( item.size );
+                        for ( size_t n = 0; n < length; )
+                        {
+                            const size_t got = source.read ( p + n, length - n );
+                            if ( !got )
+                                throw Error{ "源文件长度变化，已停止压缩。", item.path };
+                            n += got;
+                        }
+                        source.close ();
+                        item.crc = libdeflate_crc32 ( 0, p, length );
+                        p += length;
+                        loaded.fetch_add ( length, std::memory_order_relaxed );
+                    }
+                }
+                catch ( ... )
+                {
+                    if ( !stop.exchange ( true ) )
+                        error = std::current_exception ();
+                }
+            } );
+        }
+        // Only the coordinator calls the UI. Reserve half the group for encoding.
+        while ( !pool.waitForDone ( 20 ) )
+        {
+            checkCancel ( engine );
+            report ( done + loaded.load ( std::memory_order_relaxed ) / 2 );
+        }
+        drain.dismiss ();
+        if ( error )
+            std::rethrow_exception ( error );
+        if ( loaded != bytes )
+            throw Error{ "读取源文件失败。" };
+        report ( done + bytes / 2 );
+        checkCancel ( engine );
+        return data;
+    }
+
     static SRes readThunk ( ISeqInStreamPtr p, void* buf, size_t* size )
     {
         auto* self = const_cast<FolderFeedStream*> ( static_cast<const FolderFeedStream*> ( p ) );
@@ -1314,8 +1466,6 @@ struct FolderFeedStream : ISeqInStream
                     {
                         auto& prev = self->items[ self->indices[ self->pos - 1 ] ];
                         prev.crc   = self->fileCrc;
-                        self->totalCrc =
-                            self->pos == 1 ? self->fileCrc : combineCrc64 ( self->totalCrc, self->fileCrc, prev.size );
                         self->fileCrc = 0;
                         self->reader.close ();
                     }
@@ -1343,19 +1493,12 @@ struct FolderFeedStream : ISeqInStream
             {
                 auto& prev = self->items[ self->indices[ self->pos - 1 ] ];
                 prev.crc   = self->fileCrc;
-                self->totalCrc =
-                    self->pos == 1 ? self->fileCrc : combineCrc64 ( self->totalCrc, self->fileCrc, prev.size );
                 self->fileCrc = 0;
                 self->reader.close ();
                 ++self->pos;
             }
             *size = filled;
-            if ( self->engine.progress )
-            {
-                const int pct = std::min ( 99, int ( 100.0 * double ( self->done ) / double ( self->grand ) ) );
-                if ( pct > self->lastPct )
-                    self->engine.progress ( self->lastPct = pct, "正在压缩 7Z" );
-            }
+            self->report ( self->done );
             return SZ_OK;
         }
         catch ( ... )
@@ -1668,7 +1811,15 @@ int decodeSevenBlocks (
     // If even two streaming dictionaries cannot fit, parsing can
     // stop as soon as an independent block cannot fit twice either.
     const auto limitBytes = budget / 2 - 65536;
-    const auto maxBlock   = h.NumFiles == 1 && dict <= limitBytes ? std::numeric_limits<size_t>::max () : limitBytes;
+    bool tryMap = false;
+#if ( defined( __MINGW64__ ) && defined( __x86_64__ ) ) || defined( _MSC_VER )
+    // A whole NTFS output span can hold the dictionary. If mapping is
+    // unavailable, at least one private history still fits the RAM limit.
+    tryMap = writeAt && prepare && engine.preallocate && engine.memoryMiB == 384
+             && size_t ( a.unpacked ) > budget && dict <= 256 * MiB;
+#endif
+    const auto maxBlock = h.NumFiles == 1 && ( dict <= limitBytes || tryMap )
+                        ? std::numeric_limits<size_t>::max () : limitBytes;
     std::vector<Block> blocks;
     size_t             copied = 0;
     if ( !plan (
@@ -1693,6 +1844,37 @@ int decodeSevenBlocks (
         // Use at least one handoff interval for small dictionaries.
         size_t    window  = std::max ( 2 * MiB, dict );
         const int streams = std::min ( { limit, int ( blocks.size () ), int ( budget / ( window + 65536 ) ) } );
+#if ( defined( __MINGW64__ ) && defined( __x86_64__ ) ) || defined( _MSC_VER )
+        // The output, on a local preallocated NTFS staging file, can be its
+        // own history. Avoid remapping almost the same dictionary every few
+        // MiB. Bound file-backed views separately from private buffers, just
+        // as in the single-member ZIP reader. Never raise a user-set limit.
+        if ( tryMap && largest >= 16 * MiB )
+        {
+            const size_t available = availablePhysicalBytes ();
+            const bool wide = window >= 64 * MiB && largest >= 96 * MiB;
+            const auto mapped = wide ? std::min ( size_t ( 4098 ) * MiB, available / 4 )
+                                     : std::min ( size_t ( 1536 ) * MiB, available / 8 );
+            const int logical = QThread::idealThreadCount ();
+            const int active = engine.threads > 0 ? limit : std::min ( logical, 24 );
+            const auto desired = std::min ( largest, window + 16 * MiB );
+            int writers = std::min ( { active, int ( blocks.size () ), int ( mapped / ( desired + 131072 ) ) } );
+            // Whole views avoid repeatedly mapping the same history.
+            const int whole = int ( mapped / ( largest + 131072 ) );
+            if ( whole >= 2 && ( whole + 1 == writers || ( wide && whole < writers && whole * 4 >= writers * 3 ) ) )
+                writers = whole;
+            if ( writers >= 2 && writers > count && mapped > budget && writers >= streams )
+            {
+                // Preserve a full non-MiB-aligned block whenever it fits.
+                // Round down only a partial view with spare room after the dictionary.
+                const auto room = mapped / writers - 131072;
+                const auto view = largest <= room ? largest : room / MiB * MiB;
+                return streamSingle (
+                    a, engine, h, blocks, prop, window, writers, &alloc, write, writeAt, prepare, view, streams
+                );
+            }
+        }
+#endif
         // A tight ring can stall every worker behind a single slow block.
         // When a whole reset span fits the dictionary, recycle each worker
         // as soon as its CRC is ready; the final CRC still follows file order.
@@ -1855,6 +2037,166 @@ int decodeSevenBlocks (
 #endif // !ASTRA_SYSTEM_LZMA2
 
 #ifdef ASTRA_NATIVE_7Z_ENC
+// Estimate where resetting a dictionary is cheap. An anchor collision can
+// affect the cuts only. All bytes are still encoded, checked and restored by
+// ordinary LZMA2 decoders. The encoder never needs the source fingerprints.
+std::vector<size_t> planLzmaBlocks (
+    const QString& path, quint64 size, size_t block, size_t dict, const Engine& engine,
+    const std::function<qint64 ( char*, qint64 )>& read
+)
+{
+    // Limit the extra sequential pass to large, structured local data.
+    if ( size < 2048 * MiB || size > ( quint64 ( 1 ) << 40 )
+         || ( block != 64 * MiB && block != 128 * MiB && block != 256 * MiB ) || !dict || dict > block )
+        return {};
+#ifdef Q_OS_WIN
+    const auto root = QStorageInfo ( path ).rootPath ();
+    if ( root.isEmpty () || GetDriveTypeW ( qUtf16Printable ( QDir::toNativeSeparators ( root ) ) ) != DRIVE_FIXED )
+        return {};
+#endif
+    checkCancel ( engine );
+    if ( engine.progress )
+        engine.progress ( 0, "正在分析重复数据" );
+    const int n = int ( ( size + MiB - 1 ) / MiB );
+    // Sample by content instead of absolute page alignment. A matching
+    // sequence in an extent placed at a different sector can still vote.
+    // The widest dictionary can reference more input. Keep a
+    // comparable number of anchors per job by taking one in 1024 words.
+    const unsigned bits = dict >= 192 * MiB ? 10 : 8;
+    const int perMiB = int ( MiB >> ( bits + 2 ) );
+    std::vector<int> loss ( n + 1 );
+    {
+        // One recent occurrence per bucket. Skip constant spans whose
+        // dictionary is inexpensive to restart (e.g. long zero runs).
+        struct Anchor
+        {
+            quint64 key;
+            quint64 offset;
+        };
+        std::vector<Anchor> last ( 1 << 20 );
+        QByteArray buf ( 4 * MiB, Qt::Uninitialized );
+        constexpr quint64 mul = 0x9e3779b97f4a7c15ULL;
+        for ( quint64 off = 0; off < size; off += buf.size () )
+        {
+            checkCancel ( engine );
+            const auto bytes = qint64 ( std::min<quint64> ( size - off, buf.size () ) );
+            for ( qint64 done = 0; done < bytes; )
+            {
+                const auto got = read ( buf.data () + done, bytes - done );
+                if ( got <= 0 )
+                    throw Error{ "读取分块样本失败。", path };
+                done += got;
+            }
+            for ( size_t i = 0; i + 64 <= size_t ( bytes ); i += 4 )
+            {
+                const char* p = buf.constData () + i;
+                if ( ( qFromLittleEndian<quint64> ( p ) * mul >> ( 64 - bits ) ) != 13 )
+                    continue;
+                quint64 key = 0, different = 0, prev = 0;
+                for ( int j = 0; j < 8; ++j )
+                {
+                    const auto x = qFromLittleEndian<quint64> ( p + j * 8 );
+                    if ( j )
+                        different |= x ^ prev;
+                    prev = x;
+                    key = std::rotl ( key, 11 ) + x * mul;
+                }
+                if ( !different )
+                    continue;
+                key = ( key ^ ( key >> 32 ) ) * mul;
+                key ^= key >> 33;
+                auto& old = last[ key & ( last.size () - 1 ) ];
+                const auto pos = off + i;
+                if ( key && old.key == key && pos - old.offset <= dict && pos / MiB != old.offset / MiB )
+                {
+                    // A matching pair votes against every MiB boundary
+                    // separating its two pages. Accumulate in O(1).
+                    ++loss[ old.offset / MiB + 1 ];
+                    --loss[ pos / MiB + 1 ];
+                }
+                old = { key, pos };
+            }
+        }
+    }
+    std::partial_sum ( loss.begin (), loss.end (), loss.begin () );
+
+    // Penalize extra resets. Require at least 3/4 of a block except at
+    // EOF so jobs stay comparable in length, even on repetitive data.
+    const int width = int ( block / MiB );
+    const int minimum = width == 256 ? 208 : width * 3 / 4;
+    const int penalty = perMiB * width / 64;
+    constexpr auto infinity = std::numeric_limits<qint64>::max ();
+    std::vector<qint64> cost ( n + 1, infinity );
+    std::vector<int> prev ( n + 1 );
+    qint64 fixed = 0;
+    cost[ 0 ] = 0;
+    for ( int i = minimum; i <= n; ++i )
+    {
+        if ( i % 4096 == 0 )
+            checkCancel ( engine );
+        if ( i < n && i % width == 0 )
+            fixed += loss[ i ] + penalty;
+        const int start = std::max ( 0, i - width );
+        const int end = i == n ? i - 1 : i - minimum;
+        int best = start;
+        for ( int j = start + 1; j <= end; ++j )
+            if ( cost[ j ] < cost[ best ] || ( i < n && cost[ j ] == cost[ best ] ) )
+                best = j;
+        if ( cost[ best ] != infinity )
+        {
+            prev[ i ] = best;
+            cost[ i ] = cost[ best ] + ( i < n ? loss[ i ] + penalty : 0 );
+        }
+    }
+    if ( fixed - cost[ n ] < qint64 ( n ) * perMiB / 1024 )
+        return {};
+
+    std::vector<size_t> lengths;
+    for ( int i = n; i; i = prev[ i ] )
+    {
+        const auto end = i == n ? size : quint64 ( i ) * MiB;
+        lengths.push_back ( size_t ( end - quint64 ( prev[ i ] ) * MiB ) );
+    }
+    std::reverse ( lengths.begin (), lengths.end () );
+    return lengths;
+}
+
+qint64 tuneXzBlocks ( const QString& path, qint64 size, int level, int workers, CLzma2EncProps& properties )
+{
+    // A two-core host can still run two single-threaded hash-chain
+    // encoders. Do this only for automatic mixed data with headroom.
+    SevenPages pages = SevenPages::Encode;
+    const auto method = sevenMethod ( path, size, level, std::max ( workers, 2 ), &pages );
+    if ( workers < 2 && pages != SevenPages::Mixed )
+        return 0;
+    SevenMethodSpec spec;
+    if ( method.isEmpty () || !parseSevenMethod ( method, level, spec ) || !spec.hasBlock || !spec.hasDict )
+        return 0;
+    if ( workers < 2 )
+    {
+        spec.blockBytes = 16 * MiB;
+        spec.dictBytes  = 4 * MiB;
+    }
+    auto& lz = properties.lzmaProps;
+    lz.dictSize = UInt32 ( spec.dictBytes );
+    if ( spec.hasFb )
+        lz.fb = spec.fb;
+    if ( spec.hasLc )
+        lz.lc = spec.lc;
+    if ( spec.hasPb )
+        lz.pb = spec.pb;
+    if ( spec.hasMc )
+        lz.mc = spec.mc;
+    if ( pages != SevenPages::Encode )
+        properties.planCopy = planStoredPages;
+    if ( pages == SevenPages::Mixed )
+    {
+        lz.btMode = 0;
+        lz.numHashBytes = 4;
+    }
+    return qint64 ( spec.blockBytes );
+}
+
 bool writeFastSeven (
     const QString&     part,
     const QStringList& inputs,
@@ -1982,16 +2324,14 @@ bool writeFastSeven (
                     pagePlan    = useCopy;
                     // BT4 uses an encoder and a match finder per block. Allow
                     // more blocks on wide CPUs only if the working sets fit.
-                    if ( useCopy == SevenPages::Structured && !s.threads
-                         && ( s.independentThreads || !engine.threads ) && !spec.hasMt )
+                    if ( useCopy == SevenPages::Structured && !spec.hasMt )
                     {
-                        const size_t available = availablePhysicalBytes ();
-                        const size_t perBlock = 32 * MiB + 11 * spec.dictBytes + 3 * spec.blockBytes;
-                        if ( available && perBlock )
-                        {
-                            const int fit = int ( std::min<size_t> ( 12, available / 2 / perBlock ) );
-                            maxThreads = std::clamp ( cores, 1, std::max ( 2, fit * 2 ) );
-                        }
+                        const bool wide = totalBytes >= 2048 * MiB && maxThreads >= 8 && !s.threads && !engine.threads;
+                        const int fit = fitStructuredWorkers ( spec, engine, wide && s.level == 9, wide && s.level == 5 );
+                        if ( !s.threads && ( s.independentThreads || !engine.threads ) )
+                            maxThreads = std::clamp ( cores, 1, fit * 2 );
+                        else
+                            maxThreads = std::min ( maxThreads, fit * 2 );
                     }
                 }
             }
@@ -2004,7 +2344,7 @@ bool writeFastSeven (
     if ( cores >= 1 && cores <= 3 && maxThreads == cores && !s.threads && !engine.threads && !spec.hasMt
          && s.method.isEmpty () && s.solid && ( !s.solidMiB || s.solidMiB == 512 ) && ( s.level == 5 || s.level == 9 )
          && !spec.store && numNonEmpty == 1 && totalBytes >= 128 * MiB && engine.memoryMiB >= 256
-         && hasCopyPlanningHeadroom () )
+         && linuxEncoderHeadroom () >= 1024 * qint64 ( MiB ) )
     {
         SevenPages      useCopy = SevenPages::Encode;
         const QString   tuned   = sevenMethod ( ordered[ 0 ].path, qint64 ( totalBytes ), s.level, 2, &useCopy );
@@ -2098,11 +2438,11 @@ bool writeFastSeven (
                     break;
                 out.write ( copyBuf.constData (), got );
             }
-            folder.packSize  = out.totalWritten () - startPos;
-            folder.folderCrc = feed.totalCrc;
+            folder.packSize = out.totalWritten () - startPos;
         }
         else
         {
+            std::unique_ptr<Byte[]> input;
             CLzma2EncHandle enc = Lzma2Enc_Create ( &encAlloc, &encAlloc );
             if ( !enc )
                 throw Error{ "无法初始化 LZMA2 编码器。" };
@@ -2206,9 +2546,27 @@ bool writeFastSeven (
             Lzma2Enc_SetDataSize ( enc, folder.unpackSize );
             folder.lzma2Prop = Lzma2Enc_WriteProperties ( enc );
 
+            if ( s.solid && s.method.isEmpty () && !s.threads && ( s.independentThreads || !engine.threads ) )
+                input = feed.prefetch ( folder.unpackSize, maxThreads );
             OutStreamSink  sink ( out );
             CancelProgress prog ( engine );
-            const SRes     rc = Lzma2Enc_Encode2 ( enc, &sink, nullptr, nullptr, &feed, nullptr, 0, &prog );
+            std::vector<size_t> lengths;
+            if ( pagePlan == SevenPages::Structured && !s.threads && !engine.threads
+                 && !input && numNonEmpty == 1 && props.numBlockThreads_Reduced >= 2
+                 && totalBytes >= 2048 * MiB && sizeof ( size_t ) == 8 )
+            {
+                SourceReader source ( engine.sharedSources );
+                source.open ( ordered.front () );
+                lengths = planLzmaBlocks (
+                    ordered.front ().path, totalBytes, size_t ( props.blockSize ), props.lzmaProps.dictSize, engine,
+                    [ & ] ( char* buf, qint64 count ) { return qint64 ( source.read ( buf, size_t ( count ) ) ); }
+                );
+                source.close ();
+            }
+            const SRes rc = Lzma2Enc_Encode2Plan (
+                enc, &sink, nullptr, nullptr, input ? nullptr : &feed,
+                input.get (), input ? size_t ( folder.unpackSize ) : 0, &prog, lengths.data (), lengths.size ()
+            );
             if ( feed.error )
                 std::rethrow_exception ( feed.error );
             if ( sink.error )
@@ -2218,8 +2576,9 @@ bool writeFastSeven (
             if ( rc != SZ_OK )
                 throw Error{ "LZMA2 编码失败。", QString::number ( rc ) };
 
-            folder.packSize  = sink.written;
-            folder.folderCrc = feed.totalCrc;
+            folder.packSize = sink.written;
+            if ( input )
+                feed.report ( doneBytes + folder.unpackSize );
         }
         doneBytes += folder.unpackSize;
     }

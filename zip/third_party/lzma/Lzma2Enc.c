@@ -786,13 +786,51 @@ SRes Lzma2Enc_Encode2(CLzma2EncHandle p,
     const Byte *inData, size_t inDataSize,
     ICompressProgressPtr progress)
 {
-  // GET_CLzma2Enc_p
+  return Lzma2Enc_Encode2Plan(p, outStream, outBuf, outBufSize, inStream,
+      inData, inDataSize, progress, NULL, 0);
+}
+
+SRes Lzma2Enc_Encode2Plan(CLzma2EncHandle p,
+    ISeqOutStreamPtr outStream,
+    Byte *outBuf, size_t *outBufSize,
+    ISeqInStreamPtr inStream,
+    const Byte *inData, size_t inDataSize,
+    ICompressProgressPtr progress,
+    const size_t *blockSizes, size_t numBlocks)
+{
 
   if (inStream && inData)
     return SZ_ERROR_PARAM;
 
   if (outStream && outBuf)
     return SZ_ERROR_PARAM;
+
+  #ifdef Z7_ST
+  UNUSED_VAR(blockSizes)
+  if (numBlocks)
+    return SZ_ERROR_PARAM;
+  #else
+  if (numBlocks)
+  {
+    const UInt64 unknown = (UInt64)(Int64)-1;
+    UInt64 total = 0;
+    size_t i;
+    if (!blockSizes || (!inStream && !inData) || (!outStream && (!outBuf || !outBufSize))
+        || p->props.blockSize == LZMA2_ENC_PROPS_BLOCK_SIZE_SOLID)
+      return SZ_ERROR_PARAM;
+    for (i = 0; i < numBlocks; i++)
+    {
+      const size_t n = blockSizes[i];
+      if (!n || n > p->props.blockSize || n > unknown - total)
+        return SZ_ERROR_PARAM;
+      total += n;
+    }
+    if ((!inStream && total != inDataSize)
+        || (p->expectedDataSize != unknown && total != p->expectedDataSize))
+      return SZ_ERROR_PARAM;
+    RINOK(Progress(progress, 0, 0))
+  }
+  #endif
 
   {
     unsigned i;
@@ -802,7 +840,7 @@ SRes Lzma2Enc_Encode2(CLzma2EncHandle p,
 
   #ifndef Z7_ST
   
-  if (p->props.numBlockThreads_Reduced > 1)
+  if (p->props.numBlockThreads_Reduced > 1 || numBlocks)
   {
     IMtCoderCallback2 vt;
 
@@ -851,12 +889,24 @@ SRes Lzma2Enc_Encode2(CLzma2EncHandle p,
       p->outBufSize = destBlockSize;
     }
 
-    p->mtCoder.numThreadsMax = (unsigned)p->props.numBlockThreads_Max;
+    p->mtCoder.numThreadsMax = (unsigned)(numBlocks
+        ? p->props.numBlockThreads_Reduced : p->props.numBlockThreads_Max);
+    /* Planned COPY pages finish much faster than BT4 searches. Keep one
+       extra output per worker so a slow first block does not stall the
+       whole queue. The caller budgets for one input and two outputs. */
+    p->mtCoder.queueDepth = p->props.planCopy && p->props.lzmaProps.btMode
+        && p->props.lzmaProps.level == 5 && p->mtCoder.numThreadsMax >= 4
+        && p->mtCoder.numThreadsMax <= 12 && p->mtCoder.blockSize >= ((size_t)1 << 26)
+        && p->mtCoder.blockSize <= ((size_t)1 << 27)
+        ? 2 * p->mtCoder.numThreadsMax : 0;
     p->mtCoder.numThreadGroups = p->props.numThreadGroups;
     p->mtCoder.expectedDataSize = p->expectedDataSize;
-    
+    p->mtCoder.blockSizes = blockSizes;
+    p->mtCoder.blocksLeft = numBlocks;
     {
       const SRes res = MtCoder_Code(&p->mtCoder);
+      p->mtCoder.blockSizes = NULL;
+      p->mtCoder.blocksLeft = 0;
       if (!outStream)
         *outBufSize = (size_t)(p->outBuf - outBuf);
       return res;

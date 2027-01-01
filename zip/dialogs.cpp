@@ -475,7 +475,7 @@ PackDialog::PackDialog (
     more->setObjectName ( "packMore" );
     bottom->addWidget ( more );
     bottom->addStretch ();
-    auto* start  = button ( "开始压缩(&S)", true );
+    start = button ( "开始压缩(&S)", true );
     auto* cancel = button ( "取消" );
     start->setObjectName ( "packStart" );
     start->setDefault ( true );
@@ -699,14 +699,30 @@ void PackDialog::updateName ( bool keepStem )
 {
     const auto fmt         = format->currentData ().toString ();
     const bool canPassword = canonicalFormat ( fmt ) == "zip" || canonicalFormat ( fmt ) == "7z";
-    const bool canStore    = canPassword || fmt == "tar";
+    const bool disc = fmt == "iso";
+    const bool storageOnly = fmt == "tar" || disc;
+    start->setText ( disc ? "创建映像(&S)" : fmt == "tar" ? "开始打包(&S)" : "开始压缩(&S)" );
+    verify->setText ( disc ? "校验映像内容(&T)" : "测试压缩文件(&T)" );
+    discard->setText ( disc ? "创建后删除原始文件" : "压缩后删除原始文件" );
+    each->setText ( disc ? "每项单独创建" : "每项单独压缩" );
+    const bool canStore = canPassword || storageOnly;
+    if ( storageOnly && savedLevel < 0 )
+    {
+        savedLevel = levels->currentIndex ();
+        levels->setCurrentIndex ( 0 );
+    }
+    else if ( !storageOnly && savedLevel >= 0 )
+    {
+        levels->setCurrentIndex ( savedLevel );
+        savedLevel = -1;
+    }
     if ( !canStore && levels->currentIndex () == 0 )
         levels->setCurrentIndex ( 1 );
     if ( auto* model = qobject_cast<QStandardItemModel*> ( levels->model () ) )
         model->item ( 0 )->setEnabled ( canStore );
     levels->setToolTip (
         fmt == "zpaq"                 ? "ZPAQ 可使用 m1、m2、m3 三档。创建后不支持修改、分卷或密码。"
-        : canPassword || fmt == "tar" ? ""
+        : canStore                     ? ""
                                       : "流式压缩最低使用快速压缩等级。"
     );
     const QStringList labels{ "快速压缩", "标准压缩", "极限压缩" };
@@ -724,10 +740,11 @@ void PackDialog::updateName ( bool keepStem )
         volumes->setCurrentIndex ( 0 );
     format->setToolTip (
         fmt == "zpaq"  ? "生成标准 ZPAQ 日志式归档。可浏览、预览、测试和解压，不能向原包追加文件。"
+        : fmt == "iso" ? "创建数据光盘映像。大文件或长路径自动使用 UDF，其余使用 ISO 9660 + Joliet。"
         : fmt == "exe" ? "使用标准 7-Zip 自解压窗口。接收方可在 Windows 上选择目录，无需安装解压程序。"
                        : ""
     );
-    levels->setEnabled ( fmt != "tar" );
+    levels->setEnabled ( !storageOnly );
     advanced->setEnabled ( canPassword || canonicalFormat ( fmt ).startsWith ( "tar" ) );
     if ( !canPassword )
     {
@@ -1114,7 +1131,7 @@ void PackDialog::accept ()
         return;
     options.set ( "morePack", more->isChecked () );
     options.set ( "format", settings.format );
-    options.set ( "level", levels->currentIndex () );
+    options.set ( "level", savedLevel >= 0 ? savedLevel : levels->currentIndex () );
     options.set ( "verify", settings.verify );
     for ( auto it = codecChanges.cbegin (); it != codecChanges.cend (); ++it )
     {

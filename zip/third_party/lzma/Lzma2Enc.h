@@ -55,6 +55,16 @@ SRes Lzma2Enc_Encode2(CLzma2EncHandle p,
     const Byte *inData, size_t inDataSize,
     ICompressProgressPtr progress);
 
+/* Optional per-call plan for MT builds. Sizes are immutable byte lengths,
+   valid through return. A zero count selects normal fixed-size encoding. */
+SRes Lzma2Enc_Encode2Plan(CLzma2EncHandle p,
+    ISeqOutStreamPtr outStream,
+    Byte *outBuf, size_t *outBufSize,
+    ISeqInStreamPtr inStream,
+    const Byte *inData, size_t inDataSize,
+    ICompressProgressPtr progress,
+    const size_t *blockSizes, size_t numBlocks);
+
 EXTERN_C_END
 
 #endif

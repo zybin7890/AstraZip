@@ -504,8 +504,8 @@ struct deflate_costs {
 #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
 
 /* Block split statistics.  See "Block splitting algorithm" below. */
-#define NUM_LITERAL_OBSERVATION_TYPES 8
-#define NUM_MATCH_OBSERVATION_TYPES 2
+#define NUM_LITERAL_OBSERVATION_TYPES 16
+#define NUM_MATCH_OBSERVATION_TYPES 4
 #define NUM_OBSERVATION_TYPES (NUM_LITERAL_OBSERVATION_TYPES + \
 			       NUM_MATCH_OBSERVATION_TYPES)
 #define NUM_OBSERVATIONS_PER_BLOCK_CHECK 512
@@ -2246,6 +2246,12 @@ out:
 	os->next = out_next;
 }
 
+#if SUPPORT_NEAR_OPTIMAL_PARSING
+static u32 deflate_compute_true_cost(struct libdeflate_compressor *c);
+static NOINLINE void
+deflate_try_compact_trees(struct libdeflate_compressor *c, u32 best_cost);
+#endif
+
 static void
 deflate_finish_block(struct libdeflate_compressor *c,
 		     struct deflate_output_bitstream *os,
@@ -2255,6 +2261,10 @@ deflate_finish_block(struct libdeflate_compressor *c,
 {
 	c->freqs.litlen[DEFLATE_END_OF_BLOCK]++;
 	deflate_make_huffman_codes(&c->freqs, &c->codes);
+#if SUPPORT_NEAR_OPTIMAL_PARSING
+	if (c->compression_level == 8)
+		deflate_try_compact_trees(c, deflate_compute_true_cost(c));
+#endif
 	deflate_flush_block(c, os, block_begin, block_length, sequences,
 			    is_final_block);
 }
@@ -2334,6 +2344,26 @@ observe_match(struct block_split_stats *stats, u32 length)
 	stats->num_new_observations++;
 }
 
+/* The local and near-optimal parsers use a finer split estimate.
+ * Group literals by three high bits and parity, and matches by length.
+ * Both distributions fit in the same observation window. */
+static forceinline void
+observe_fine_literal(struct block_split_stats *stats, u8 literal)
+{
+	stats->new_observations[((literal >> 4) & 14) | (literal & 1)]++;
+	stats->num_new_observations++;
+}
+
+static forceinline void
+observe_fine_match(struct block_split_stats *stats, u32 len)
+{
+	unsigned symbol = NUM_LITERAL_OBSERVATION_TYPES +
+			  (len >= 5) + (len >= 12) + (len >= 64);
+
+	stats->new_observations[symbol]++;
+	stats->num_new_observations++;
+}
+
 static void
 merge_new_observations(struct block_split_stats *stats)
 {
@@ -2348,7 +2378,8 @@ merge_new_observations(struct block_split_stats *stats)
 }
 
 static bool
-do_end_block_check(struct block_split_stats *stats, u32 block_length)
+do_end_block_check(struct block_split_stats *stats, u32 block_length,
+		   unsigned threshold)
 {
 	if (stats->num_observations > 0) {
 		/*
@@ -2381,11 +2412,11 @@ do_end_block_check(struct block_split_stats *stats, u32 block_length)
 			    stats->num_new_observations;
 		/*
 		 * Heuristic: the cutoff is when the sum of absolute differences
-		 * of probabilities becomes at least 200/512.  As above, the
+		 * of probabilities reaches threshold/512.  As above, the
 		 * probability is multiplied by both num_new_observations and
 		 * num_observations.  Be careful to avoid integer overflow.
 		 */
-		cutoff = stats->num_new_observations * 200 / 512 *
+		cutoff = stats->num_new_observations * threshold / 512 *
 			 stats->num_observations;
 		/*
 		 * Very short blocks have a lot of overhead for the Huffman
@@ -2423,7 +2454,7 @@ should_end_block(struct block_split_stats *stats,
 	if (!ready_to_check_block(stats, in_block_begin, in_next, in_end))
 		return false;
 
-	return do_end_block_check(stats, in_next - in_block_begin);
+	return do_end_block_check(stats, in_next - in_block_begin, 200);
 }
 
 /******************************************************************************/
@@ -3124,11 +3155,20 @@ deflate_local_path(struct libdeflate_compressor *c,
 			u32 close = (token & 511) > DEFLATE_MIN_MATCH_LEN ? c->p.g.nearby[i] : 0;
 			if (close && len >= DEFLATE_MIN_MATCH_LEN) {
 				u32 n = MIN(close & 511, len);
-				u32 price = cost[i + n] + lengths[n] +
-					    offsets[deflate_get_offset_slot(close >> 9)];
-				if (price < best) {
-					best = price;
-					winner = (close & ~511u) | n;
+				u32 near_extra = offsets[deflate_get_offset_slot(close >> 9)];
+
+				/* A nearer match may save more distance bits,
+				 * but end one byte too late for the next token.
+				 * Try the same bounded trims as the long match
+				 * without walking the hash chain again. */
+				for (unsigned k = 0; k <= 3 &&
+				     n >= DEFLATE_MIN_MATCH_LEN; k++, n--) {
+					u32 price = cost[i + n] + lengths[n] + near_extra;
+
+					if (price < best) {
+						best = price;
+						winner = (close & ~511u) | n;
+					}
 				}
 			}
 			for (unsigned k = 0; k <= 3 && len >= low; k++, len--) {
@@ -3158,10 +3198,10 @@ deflate_local_path(struct libdeflate_compressor *c,
 	deflate_finish_block(c, os, block, size, c->p.g.sequences, last);
 }
 
-static void
+static forceinline void
 deflate_compress_local(struct libdeflate_compressor * restrict c,
 		       const u8 *in, size_t in_nbytes,
-		       struct deflate_output_bitstream *os)
+		       struct deflate_output_bitstream *os, bool fast)
 {
 	const u8 *next = in;
 	const u8 *base = in;
@@ -3177,14 +3217,15 @@ deflate_compress_local(struct libdeflate_compressor * restrict c,
 		deflate_reset_symbol_frequencies(c);
 		do {
 			u32 available = MIN(end - next, DEFLATE_MAX_MATCH_LEN);
-			u32 nice = MIN(available, 88);
+			u32 nice = MIN(available, fast ? 72u : 96u);
 			u32 offset;
 			u32 near_dist = next - base - c->p.g.hc_mf.hash4_tab[hashes[1]];
 			u32 near3 = next - base - c->p.g.hc_mf.hash3_tab[hashes[0]];
 			u32 len = hc_matchfinder_longest_match(
 				&c->p.g.hc_mf, &base, next,
 				DEFLATE_MIN_MATCH_LEN - 1, available, nice,
-				next == covered ? 224 : 96, hashes, &offset, LAZY_MULTI_HOP);
+				next == covered ? (fast ? 112 : 256) : (fast ? 24 : 112),
+				hashes, &offset, LAZY_MULTI_HOP);
 			choices[next - start] = len >= DEFLATE_MIN_MATCH_LEN ?
 						 (offset << 9) | len : 0;
 			if (len > DEFLATE_MIN_MATCH_LEN)
@@ -3201,24 +3242,33 @@ deflate_compress_local(struct libdeflate_compressor * restrict c,
 					c->freqs.litlen[DEFLATE_FIRST_LEN_SYM +
 							deflate_length_slot[len]]++;
 					c->freqs.offset[deflate_get_offset_slot(offset)]++;
-					observe_match(&c->split_stats, len);
+					observe_fine_match(&c->split_stats, len);
 					covered += len;
 				} else {
 					c->freqs.litlen[*next]++;
-					observe_literal(&c->split_stats, *next);
+					observe_fine_literal(&c->split_stats, *next);
 					covered++;
 				}
 			}
 			next++;
-			if (covered - next >= 15) {
+			if (covered - next >= (fast ? 12 : 16)) {
 				u32 n = covered - next;
+				/* A path can trim a match to expose a better
+				 * successor. Leave its last position searchable
+				 * rather than forcing a literal at that boundary.
+				 * Keep full runs of maximum length inexpensive. */
+				if (n != DEFLATE_MAX_MATCH_LEN - 1)
+					n--;
 				hc_matchfinder_skip_bytes(&c->p.g.hc_mf, &base,
 					next, end, n, hashes, LAZY_MULTI_HOP);
 				memset(choices + (next - start), 0, n * sizeof(u32));
-				next = covered;
+				next += n;
 			}
 		} while (next < covered || (next < stop &&
-			 !should_end_block(&c->split_stats, start, next, end)));
+			 !(ready_to_check_block(&c->split_stats,
+						start, next, end) &&
+			   do_end_block_check(&c->split_stats,
+					      next - start, 210))));
 		ASSERT(next == covered && next - start <= AZ_LOCAL_LIMIT);
 		if (c->freqs.litlen[DEFLATE_FIRST_LEN_SYM + 28] * 258u >=
 		    (u32)(next - start) * 9 / 10) {
@@ -3257,7 +3307,7 @@ deflate_compress_lazy2(struct libdeflate_compressor * restrict c,
 		       struct deflate_output_bitstream *os)
 {
 	if (c->compression_level == 8 && in_nbytes >= 512 * 1024)
-		deflate_compress_local(c, in, in_nbytes, os);
+		deflate_compress_local(c, in, in_nbytes, os, false);
 	else
 		deflate_compress_lazy_generic(c, in, in_nbytes, os, true);
 }
@@ -3349,6 +3399,51 @@ deflate_compute_true_cost(struct libdeflate_compressor *c)
 			(c->codes.lens.offset[sym] +
 			 deflate_extra_offset_bits[sym]);
 	return cost;
+}
+
+/*
+ * Small blocks in a large file can also spend a noticeable fraction of their
+ * bits describing the Huffman trees.  A slightly shorter maximum length
+ * can make repeated lengths cheaper to describe, even if some actual
+ * symbols cost more.  Keep the parse and its true frequencies unchanged.
+ * Price the header and payload together, changing one alphabet at a time.
+ */
+static NOINLINE void
+deflate_try_compact_trees(struct libdeflate_compressor *c, u32 best_cost)
+{
+	struct deflate_codes best = c->codes;
+	unsigned dist;
+
+	for (dist = 0; dist < 2; dist++) {
+		const unsigned n = dist ? DEFLATE_NUM_OFFSET_SYMS :
+					  DEFLATE_NUM_LITLEN_SYMS;
+		const u32 *freqs = dist ? c->freqs.offset : c->freqs.litlen;
+		u8 *lens = dist ? c->codes.lens.offset : c->codes.lens.litlen;
+		u32 *words = dist ? c->codes.codewords.offset :
+				    c->codes.codewords.litlen;
+		unsigned i, used = 0, longest = 0;
+		unsigned trim;
+
+		for (i = 0; i < n; i++) {
+			used += freqs[i] != 0;
+			longest = MAX(longest, lens[i]);
+		}
+		/* Never ask for a tree too shallow for the used symbols. */
+		for (trim = 1; trim <= 4 && trim < longest; trim++) {
+			unsigned limit = longest - trim;
+			u32 bits;
+
+			if (used > (1U << limit))
+				break;
+			deflate_make_huffman_code(n, limit, freqs, lens, words);
+			bits = deflate_compute_true_cost(c);
+			if (bits < best_cost) {
+				best_cost = bits;
+				best = c->codes;
+			}
+		}
+		c->codes = best;
+	}
 }
 
 /* Set the current cost model from the codeword lengths specified in @lens. */
@@ -3903,6 +3998,9 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 	struct deflate_sequence seq_;
 	struct deflate_sequence *seq = NULL;
 	u32 i;
+	const bool small_stream = c->compression_level == 12 &&
+		is_first_block && is_final_block && !os->sync_flush &&
+		block_length <= MATCHFINDER_WINDOW_SIZE;
 
 	ASSERT(block_length >= 1 && block_length <= MAX_BLOCK_LENGTH);
 
@@ -3952,6 +4050,13 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		static_cost = deflate_find_min_cost_path(c, block_length,
 							 cache_ptr) / BIT_COST;
 		static_cost += 7; /* for the end-of-block symbol */
+		if (small_stream) {
+			/* This path already has a dynamic tree, too.  The
+			 * final flush checks both encodings for the path. */
+			u32 bits = deflate_compute_true_cost(c);
+
+			static_cost = MIN(static_cost, bits);
+		}
 
 		/* Restore c->p.n.costs. */
 		c->p.n.costs = c->p.n.costs_saved;
@@ -4025,6 +4130,11 @@ deflate_optimize_and_flush_block(struct libdeflate_compressor *c,
 		deflate_find_min_cost_path(c, block_length, cache_ptr);
 		deflate_set_costs_from_codes(c, &c->codes.lens);
 	}
+	/* Level 12 restores the best path even for a one-bit gain.
+	 * Skip tree compaction when the literal or static path wins. */
+	if (c->compression_level == 12 &&
+	    best_true_cost <= MIN(only_lits_cost, static_cost))
+		deflate_try_compact_trees(c, best_true_cost);
 	deflate_flush_block(c, os, block_begin, block_length, seq,
 			    is_final_block);
 }
@@ -4192,13 +4302,11 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 			}
 			if (in_next >= next_observation) {
 				if (best_len >= min_len) {
-					observe_match(&c->split_stats,
-						      best_len);
+					observe_fine_match(&c->split_stats, best_len);
 					next_observation = in_next + best_len;
 					c->p.n.new_match_len_freqs[best_len]++;
 				} else {
-					observe_literal(&c->split_stats,
-							*in_next);
+					observe_fine_literal(&c->split_stats, *in_next);
 					next_observation = in_next + 1;
 				}
 			}
@@ -4266,7 +4374,7 @@ deflate_compress_near_optimal(struct libdeflate_compressor * restrict c,
 				continue;
 			/* Check if it would be worthwhile to end the block. */
 			if (do_end_block_check(&c->split_stats,
-					       in_next - in_block_begin)) {
+					       in_next - in_block_begin, 210)) {
 				change_detected = true;
 				break;
 			}
@@ -4518,10 +4626,10 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		break;
 	case 12:
 	default:
-		c->max_search_depth = 300;
-		c->nice_match_length = DEFLATE_MAX_MATCH_LEN;
-		c->p.n.max_optim_passes = 10;
-		c->p.n.min_improvement_to_continue = 1;
+		c->max_search_depth = 160;
+		c->nice_match_length = 152;
+		c->p.n.max_optim_passes = 6;
+		c->p.n.min_improvement_to_continue = 4;
 		c->p.n.min_bits_to_use_nonfinal_path = 1;
 		c->p.n.max_len_to_optimize_static_block = 10000;
 		break;
@@ -4550,7 +4658,7 @@ libdeflate_alloc_compressor(int compression_level)
 static size_t
 deflate_compress_buffer(struct libdeflate_compressor *c,
 			const void *in, size_t in_nbytes,
-			void *out, size_t out_nbytes_avail, bool sync_flush)
+			void *out, size_t out_nbytes_avail, bool sync_flush, bool fast_local)
 {
 	struct deflate_output_bitstream os;
 
@@ -4586,6 +4694,8 @@ deflate_compress_buffer(struct libdeflate_compressor *c,
 		if (!used || !sync_flush || !in_nbytes)
 			return used;
 		os.next += used;
+	} else if (fast_local) {
+		deflate_compress_local(c, in, in_nbytes, &os, true);
 	} else {
 		(*c->impl)(c, in, in_nbytes, &os);
 	}
@@ -4629,7 +4739,7 @@ libdeflate_deflate_compress(struct libdeflate_compressor *c,
 			    const void *in, size_t in_nbytes,
 			    void *out, size_t out_nbytes_avail)
 {
-	return deflate_compress_buffer(c, in, in_nbytes, out, out_nbytes_avail, false);
+	return deflate_compress_buffer(c, in, in_nbytes, out, out_nbytes_avail, false, false);
 }
 
 LIBDEFLATEAPI size_t
@@ -4637,7 +4747,18 @@ libdeflate_deflate_compress_sync(struct libdeflate_compressor *c,
 				 const void *in, size_t in_nbytes,
 				 void *out, size_t out_nbytes_avail)
 {
-	return deflate_compress_buffer(c, in, in_nbytes, out, out_nbytes_avail, true);
+	return deflate_compress_buffer(c, in, in_nbytes, out, out_nbytes_avail, true, false);
+}
+
+LIBDEFLATEAPI size_t
+libdeflate_deflate_compress_local(struct libdeflate_compressor *c,
+				  const void *in, size_t in_nbytes,
+				  void *out, size_t out_nbytes_avail, int final_chunk)
+{
+	/* Only level 8 reserves space for the per-position match choices. */
+	if (c->compression_level != 8 || in_nbytes < 512 * 1024)
+		return 0;
+	return deflate_compress_buffer(c, in, in_nbytes, out, out_nbytes_avail, !final_chunk, true);
 }
 
 LIBDEFLATEAPI void

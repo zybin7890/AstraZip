@@ -76,7 +76,10 @@ typedef struct CMtCoder_
   /* input variables */
   
   size_t blockSize;        /* size of input block */
+  const size_t *blockSizes; /* optional input lengths, consumed under readEvent */
+  size_t blocksLeft;
   unsigned numThreadsMax;
+  unsigned queueDepth;     /* optional number of output blocks; zero for the SDK default */
   unsigned numThreadGroups;
   UInt64 expectedDataSize;
 

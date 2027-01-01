@@ -2,9 +2,12 @@
 
 #include "adaptive.h"
 #include "safety.h"
+#include "iso_writer.h"
 #include "seven_blocks.h"
 #include "tar_links.h"
 #include "worker_cpu.h"
+#include "xz_reader.h"
+#include "xz_writer.h"
 #include "zip_writer.h"
 #include "zipx_names.h"
 #include "zipx_parts.h"
@@ -56,6 +59,7 @@ const QStringList extensions{
     "001",
     "z01",
     "iso",
+    "udf",
     "wim",
     "esd",
     "dmg",
@@ -153,7 +157,8 @@ QStringList packFormats ()
         "tar.gz",
         "tar.xz",
         "tar.bz2",
-        "bz2"
+        "bz2",
+        "iso"
     };
     return result;
 }
@@ -928,6 +933,17 @@ void Engine::checkDictionary ( const Archive& a ) const
 Archive Engine::open ( const QString& file, const QString& password, int codepage )
 {
     notify ( "正在读取压缩目录" );
+    // Limit the fast reader to the outer, uncompressed TAR. Nested streams
+    // and code-page overrides retain their existing codec and cache paths.
+    if ( !forceExternal && password.isEmpty () && !codepage && file.endsWith ( ".tar", Qt::CaseInsensitive ) )
+    {
+        Archive tar;
+        if ( detail::readPlainTar ( tar, file, *this ) )
+        {
+            detail::indexEntries ( tar );
+            return tar;
+        }
+    }
     auto a = list ( file, password, codepage );
     if ( ( a.format == "zip" || a.format == "7z" ) && a.volumes == 1 && !a.encrypted && a.entries.size () == 1
          && detail::layerName ( a.entries.constFirst ().path ) )
@@ -1003,8 +1019,10 @@ Archive Engine::open ( const QString& file, const QString& password, int codepag
     return a;
 }
 
-int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks, int* deflateSegments )
+int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks, int* deflateSegments, int* rarReaders )
 {
+    if ( rarReaders )
+        *rarReaders = 0;
     if ( deflateSegments )
         *deflateSegments = 0;
 #ifdef Q_OS_WIN
@@ -1013,7 +1031,9 @@ int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks, 
     detail::unchanged ( a );
     checkDictionary ( a );
     notify ( "正在测试压缩包" );
-    const int blocks = password.isEmpty () ? detail::decodeSevenBlocks ( a, *this ) : 0;
+    const int blocks = !password.isEmpty () ? 0
+                     : a.format == "xz"     ? detail::decodeXzBlocks ( a, *this )
+                                             : detail::decodeSevenBlocks ( a, *this );
     if ( lzma2Blocks )
         *lzma2Blocks = blocks;
     if ( blocks )
@@ -1029,8 +1049,15 @@ int Engine::test ( const Archive& a, const QString& password, int* lzma2Blocks, 
         detail::unchanged ( a );
         return streamed;
     }
+    if ( a.nativeTar && !forceExternal )
+    {
+        detail::verifyPlainTar ( a, *this );
+        check ();
+        detail::unchanged ( a );
+        return 0;
+    }
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
-    if ( a.nativeSeven && !forceExternal && password.isEmpty () && detail::testSeven ( a, *this, password ) )
+    if ( a.nativeSeven && !forceExternal && password.isEmpty () && detail::testSeven ( a, *this, password, rarReaders ) )
     {
         check ();
         detail::unchanged ( a );
@@ -1076,7 +1103,7 @@ QByteArray Engine::preview ( const Archive& a, const QString& member, const QStr
         return detail::processAlzip ( a, *this, { a.index.value ( member ) }, {}, true );
     if ( a.extra )
         return detail::processExtra ( a, *this, { a.index.value ( member ) }, {}, true );
-    if ( a.tarHardLinks )
+    if ( a.tarHardLinks || a.nativeTar )
     {
         detail::TarInput tar ( a );
         tar.seek ( e );
@@ -1290,6 +1317,8 @@ QString Engine::create ( const Pack& s, QString* encoder )
 #else
     stats.topLevelOnly = !forceExternal && s.format == "zip" && !s.skipRoot;
 #endif
+    if ( format == "iso" || ( !forceExternal && format == "tar" && tarUtf8 && !s.storeHardLinks && !s.skipRoot ) )
+        stats.topLevelOnly = true;
     auto inputs = inputList ( s.inputs, output, nullptr, &stats );
     if ( inputs.isEmpty () )
         throw Error{ "所有源文件都被排除了，请检查压缩设置。" };
@@ -1310,6 +1339,19 @@ QString Engine::create ( const Pack& s, QString* encoder )
     QTemporaryDir temp ( dst.absolutePath () + "/.astrazip-XXXXXX" );
     if ( !temp.isValid () )
         throw Error{ "无法创建压缩临时目录。", temp.errorString () };
+    if ( format == "iso" )
+    {
+        if ( forceExternal )
+            throw Error{ "7-Zip 不支持创建 ISO，请将引擎切回自动。" };
+        const auto part = temp.filePath ( "archive.iso" );
+        notify ( "正在创建光盘映像 " + dst.fileName () );
+        const bool udf = detail::writeIso ( part, inputs, s, *this );
+        notify ( "正在保存光盘映像", 100 );
+        publish ( part, output, s.replace );
+        if ( encoder )
+            *encoder = udf ? "astrazip-udf" : "astrazip-iso";
+        return output;
+    }
     if ( format == "zpaq" )
     {
         const auto part = temp.filePath ( "archive.zpaq" );
@@ -1425,10 +1467,12 @@ QString Engine::create ( const Pack& s, QString* encoder )
         args << "-v" + QString::number ( s.volumeMiB ) + "m";
     args << part << "@" + listFile;
     notify ( "正在压缩 " + dst.fileName () );
+    const QString complete = selfExtracting ? part : temp.filePath ( "archive." + format );
+    bool streamedXz = false;
     qint64     bytes       = 0;
-    const bool nativeZip   = detail::writeFastZip ( part, inputs, s, *this, &bytes );
-    const bool nativeSeven = !nativeZip && detail::writeFastSeven ( part, inputs, s, *this, &bytes );
-    const bool native      = nativeZip || nativeSeven;
+    const bool zipOrTar    = detail::writeZipOrTar ( part, inputs, s, *this, &bytes );
+    const bool nativeSeven = !zipOrTar && detail::writeFastSeven ( part, inputs, s, *this, &bytes );
+    const bool native      = zipOrTar || nativeSeven;
     if ( !native )
     {
         if ( stats.topLevelOnly )
@@ -1445,18 +1489,29 @@ QString Engine::create ( const Pack& s, QString* encoder )
             args.insert ( 1, "-x@" + excluded );
         }
         detail::writeNames ( listFile, inputs );
-        command ( args, s.password );
+#ifdef ASTRA_NATIVE_7Z_ENC
+        // Hard links still require a complete inner archive for alias validation.
+        if ( ( format == "xz" || format == "tar.xz" ) && !stats.storeHardLinks )
+        {
+            streamedXz = detail::writeFastXz (
+                complete, inputs, stats.bytes, first == "tar" ? args : QStringList{}, s, *this
+            );
+            if ( streamedXz && encoder )
+                *encoder = "astrazip-xz";
+        }
+#endif
+        if ( !streamedXz )
+            command ( args, s.password );
         // Check the inner TAR before wrapping or publishing it. A codec-side
         // name conversion must never leave an alias pointing outside the set.
         if ( stats.storeHardLinks )
             list ( part, {}, 0 );
     }
     else if ( encoder )
-        *encoder = nativeSeven ? "astrazip-7z" : "astrazip";
-    const QString complete = selfExtracting ? part : temp.filePath ( "archive." + format );
+        *encoder = nativeSeven ? "astrazip-7z" : s.format == "tar" ? "astrazip-tar" : "astrazip";
     if ( !s.comment.isEmpty () && first == "zip" && !split )
         detail::setComment ( complete, s.comment, utf8Comment );
-    if ( first != format )
+    if ( first != format && !streamedXz )
     {
         const auto t = format == "tar.gz" ? "gzip" : format == "tar.bz2" ? "bzip2" : "xz";
         notify ( "正在压缩 TAR 数据" );
@@ -1465,7 +1520,7 @@ QString Engine::create ( const Pack& s, QString* encoder )
                 QString ( "-t" ) + t,
                 "-mx=" + QString::number ( std::max ( 1, s.level ) ),
                 "-sse",
-                "-mmt=on",
+                format == "tar.xz" && s.threads > 0 ? "-mmt=" + QString::number ( s.threads ) : QString ( "-mmt=on" ),
                 "--",
                 complete,
                 part }
@@ -1516,13 +1571,31 @@ QString Engine::create ( const Pack& s, QString* encoder )
         notify ( "正在验证新压缩包" );
         // Read the physical file rather than interpreting a user's filename
         // as a nested layer. Unsupported streams still get the full codec test.
-        const bool verifyBlocks = nativeSeven || largeFile;
+        const bool verifyBlocks = nativeSeven || largeFile || streamedXz;
         if ( native || verifyBlocks )
         {
             auto verifier = *this;
             if ( s.threads > 0 )
                 verifier.threads = s.threads;
             const auto created = verifyBlocks ? verifier.list ( complete, {}, 0 ) : verifier.open ( complete );
+#ifdef Q_OS_WIN
+            // Validation of a just-created single stream can reuse a fraction
+            // of the encoder budget. The regular test and extract paths keep
+            // their own buffer limits, as do manually limited jobs.
+            if ( ( nativeSeven || streamedXz ) && stats.files == 1 && created.unpacked >= ( 1LL << 31 )
+                 && !s.threads && !threads && memoryMiB == 384 && s.method.isEmpty ()
+                 && ( s.level == 5 || s.level == 9 ) )
+            {
+                MEMORYSTATUSEX mem{};
+                mem.dwLength = sizeof ( mem );
+                if ( GlobalMemoryStatusEx ( &mem ) )
+                {
+                    const auto available = std::min ( mem.ullAvailPhys, mem.ullAvailPageFile );
+                    const int limit = std::clamp ( maxDictionaryGiB, 1, 12 ) * 256;
+                    verifier.memoryMiB = std::max ( memoryMiB, int ( std::min<quint64> ( limit, available / ( 5 << 20 ) ) ) );
+                }
+            }
+#endif
             verifier.test ( created );
         }
         else

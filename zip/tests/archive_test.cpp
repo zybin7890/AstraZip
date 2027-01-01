@@ -5,6 +5,7 @@
 #include "third_party/libdeflate/libdeflate.h"
 #include "third_party/lzma/Alloc.h"
 #include "third_party/lzma/Lzma2Enc.h"
+#include <zlib.h>
 #endif
 #include "zipx_fixture.h"
 #include "zipx_parts.h"
@@ -244,6 +245,78 @@ private slots:
                     engine.create ( p );
                 }
             ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void isoDataDisc ()
+    {
+        const auto root = f ( "光盘素材" );
+        auto p = pack ( "data.iso" );
+        p.inputs = { root };
+        p.skipRoot = true;
+        p.skipThumbs = true;
+        p.excludedSuffixes = { ".tmp" };
+        const QString longest = QString ( 60, QChar ( 0x4e2d ) ) + ".txt";
+        const QByteArray odd ( 2049, 'q' );
+        write ( root + "/" + longest, odd );
+        write ( root + "/Thumbs.db", "skip" );
+        write ( root + "/编号/忽略.tmp", "skip" );
+        for ( int i = 0; i < 93; ++i )
+            write ( root + "/编号/重复短文件名-" + QString::number ( i ) + ".txt", QByteArray::number ( i ) );
+        QString encoder;
+        try
+        {
+            engine.create ( p, &encoder );
+            QCOMPARE ( encoder, QString ( "astrazip-iso" ) );
+            const auto raw = bytes ( p.path );
+            QCOMPARE ( raw.size () % 2048, 0 );
+            QCOMPARE ( raw.mid ( 16 * 2048 + 1, 5 ), QByteArray ( "CD001" ) );
+            QCOMPARE ( raw.mid ( 17 * 2048 + 88, 3 ), QByteArray ( "%/E" ) );
+            QCOMPARE ( raw.count ( odd ), 1 );
+            const auto* length = raw.constData () + 16 * 2048 + 80;
+            QCOMPARE ( qFromLittleEndian<quint32> ( length ), quint32 ( raw.size () / 2048 ) );
+            QCOMPARE ( qFromBigEndian<quint32> ( length + 4 ), quint32 ( raw.size () / 2048 ) );
+            Engine reader;
+            reader.forceExternal = true;
+            const auto a = reader.open ( p.path );
+            QCOMPARE ( a.files, 94 );
+            QCOMPARE ( a.folders, 1 );
+            QCOMPARE ( reader.preview ( a, longest ), odd );
+            QCOMPARE ( reader.preview ( a, "编号/重复短文件名-92.txt" ), QByteArray ( "92" ) );
+            QVERIFY ( !a.editable () );
+
+            p.replace = true;
+            Engine interrupted;
+            bool stop = false;
+            interrupted.progress = [ & ] ( int percent, const QString& ) { stop = percent >= 0; };
+            interrupted.cancelled = [ & ] { return stop; };
+            QVERIFY ( fails ( [ & ] { interrupted.create ( p ); }, Error::Cancelled ) );
+            QCOMPARE ( bytes ( p.path ), raw );
+            QVERIFY ( fails ( [ & ] { reader.create ( p ); } ) );
+            const auto extended = "x" + longest;
+            write ( root + "/" + extended, "wide" );
+            write ( root + "/空文件", {} );
+            p.path = f ( "extended.iso" );
+            engine.create ( p, &encoder );
+            QCOMPARE ( encoder, QString ( "astrazip-udf" ) );
+            const auto udf = reader.open ( p.path );
+            QCOMPARE ( udf.format, QString ( "udf" ) );
+            QCOMPARE ( udf.files, 96 );
+            QCOMPARE ( udf.folders, 1 );
+            QCOMPARE ( reader.preview ( udf, extended ), QByteArray ( "wide" ) );
+            QCOMPARE ( reader.preview ( udf, "编号/重复短文件名-89.txt" ), QByteArray ( "89" ) );
+            QCOMPARE ( reader.preview ( udf, "空文件" ), QByteArray () );
+            reader.test ( udf );
+            const auto out = f ( "data-disc" );
+            QCOMPARE ( engine.extract ( udf, { out, {} } ).written, 96 );
+            QCOMPARE ( bytes ( out + "/" + longest ), odd );
+            const auto before = bytes ( p.path );
+            write ( root + "/长" + QString ( 127, 'a' ), "too long" );
+            QVERIFY ( fails ( [ & ] { engine.create ( p ); } ) );
+            QCOMPARE ( bytes ( p.path ), before );
         }
         catch ( const Error& e )
         {
@@ -1610,6 +1683,107 @@ private slots:
         QCOMPARE ( bytes ( target + '/' + source ), data );
         QCOMPARE ( bytes ( target + '/' + other ), QByteArray ( "old record" ) );
     }
+    void plainTar ()
+    {
+        try
+        {
+            const QString base = "普通TAR", dirName = base + '/' + QString ( 70, 'a' );
+            const auto nested = dirName + '/' + QString ( 20, QChar ( u'图' ) ) + ".dat";
+            write ( f ( nested ), QByteArray ( 513, 'a' ) );
+            write ( f ( base + "/empty" ), {} );
+            write ( f ( base + "/skip.tmp" ), "ignored" );
+            write ( f ( base + "/aligned" ), QByteArray ( 512, 'b' ) );
+            write ( f ( base + "/large" ), QByteArray ( 9 * 1024 * 1024 + 1, 'c' ) );
+            QVERIFY ( QDir ().mkpath ( f ( base + "/folder" ) ) );
+            Pack p{ f ( "ordinary.tar" ), { f ( base ) }, "tar" };
+            p.excludedSuffixes = { ".tmp" };
+            QString encoder;
+            const auto a = engine.open ( engine.create ( p, &encoder ) );
+            QCOMPARE ( encoder, QString ( "astrazip-tar" ) );
+            QVERIFY ( a.nativeTar && !a.nativeZip && !a.nativeSeven && !a.tarHardLinks );
+            QCOMPARE ( a.files, 4 );
+            QCOMPARE ( a.folders, 3 );
+            QCOMPARE ( a.size, 7 * 512LL + 1024 + 512 + 9 * 1024 * 1024 + 512 + 1024 );
+            QCOMPARE ( engine.preview ( a, nested ), bytes ( f ( nested ) ) );
+            Engine external;
+            external.forceExternal = true;
+            const auto cross = external.open ( p.path );
+            QVERIFY ( !cross.nativeTar );
+            QCOMPARE ( external.preview ( cross, nested ), bytes ( f ( nested ) ) );
+            external.test ( cross );
+            const auto dest = f ( "tar-output" );
+            QCOMPARE ( engine.extract ( a, { dest, { nested } } ).written, 1 );
+            QCOMPARE ( bytes ( dest + '/' + nested ), bytes ( f ( nested ) ) );
+            QCOMPARE ( engine.extract ( a, { dest, {}, Conflict::Replace } ).written, 4 );
+            QCOMPARE ( bytes ( dest + '/' + base + "/large" ), bytes ( f ( base + "/large" ) ) );
+            QVERIFY ( QFileInfo ( dest + '/' + base + "/folder" ).isDir () );
+
+            auto stale = a;
+            ++stale.entries[ a.index.value ( nested ) ].dataOffset;
+            write ( dest + '/' + nested, "old" );
+            QVERIFY ( fails ( [ & ] { engine.extract ( stale, { dest, {}, Conflict::Replace } ); } ) );
+            QCOMPARE ( bytes ( dest + '/' + nested ), QByteArray ( "old" ) );
+            Engine limited;
+            limited.memoryMiB = 1;
+            limited.threads = 1;
+            bool stop = false;
+            limited.progress = [ & ] ( int value, const QString& name )
+            {
+                if ( name.endsWith ( "/large" ) && value > 0 && value < 100 )
+                    stop = true;
+            };
+            limited.cancelled = [ & ] { return stop; };
+            QVERIFY ( fails ( [ & ] { limited.extract ( a, { dest, {}, Conflict::Replace } ); }, Error::Cancelled ) );
+            QCOMPARE ( bytes ( dest + '/' + nested ), QByteArray ( "old" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void plainTarMetadata ()
+    {
+        // Exact field lengths in UTF-8, including a directory whose trailing
+        // slash would otherwise overflow the 100-byte name field.
+        const auto root = QString ( 33, QChar ( u'界' ) ) + '1';
+        const auto prefix = root + '/' + QString ( 18, QChar ( u'路' ) );
+        const auto leaf = QString ( 33, QChar ( u'文' ) ) + 'x';
+        const auto name = prefix + '/' + leaf;
+        write ( f ( name ), "data" );
+        const auto path = f ( "metadata.tar" );
+        try
+        {
+            const auto a = engine.open ( engine.create ( { path, { f ( root ) }, "tar" } ) );
+            QVERIFY ( a.nativeTar );
+            const auto contents = bytes ( path );
+            QCOMPARE ( contents.size (), 3072 );
+            QCOMPARE ( contents.left ( 100 ), root.toUtf8 () );
+            QCOMPARE ( contents.mid ( 1024, 100 ), leaf.toUtf8 () );
+            QCOMPARE ( contents.mid ( 1024 + 345, 155 ), prefix.toUtf8 () );
+            const auto dest = f ( "restore-times" );
+            QCOMPARE ( engine.extract ( a, { dest, {} } ).written, 1 );
+            for ( const auto& entry : { root, prefix, name } )
+            {
+                QCOMPARE (
+                    QFileInfo ( dest + '/' + entry ).lastModified ().toSecsSinceEpoch (),
+                    QFileInfo ( f ( entry ) ).lastModified ().toSecsSinceEpoch ()
+                );
+            }
+            QCOMPARE ( bytes ( dest + '/' + name ), QByteArray ( "data" ) );
+            // A single component over 100 bytes cannot be split across the
+            // USTAR fields. Verify the existing GNU encoder fallback as well.
+            const auto tooLong = QString ( 35, QChar ( u'书' ) ) + ".txt";
+            write ( f ( tooLong ), "long member" );
+            QString encoder;
+            const auto gnu = engine.open ( engine.create ( { f ( "gnu.tar" ), { f ( tooLong ) }, "tar" }, &encoder ) );
+            QCOMPARE ( encoder, QString ( "7z" ) );
+            QCOMPARE ( engine.preview ( gnu, tooLong ), QByteArray ( "long member" ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
     void tarHardLinks ()
     {
         const QString root   = "硬链接";
@@ -1957,6 +2131,147 @@ private slots:
         }
     }
 #endif
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    void xzIndependentChecks ()
+    {
+        // Two liblzma LZMA2 blocks without optional header lengths. Their
+        // dictionaries differ, and each has an independent CRC64/XZ.
+        const auto sample = QByteArray::fromHex (
+            "fd377a585a000004e6d6b446"
+            "020021010c0000008f98419c01000831323334353637383900000000fa3919dfbbc95d99"
+            "020021010e000000045048360100057365636f6e6400000038e888c5c630b474"
+            "000221091e060000bc261687b1c467fb020000000004595a"
+        );
+        const auto path = f ( "independent.bin.xz" );
+        write ( path, sample );
+        Engine reader;
+        reader.threads = 2;
+        try
+        {
+            const auto archive = reader.open ( path );
+            int blocks = -1;
+            reader.test ( archive, {}, &blocks );
+            QCOMPARE ( blocks, 2 );
+            const auto target = f ( "xz-independent" );
+            QCOMPARE ( reader.extract ( archive, { target } ).lzma2Blocks, 2 );
+            QCOMPARE ( bytes ( target + "/independent.bin" ), QByteArray ( "123456789second" ) );
+
+            Engine single;
+            single.threads = 1;
+            single.test ( archive, {}, &blocks );
+            QCOMPARE ( blocks, 0 );
+            single.threads = 2;
+            single.memoryMiB = 1;
+            single.test ( archive, {}, &blocks );
+            QCOMPARE ( blocks, 0 );
+
+            // Corrupt block padding and each data check separately. No part
+            // of the staged output may be visible in the destination.
+            for ( const int index : { 37, 47, 79 } )
+            {
+                auto corrupt = sample;
+                corrupt[ index ] ^= 1;
+                const auto bad = f ( QString ( "broken-%1.xz" ).arg ( index ) );
+                write ( bad, corrupt );
+                const auto destination = f ( QString ( "xz-broken-%1" ).arg ( index ) );
+                QVERIFY ( fails ( [ & ] { reader.test ( reader.open ( bad ) ); } ) );
+                QVERIFY ( fails ( [ & ] { reader.extract ( reader.open ( bad ), { destination } ); } ) );
+                QVERIFY ( !QFileInfo::exists ( destination ) );
+            }
+            // Advertise a 4 GiB dictionary on the second block only. Clear
+            // handler summaries so the independent block inspection is tested.
+            auto oversized = sample;
+            oversized[ 52 ] = 40;
+            qToLittleEndian<quint32> (
+                libdeflate_crc32 ( 0, oversized.constData () + 48, 8 ), oversized.data () + 56
+            );
+            const auto huge = f ( "xz-second-dictionary.xz" );
+            write ( huge, oversized );
+            auto limited = reader.open ( huge );
+            limited.method.clear ();
+            limited.entries.first ().method.clear ();
+            reader.maxDictionaryGiB = 1;
+            QVERIFY ( fails ( [ & ] { reader.test ( limited ); } ) );
+        }
+        catch ( const Error& e )
+        {
+            QFAIL ( qPrintable ( e.message + " " + e.detail ) );
+        }
+    }
+    void xzBlocksAndTarStream ()
+    {
+        try
+        {
+            const QString file = f ( "xz-input.bin" );
+            QByteArray raw ( 17 * 1024 * 1024 + 7, 'X' );
+            for ( qsizetype at = 0; at < raw.size (); at += 4093 )
+                raw[ at ] = char ( at >> 8 );
+            write ( file, raw );
+            Pack cfg{ f ( "xz-input.bin.xz" ), { file }, "xz" };
+            cfg.level = 1;
+            cfg.threads = 2;
+            Engine codec;
+            QString encoder;
+            const auto packed = codec.create ( cfg, &encoder );
+            const auto stream = bytes ( packed );
+            if ( encoder == "astrazip-xz" )
+            {
+                QCOMPARE ( stream.first ( 8 ), QByteArray::fromHex ( "fd377a585a000001" ) );
+                QCOMPARE ( uchar ( stream.at ( 13 ) ), 0xc0 );
+                const auto backward = qFromLittleEndian<quint32> ( stream.constData () + stream.size () - 8 );
+                const auto index = stream.size () - 12 - 4 * ( qsizetype ( backward ) + 1 );
+                QVERIFY ( index >= 12 && index + 2 < stream.size () );
+                QCOMPARE ( stream.mid ( index, 2 ), QByteArray::fromHex ( "0002" ) );
+            }
+            const auto output = f ( "xz-unpacked" );
+            QCOMPARE ( codec.extract ( codec.open ( packed ), { output } ).written, 1 );
+            QCOMPARE ( bytes ( output + "/xz-input.bin" ), raw );
+            Engine external;
+            external.forceExternal = true;
+            external.test ( external.open ( packed ) );
+            auto damaged = stream;
+            damaged[ stream.size () / 2 ] ^= 1;
+            const auto bad = f ( "xz-corrupt.xz" );
+            write ( bad, damaged );
+            QVERIFY ( fails ( [ & ] { codec.test ( codec.open ( bad ) ); } ) );
+
+            const auto tree = f ( "xz-tree" );
+            write ( tree + "/Thumbs.db", "ignored" );
+            write ( tree + "/子目录/item.txt", data );
+            write ( tree + "/empty", {} );
+            Pack tar{ f ( "xz-stream.txz" ), { tree }, "txz" };
+            tar.skipThumbs = true;
+            bool stagedTar = false;
+            codec.progress = [ & ] ( int, const QString& )
+            {
+                const auto entries = QDir ( dir.path () ).entryList (
+                    { ".astrazip-*" }, QDir::Hidden | QDir::Dirs | QDir::NoDotAndDotDot
+                );
+                for ( const auto& stage : entries )
+                    stagedTar |= QFileInfo::exists ( f ( stage + "/archive.tar" ) );
+            };
+            const auto txz = codec.create ( tar, &encoder );
+            codec.progress = {};
+            if ( encoder == "astrazip-xz" )
+                QVERIFY ( !stagedTar );
+            const auto wrapped = codec.open ( txz );
+            QCOMPARE ( wrapped.files, 2 );
+            QCOMPARE ( codec.preview ( wrapped, "xz-tree/子目录/item.txt" ), data );
+            QCOMPARE ( wrapped.entry ( "xz-tree/empty" ).size, 0 );
+            bool cancel = false;
+            codec.cancelled = [ & ] { return cancel; };
+            codec.progress = [ & ] ( int pct, const QString& ) { cancel |= pct >= 0; };
+            tar.path = f ( "xz-cancel.txz" );
+            QVERIFY ( fails ( [ & ] { codec.create ( tar ); }, Error::Cancelled ) );
+            QVERIFY ( !QFileInfo::exists ( tar.path ) );
+        }
+        catch ( const Error& error )
+        {
+            QFAIL ( qPrintable ( error.message + " " + error.detail ) );
+        }
+    }
+#endif
+
     void dictionaryLimit ()
     {
         // A valid single-block XZ containing 80 bytes. Only its advertised
@@ -2875,12 +3190,19 @@ private slots:
             write ( it.value ().last (), QByteArray ( it.key (), 'b' ) );
         }
         QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=2m:d=2m:mc=16:fb=128:pb=0:lc=4" ) );
+        // One duplicated full header among many different files can
+        // share a block without serializing the whole source tree.
+        write ( pair.last (), bytes ( pair.first () ) );
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=8m:d=8m:mc=48:fb=128:pb=0:lc=4" ) );
+        write ( pair.last (), QByteArray ( 4096, 'b' ) );
         // Equal forwarding headers should not serialize an entire SDK.
         const auto small = samples.take ( 4100 );
         for ( const auto& path : small )
             write ( path, QByteArray ( 64, 'x' ) );
         samples.insert ( 64, small );
-        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=4m:d=4m:mc=64:fb=128:pb=0:lc=4" ) );
+        QCOMPARE ( method (), QStringLiteral ( "LZMA2:c=6m:d=6m:mc=48:fb=128:pb=0:lc=4" ) );
+        QCOMPARE ( detail::documentMethod ( samples, 8 * MiB, 1024 ),
+                   QStringLiteral ( "LZMA2:c=4m:d=4m:mc=64:fb=128:pb=0:lc=4" ) );
         write ( pair.last (), bytes ( pair.first () ) );
         QCOMPARE ( method (), QStringLiteral ( "LZMA2:mc=8:fb=128:pb=0:lc=4:mf=bt3" ) );
         QVERIFY ( QFile::remove ( pair.last () ) );
@@ -2911,6 +3233,32 @@ private slots:
             p.inputs = { f ( "snapshots" ) };
             p.level  = 5;
             p.solid  = true;
+#if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+            // Cancel during a many-file solid creation, then reuse the inputs.
+            Engine interrupted;
+            std::atomic_bool stop{ false };
+            interrupted.progress = [ & ] ( int value, const QString& )
+            {
+                if ( value > 0 && value < 100 )
+                    stop = true;
+            };
+            interrupted.cancelled = [ & ] { return stop.load (); };
+            QVERIFY ( fails ( [ & ] { interrupted.create ( p ); }, Error::Cancelled ) );
+            QVERIFY ( !QFileInfo::exists ( p.path ) );
+#endif
+#ifdef Q_OS_WIN
+            {
+                // A worker must propagate the open error and join the other
+                // readers without leaving a partial destination behind.
+                const auto locked = f ( "snapshots/first/37.bin" );
+                const auto handle = CreateFileW ( qUtf16Printable ( locked ), GENERIC_READ, 0, nullptr,
+                                                  OPEN_EXISTING, 0, nullptr );
+                QVERIFY ( handle != INVALID_HANDLE_VALUE );
+                const auto close = qScopeGuard ( [ & ] { CloseHandle ( handle ); } );
+                QVERIFY ( fails ( [ & ] { engine.create ( p ); } ) );
+                QVERIFY ( !QFileInfo::exists ( p.path ) );
+            }
+#endif
             QString    encoder;
             const auto a = engine.open ( engine.create ( p, &encoder ) );
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
@@ -3297,6 +3645,50 @@ private slots:
         }
     }
 #if defined( Q_OS_WIN ) || defined( Q_OS_LINUX )
+    void independentDeflateChunks ()
+    {
+        // Read a pair of independently compressed chunks as one raw Deflate
+        // stream with zlib. Vary match lengths and literal distributions
+        // across the boundary and include a short final chunk.
+        constexpr int chunk = 512 * 1024 + 13;
+        QByteArray raw ( chunk + 32769, 'a' );
+        QRandomGenerator random ( 6127 );
+        for ( qsizetype i = 0; i < raw.size (); ++i )
+        {
+            if ( i % 32768 < 1031 )
+                raw[ i ] = char ( random.generate () );
+            else if ( i % 32768 < 16384 )
+                raw[ i ] = char ( ( i / 257 + i % 11 ) & 255 );
+        }
+        for ( int level : { 8, 10, 11, 12 } )
+        {
+            auto* encoder = libdeflate_alloc_compressor ( level );
+            QVERIFY ( encoder );
+            const auto release = qScopeGuard ( [ & ] { libdeflate_free_compressor ( encoder ); } );
+            QByteArray encoded ( 2 * raw.size (), Qt::Uninitialized );
+            const size_t first = level == 8
+                ? libdeflate_deflate_compress_local ( encoder, raw.constData (), chunk, encoded.data (), encoded.size (), 0 )
+                : libdeflate_deflate_compress_sync ( encoder, raw.constData (), chunk, encoded.data (), encoded.size () );
+            QVERIFY ( first > 0 );
+            const size_t last = libdeflate_deflate_compress (
+                encoder, raw.constData () + chunk, raw.size () - chunk, encoded.data () + first, encoded.size () - first
+            );
+            QVERIFY ( last > 0 );
+            QByteArray restored ( raw.size () + 1, Qt::Uninitialized );
+            z_stream stream{};
+            QCOMPARE ( inflateInit2 ( &stream, -15 ), Z_OK );
+            const auto close = qScopeGuard ( [ & ] { inflateEnd ( &stream ); } );
+            stream.next_in   = reinterpret_cast<Bytef*> ( encoded.data () );
+            stream.avail_in  = uInt ( first + last );
+            stream.next_out  = reinterpret_cast<Bytef*> ( restored.data () );
+            stream.avail_out = uInt ( restored.size () );
+            QCOMPARE ( inflate ( &stream, Z_FINISH ), Z_STREAM_END );
+            QCOMPARE ( stream.avail_in, 0U );
+            QCOMPARE ( stream.avail_out, 1U );
+            restored.chop ( 1 );
+            QCOMPARE ( restored, raw );
+        }
+    }
     void plannedCopyBoundaries_data ()
     {
         QTest::addColumn<int> ( "tail" );

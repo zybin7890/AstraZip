@@ -177,10 +177,10 @@ QString detail::sevenMethod ( const QString& path, qint64 bytes, int level, int 
             *plan = SevenPages::Structured;
             if ( bytes >= 1024 * MiB && workers >= 4 )
             {
-                // Larger independent spans keep a useful history for longer
-                // without requiring a dictionary as large as the entire span.
+                // At the normal level keep the history of one whole block.
+                // The caller reduces the dictionary on memory-limited hosts.
                 return level == 9 ? QStringLiteral ( "LZMA2:c=128m:d=48m:fb=128:lc=4:pb=3:mc=32" )
-                                  : QStringLiteral ( "LZMA2:c=64m:d=24m:fb=64:lc=4:pb=3:mc=8" );
+                                  : QStringLiteral ( "LZMA2:c=64m:d=64m:fb=96:lc=4:pb=3:mc=8" );
             }
         }
         return QString ( "LZMA2:c=32m:d=32m:fb=128:lc=4:" ) + ( level == 9 ? "mc=32" : "mc=24:pb=3" );
@@ -252,7 +252,7 @@ QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint
         return solid;
     bool          text = true;
     bool          binary = files >= 2048 && bytes >= 8 * MiB && bytes / files <= 16 * 1024 && samples.size () == 16;
-    qsizetype     probed = 0, repeatedBytes = 0;
+    qsizetype     probed = 0, repeatedBytes = 0, repeatedPairs = 0;
     QSet<quint64> anchors;
     for ( auto it = samples.cbegin (); it != samples.cend (); ++it )
     {
@@ -269,7 +269,10 @@ QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint
             if ( part.size () != n )
                 return solid;
             if ( part == first )
+            {
                 repeatedBytes += part.size ();
+                ++repeatedPairs;
+            }
             text &= !part.contains ( '\0' );
             binary = binary && !repeatedBytes && independentBinary ( part, anchors );
             if ( !text && !binary )
@@ -284,17 +287,25 @@ QString detail::documentMethod ( const QHash<qint64, QStringList>& samples, qint
             return {};
         if ( repeatedBytes * 64 >= probed )
             return QStringLiteral ( "LZMA2:mc=64:fb=128:pb=0:lc=4" );
-        return QStringLiteral ( "LZMA2:c=8m:d=8m:mc=96:fb=128:pb=0:lc=4" );
+        // Give related sources a longer shared history. A modest search
+        // limit keeps the final solid block from dominating total time.
+        return QStringLiteral ( "LZMA2:c=16m:d=16m:mc=48:fb=128:pb=0:lc=4" );
     }
     if ( !text )
         return probed >= 16 * 1024 ? QStringLiteral ( "LZMA2:c=1m:d=1m:mc=8" ) : solid;
-    // A repeated short forwarding header or index file is weak evidence of
-    // duplicated snapshots. Keep full-size matches solid, while giving the
-    // parallel encoder a wider search for lightly shared source trees.
+    // A single duplicated header in an otherwise varied tree does not
+    // imply a full snapshot. Keep a longer dictionary per parallel job.
+    // Preserve continuous history when several pairs share their prefix
+    // or the duplicate accounts for a substantial fraction of the sample.
     if ( repeatedBytes * 64 >= probed )
+    {
+        if ( repeatedPairs == 1 && repeatedBytes * 8 < probed && bytes >= 12 * MiB )
+            return QStringLiteral ( "LZMA2:c=8m:d=8m:mc=48:fb=128:pb=0:lc=4" );
         return QStringLiteral ( "LZMA2:mc=8:fb=128:pb=0:lc=4:mf=bt3" );
+    }
     if ( repeatedBytes )
-        return QStringLiteral ( "LZMA2:c=4m:d=4m:mc=64:fb=128:pb=0:lc=4" );
+        return bytes >= 12 * MiB ? QStringLiteral ( "LZMA2:c=6m:d=6m:mc=48:fb=128:pb=0:lc=4" )
+                                 : QStringLiteral ( "LZMA2:c=4m:d=4m:mc=64:fb=128:pb=0:lc=4" );
     return bytes < 32 * MiB ? QStringLiteral ( "LZMA2:c=2m:d=2m:mc=16:fb=128:pb=0:lc=4" )
                             : QStringLiteral ( "LZMA2:c=4m:d=4m:mc=16:fb=128:pb=0:lc=4" );
 }

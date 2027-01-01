@@ -4,13 +4,16 @@
 #include "adaptive.h"
 #include "archive.h"
 #include "deflate_cpu.h"
+#include "iso_writer.h"
 #include "seven_blocks.h"
 #include "zip_restart.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <libdeflate.h>
 #include <limits>
+#include <QBuffer>
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
@@ -20,6 +23,7 @@
 #include <QtEndian>
 #include <QThread>
 #include <QThreadPool>
+#include <QTimeZone>
 #include <vector>
 #include <zlib.h>
 #ifdef Q_OS_WIN
@@ -63,6 +67,8 @@ struct Member
 #ifndef Q_OS_WIN
     dev_t    device{};
     ino_t    inode{};
+    uid_t    uid{};
+    gid_t    gid{};
     timespec changed{};
 #endif
     quint64 start = 0, packed = 0;
@@ -114,6 +120,8 @@ void identify ( Member& m )
     m.size       = m.directory ? 0 : st.st_size;
     m.device     = st.st_dev;
     m.inode      = st.st_ino;
+    m.uid        = st.st_uid;
+    m.gid        = st.st_gid;
     m.changed    = st.st_ctim;
     m.attributes = quint32 ( st.st_mode ) << 16 | ( m.directory ? 0x10 : 0x20 );
     if ( !( st.st_mode & ( S_IWUSR | S_IWGRP | S_IWOTH ) ) )
@@ -145,7 +153,7 @@ bool collect ( std::vector<Member>& list, const QStringList& inputs, const Engin
         m.name = relative.toUtf8 ();
         if ( m.directory )
             m.name += '/';
-        if ( !m.dosTime || m.name.size () > UINT16_MAX || m.size > quint64 ( INT64_MAX ) )
+        if ( ( !m.dosTime && options.format != "iso" ) || m.name.size () > UINT16_MAX || m.size > quint64 ( INT64_MAX ) )
             return false;
 #ifdef Q_OS_WIN
         if ( m.attributes & FILE_ATTRIBUTE_ENCRYPTED )
@@ -586,12 +594,15 @@ class WholeEncoder
     int                                                                              level = 0;
 
 public:
-    bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic, bool last )
+    bool run ( int requested, const QByteArray& input, QByteArray& output, bool automatic, bool last, bool local = false )
     {
         if ( automatic && input.size () <= 2 )
             return false;
         if ( level != requested )
         {
+            // A worker may switch between the lazy and local parsers on
+            // consecutive chunks. Keep only one regular codec resident.
+            codec.reset ();
             codec.reset ( api.allocate ( requested ) );
             if ( !codec )
             {
@@ -604,7 +615,8 @@ public:
         const auto bound  = automatic ? size - 1 : api.bound ( codec.get (), size ) + ( last ? 0 : 6 );
         resizeBuffer ( output, qsizetype ( bound ) );
         const auto encode = last ? api.compress : api.compressSync;
-        const auto used   = encode ( codec.get (), input.constData (), size, output.data (), bound );
+        const auto used   = local ? api.compressLocal ( codec.get (), input.constData (), size, output.data (), bound, last )
+                                  : encode ( codec.get (), input.constData (), size, output.data (), bound );
         if ( !used && !automatic )
             throw Error{ "Deflate 编码未完整结束。" };
         output.resize ( qsizetype ( used ) );
@@ -635,32 +647,118 @@ bool confirmStore ( const Member& item )
     return true;
 }
 
-// Probe a sparse set of byte pairs. A balanced high bit with very few
-// runs or zeros is common in data that was already entropy coded.
-bool tryQuickDeflate ( const QByteArray& input )
+enum class ChunkMode { Normal, Quick, Local, Runs };
+
+// Reuse the sparse byte-pair scan for both choices. A balanced high bit
+// with very few runs or zeros is common in already entropy-coded data.
+ChunkMode chunkMode ( const QByteArray& input, bool allowLocal )
 {
     const auto* p = reinterpret_cast<const unsigned char*> ( input.constData () );
-    int high = 0, equal = 0, zero = 0, count = 0;
+    int high = 0, equal = 0, zero = 0, count = 0, repeated = 0, printable = 0;
     for ( qsizetype i = 1; i < input.size (); i += 19 )
     {
         high += p[ i ] >= 128;
         equal += p[ i ] == p[ i - 1 ];
         zero += p[ i ] == 0;
+        repeated += ( p[ i ] != 0 ) & ( p[ i ] == p[ i - 1 ] );
+        printable += unsigned ( p[ i ] - 32 ) < 95;
         ++count;
     }
-    return equal * 100 < count && zero * 120 < count && high * 100 > count * 48 && high * 100 < count * 52;
+    if ( equal * 100 < count && zero * 120 < count && high * 100 > count * 48 && high * 100 < count * 52 )
+        return ChunkMode::Quick;
+    // Keep the lazy matcher for long high-bit runs. Varied short
+    // fields benefit from the local parser even with frequent repeats.
+    if ( printable * 16 < count && high * 10 > 4 * count )
+        return ChunkMode::Runs;
+    if ( allowLocal && ( high * 10 <= 4 * count || repeated * 28 < count ) )
+        return ChunkMode::Local;
+    return ChunkMode::Normal;
+}
+
+// A USTAR path can use a 155-byte directory prefix and a 100-byte suffix
+// without inserting a GNU LongLink member. Never split a UTF-8 character.
+int tarPrefix ( const QByteArray& name )
+{
+    if ( name.size () <= 100 )
+        return 0;
+    const auto slash = name.lastIndexOf ( '/', std::min<qsizetype> ( 155, name.size () - 2 ) );
+    return slash > 0 && name.size () - slash - 1 <= 100 ? int ( slash ) : -1;
+}
+
+constexpr quint64 tarEpoch = 116444736000000000ULL;
+constexpr quint64 tarMax = ( quint64 ( 1 ) << 33 ) - 1;
+
+bool prepareTarMember ( Member& item, quint64& tarBytes )
+{
+    // Type '5' already identifies directories; avoid an unnecessary
+    // long-name extension when only the final slash would overflow.
+    if ( item.directory && tarPrefix ( item.name ) < 0 && item.name.endsWith ( '/' ) )
+        item.name.chop ( 1 );
+    if ( item.size > tarMax || item.modified < tarEpoch || ( item.modified - tarEpoch ) / 10000000 > tarMax
+         || tarPrefix ( item.name ) < 0
+#ifndef Q_OS_WIN
+         || item.uid > 07777777 || item.gid > 07777777
+#endif
+    )
+        return false;
+    tarBytes += 512 + ( ( item.size + 511 ) & ~quint64 ( 511 ) );
+    return tarBytes <= quint64 ( INT64_MAX );
+}
+
+void tarHeader ( QByteArray& bytes, const Member& m )
+{
+    bytes.fill ( 0, 512 );
+    auto* h = bytes.data ();
+    const auto octal = [ h ] ( int pos, int digits, quint64 val )
+    {
+        while ( digits )
+        {
+            h[ pos + --digits ] = char ( '0' + ( val & 7 ) );
+            val >>= 3;
+        }
+    };
+    const int prefix = tarPrefix ( m.name );
+    const int begin = prefix ? prefix + 1 : 0;
+    const auto length = m.name.size () - begin;
+    if ( prefix < 0 || prefix > 155 || length <= 0 || length > 100 )
+        throw Error{ "TAR 文件名无法放入标准文件头。", m.path };
+    std::memcpy ( h, m.name.constData () + begin, size_t ( length ) );
+    if ( prefix )
+        std::memcpy ( h + 345, m.name.constData (), size_t ( prefix ) );
+#ifdef Q_OS_WIN
+    octal ( 100, 7, m.directory ? 0755 : ( m.attributes & FILE_ATTRIBUTE_READONLY ) ? 0444 : 0644 );
+    octal ( 108, 7, 0 );
+    octal ( 116, 7, 0 );
+#else
+    octal ( 100, 7, ( m.attributes >> 16 ) & 07777 );
+    octal ( 108, 7, m.uid );
+    octal ( 116, 7, m.gid );
+#endif
+    octal ( 124, 11, m.size );
+    octal ( 136, 11, ( m.modified - tarEpoch ) / 10000000 );
+    std::memset ( h + 148, ' ', 8 );
+    h[ 156 ] = m.directory ? '5' : '0';
+    std::memcpy ( h + 257, "ustar\0" "00", 8 );
+    octal ( 329, 7, 0 );
+    octal ( 337, 7, 0 );
+    quint32 sum = 0;
+    for ( int i = 0; i < 512; ++i )
+        sum += uchar ( h[ i ] );
+    octal ( 148, 6, sum );
+    h[ 154 ] = 0;
 }
 
 struct Job
 {
     Member*            item  = nullptr;
     bool               first = true, last = true, deflated = false, restart = false;
+    bool               allowLocal = false;
     quint32            crc = 0;
     QByteArray         input, dictionary, output;
     QSemaphore         ready;
     std::exception_ptr error;
 
-    void process ( int level, bool automatic, bool whole, bool sharedSources )
+    void process ( int level, bool automatic, bool whole, bool sharedSources, bool plain )
     {
         try
         {
@@ -676,14 +774,20 @@ struct Job
                     file.finish ();
                 }
             }
-            crc      = libdeflate_crc32 ( 0, input.constData (), size_t ( input.size () ) );
+            if ( !plain )
+                crc = libdeflate_crc32 ( 0, input.constData (), size_t ( input.size () ) );
             deflated = level > 0 && !item->directory && ( !automatic || !input.isEmpty () );
             if ( deflated && whole )
             {
                 thread_local WholeEncoder encoder;
                 bool quick = false;
-                if ( automatic && level >= 5 && level <= 8 && item->size >= 16 * MiB && input.size () >= MiB / 2
-                     && tryQuickDeflate ( input ) )
+                const bool probe = automatic && level >= 5 && level != 9 && item->size >= 16 * MiB && input.size () >= MiB / 2;
+                const auto mode = probe ? chunkMode ( input, allowLocal ) : ChunkMode::Normal;
+                if ( mode == ChunkMode::Local )
+                    level = 8;
+                else if ( mode == ChunkMode::Runs && level == 8 )
+                    level = 7;
+                else if ( mode == ChunkMode::Quick )
                 {
                     thread_local WholeEncoder fast;
                     fast.run ( 1, input, output, false, last );
@@ -692,7 +796,7 @@ struct Job
                     quick = output.size () * 10 >= input.size () * 9;
                 }
                 if ( !quick )
-                    deflated = encoder.run ( level, input, output, automatic && first && last, last );
+                    deflated = encoder.run ( level, input, output, automatic && first && last, last, mode == ChunkMode::Local );
             }
             else if ( deflated )
             {
@@ -714,9 +818,11 @@ struct Job
 // fixed-size ring in submission order. Small members need no header seeks.
 class Writer
 {
-    QFile&                 archive;
+    QIODevice&             archive;
     const Engine&          engine;
     const Pack&            settings;
+    const int              alignment; // ZIP uses headers, TAR and ISO use padded file data.
+    quint32                payloadCrc = 0;
     int                    level;
     int                    threads, block, capacity, head = 0, queued = 0;
     bool                   wide = false, whole = false;
@@ -735,20 +841,23 @@ class Writer
         if ( outBuf.isEmpty () )
             return;
         if ( archive.write ( outBuf ) != outBuf.size () )
-            throw Error{ "写入 ZIP 失败。", archive.errorString () };
+            throw Error{ "写入压缩包失败。", archive.errorString () };
         outBuf.resize ( 0 );
     }
     void write ( const QByteArray& data )
     {
         if ( data.isEmpty () )
             return;
-        constexpr qsizetype cap = 4 * MiB;
-        if ( data.size () >= MiB )
+        if ( alignment == 2048 && settings.verify )
+            payloadCrc = libdeflate_crc32 ( payloadCrc, data.constData (), size_t ( data.size () ) );
+        const qsizetype cap = alignment ? std::min<qsizetype> ( 4 * MiB, std::max ( 1, engine.memoryMiB ) * qint64 ( MiB ) / 4 )
+                                  : 4 * MiB;
+        if ( data.size () >= std::min<qsizetype> ( MiB, cap ) )
         {
             // Large completed chunks can go straight from the ring to disk.
             flushOut ();
             if ( archive.write ( data ) != data.size () )
-                throw Error{ "写入 ZIP 失败。", archive.errorString () };
+                throw Error{ "写入压缩包失败。", archive.errorString () };
         }
         else
         {
@@ -765,13 +874,8 @@ class Writer
             throw Error{ "无法更新 ZIP 文件头。", archive.errorString () };
         outPos = quint64 ( position );
     }
-    void receive ()
+    void receiveZip ( Job& job )
     {
-        auto& job = ring[ head ];
-        job.ready.acquire ();
-        if ( job.error )
-            std::rethrow_exception ( job.error );
-        checkpoint ( engine );
         auto&       item = *job.item;
         const auto& data = job.deflated ? job.output : job.input;
         if ( job.first )
@@ -810,6 +914,31 @@ class Writer
             write ( record );
             seek ( qint64 ( end ) );
         }
+    }
+    void receive ()
+    {
+        auto& job = ring[ head ];
+        job.ready.acquire ();
+        if ( job.error )
+            std::rethrow_exception ( job.error );
+        checkpoint ( engine );
+        auto& item = *job.item;
+        if ( alignment )
+        {
+            if ( job.first && alignment == 512 )
+            {
+                tarHeader ( record, item );
+                write ( record );
+            }
+            write ( job.input );
+            if ( job.last && item.size % alignment )
+            {
+                record.fill ( 0, alignment - qsizetype ( item.size % alignment ) );
+                write ( record );
+            }
+        }
+        else
+            receiveZip ( job );
         head = ( head + 1 ) % capacity;
         --queued;
         if ( engine.progress )
@@ -836,14 +965,17 @@ class Writer
     {
         ++queued;
         const bool automatic = settings.skipIncompressible && settings.method.isEmpty ();
-        if ( threads == 1 )
-            job.process ( compression, automatic, whole, engine.sharedSources );
+        job.allowLocal = level == 5 && compression == 7 && engine.memoryMiB >= 384;
+        if ( alignment && !( job.first && job.last ) )
+            job.ready.release (); // This span was already read by schedule().
+        else if ( threads == 1 )
+            job.process ( compression, automatic, whole, engine.sharedSources, alignment != 0 );
         else
             pool.start (
-                [ p = &job, compression, automatic, allowWhole = whole, sharedSources = engine.sharedSources ]
+                [ p = &job, compression, automatic, allowWhole = whole, sharedSources = engine.sharedSources, plain = alignment != 0 ]
                 {
                     thread_local const WorkerPreference preference;
-                    p->process ( compression, automatic, allowWhole, sharedSources );
+                    p->process ( compression, automatic, allowWhole, sharedSources, plain );
                 }
             );
     }
@@ -911,7 +1043,7 @@ class Writer
 
 public:
     Writer (
-        QFile&        file,
+        QIODevice&    file,
         const Engine& owner,
         const Pack&   s,
         int           compression,
@@ -923,6 +1055,7 @@ public:
         : archive ( file )
         , engine ( owner )
         , settings ( s )
+        , alignment ( s.format == "tar" ? 512 : s.format == "iso" ? 2048 : 0 )
         , level ( compression )
         , total ( amount )
     {
@@ -934,6 +1067,16 @@ public:
                 { QThread::idealThreadCount (), limit, 32, budget / 2, int ( std::min<quint64> ( tasks, 32 ) ) }
             )
         );
+        if ( alignment )
+        {
+            threads = std::min ( threads, 12 );
+            capacity = threads == 1 ? 1 : 2 * threads;
+            block = std::min ( 2 * MiB, budget * MiB / ( 2 * capacity ) );
+            outBuf.reserve ( std::min ( 4 * MiB, budget * MiB / 4 ) );
+            ring = std::make_unique<Job[]> ( capacity );
+            pool.setMaxThreadCount ( threads );
+            return;
+        }
         // Two buffers per slot and two slots per worker. Leave room for
         // dictionaries, zlib state and the small ZIP header scratch space.
         block = std::min ( 2 * MiB, budget * MiB / ( 6 * threads ) );
@@ -952,10 +1095,23 @@ public:
         }
         whole    = budget / threads >= 6;
         capacity = threads == 1 ? 1 : 2 * threads;
-        // A larger chunk keeps more history across the input. On wide
-        // processors use a shorter queue rather than reserving two full
-        // input/output pairs per core. Leave space for both encoders.
-        if ( whole && largest >= 128 * MiB && block < 4 * MiB )
+        if ( whole && largest >= 128 * MiB && budget >= 384 && s.method.isEmpty () && ( level == 5 || level == 9 ) )
+        {
+            // Leave short and long jobs in flight together when a wide
+            // processor would otherwise have to wait for the oldest block.
+            const bool dense = level == 9;
+            if ( dense )
+            {
+                level = 12;
+                threads = std::min ( threads, 20 );
+            }
+            block = threads >= 12 ? 2 * MiB : 4 * MiB;
+            // Reserve scratch space and one codec per worker, then fit
+            // complete input/output pairs into the remaining ring budget.
+            const int room = ( budget - 4 - ( dense ? 10 : 2 ) * threads ) * MiB;
+            capacity = std::min ( ( dense ? 2 : 3 ) * threads, room / ( 2 * block + 65536 ) );
+        }
+        else if ( whole && largest >= 128 * MiB && block < 4 * MiB )
         {
             const int queueLimit = ( budget - 4 - 2 * threads ) * MiB / ( 8 * MiB + 65536 );
             if ( queueLimit >= threads + ( threads + 1 ) / 2 )
@@ -993,12 +1149,22 @@ public:
         pool.clear ();
         pool.waitForDone ();
     }
-    void run ( std::vector<Member>& items )
+    quint32 run ( std::vector<Member>& items )
     {
         for ( auto& item : items )
             schedule ( item );
         while ( queued )
             receive ();
+        if ( alignment )
+        {
+            if ( alignment == 512 )
+            {
+                record.fill ( 0, 1024 );
+                write ( record );
+            }
+            flushOut ();
+            return payloadCrc;
+        }
         const auto begin = outPos;
         for ( const auto& item : items )
         {
@@ -1009,11 +1175,90 @@ public:
         endRecords ( record, items.size (), begin, outPos, wide );
         write ( record );
         flushOut ();
+        return 0;
     }
 };
 } // namespace
 
-bool writeFastZip (
+bool writeIso ( const QString& path, const QStringList& inputs, const Pack& settings, Engine& engine )
+{
+    std::vector<Member> items;
+    if ( !collect ( items, inputs, engine, settings ) )
+        throw Error{ "无法将源文件无损写入 ISO，请检查文件名或加密属性。" };
+    QList<IsoEntry> entries;
+    entries.reserve ( qsizetype ( items.size () ) );
+    quint64 total = items.size (), tasks = 0;
+    for ( const auto& item : items )
+    {
+        auto name = decodeName ( item.name );
+        if ( item.directory )
+            name.chop ( 1 );
+        auto modified = QDateTime::fromSecsSinceEpoch (
+            qint64 ( item.modified / 10000000 ) - qint64 ( tarEpoch / 10000000 ), QTimeZone::UTC
+        );
+        entries.append ( { name, item.size, modified, item.directory } );
+        total += item.size;
+        tasks += 1 + item.size / ( 2 * MiB );
+    }
+    QFile file ( path );
+    if ( !file.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) )
+        throw Error{ "无法创建临时光盘映像。", file.errorString () };
+    const bool udf = needsUdf ( entries );
+    const auto size = udf ? writeUdfHeader ( file, entries, engine ) : writeIsoHeader ( file, entries, engine );
+    const auto offset = file.pos ();
+    const auto crc = Writer ( file, engine, settings, 0, total, tasks, 0, 0 ).run ( items );
+    const auto end = file.pos ();
+    if ( udf )
+        writeUdfFooter ( file, size );
+    if ( !file.flush () || file.size () != size )
+        throw Error{ "光盘映像写入不完整。", file.errorString () };
+    file.close ();
+    if ( file.error () != QFileDevice::NoError )
+        throw Error{ "无法关闭光盘映像。", file.errorString () };
+    checkpoint ( engine );
+    if ( settings.verify )
+        verifyIso ( path, entries, offset, end, crc, engine );
+    return udf;
+}
+
+QByteArray readTarBlock (
+    const QStringList& inputs, const Pack& settings, const Engine& engine, qint64 bytes, qint64 limit
+)
+{
+    if ( engine.forceExternal || !engine.tarUtf8 || settings.storeHardLinks || limit < 1024 || bytes < 0 || bytes >= limit )
+        return {};
+    auto tar = settings;
+    tar.format = "tar";
+    std::vector<Member> items;
+    if ( !collect ( items, inputs, engine, tar ) )
+        return {};
+    quint64 tarBytes = 1024, payload = 0, tasks = 0;
+    for ( auto& item : items )
+    {
+        if ( !prepareTarMember ( item, tarBytes ) || tarBytes > quint64 ( limit ) )
+            return {};
+        payload += item.size;
+        if ( !item.directory )
+            ++tasks;
+    }
+    if ( payload != quint64 ( bytes ) )
+        throw Error{ "源文件已更改，已停止压缩。" };
+    checkpoint ( engine );
+    QByteArray block ( qsizetype ( tarBytes ), Qt::Uninitialized );
+    QBuffer sink ( &block );
+    if ( !sink.open ( QIODevice::WriteOnly ) )
+        throw Error{ "无法创建 TAR 数据块。", sink.errorString () };
+    auto reader = engine;
+    reader.progress = {}; // The XZ encoder reports completion of this block.
+    Writer ( sink, reader, tar, 0, payload + items.size (), tasks, 0, 0 ).run ( items );
+    if ( sink.pos () != qint64 ( tarBytes ) || block.size () != qint64 ( tarBytes ) )
+        throw Error{ "TAR 生成不完整。" };
+    sink.close ();
+    checkpoint ( engine );
+    return block;
+}
+
+bool writeZipOrTar (
     const QString&     part,
     const QStringList& inputs,
     const Pack&        s,
@@ -1021,11 +1266,13 @@ bool writeFastZip (
     qint64*            inputBytes
 )
 {
-    if ( engine.forceExternal || s.format != "zip" || !s.password.isEmpty () || s.volumeMiB || !s.utf8 || s.level < 0
+    const bool tar = s.format == "tar" && engine.tarUtf8 && !s.storeHardLinks;
+    if ( engine.forceExternal || ( s.format != "zip" && !tar ) || !s.password.isEmpty () || s.volumeMiB
+         || ( !tar && !s.utf8 ) || s.level < 0
          || s.level > 9 || inputs.isEmpty () )
         return false;
     int level = s.level;
-    if ( s.method.compare ( "Copy", Qt::CaseInsensitive ) == 0
+    if ( tar || s.method.compare ( "Copy", Qt::CaseInsensitive ) == 0
          || s.method.compare ( "Store", Qt::CaseInsensitive ) == 0 )
         level = 0;
     else if ( !s.method.isEmpty () && ( !level || s.method.compare ( "Deflate", Qt::CaseInsensitive ) != 0 ) )
@@ -1036,8 +1283,11 @@ bool writeFastZip (
         return false;
     quint64 total = items.size (), tasks = 0, largest = 0;
     int     medium = 0;
-    for ( const auto& item : items )
+    quint64 tarBytes = 1024;
+    for ( auto& item : items )
     {
+        if ( tar && !prepareTarMember ( item, tarBytes ) )
+            return false;
         if ( item.size > quint64 ( INT64_MAX ) - total )
             return false;
         total += item.size;
@@ -1051,10 +1301,10 @@ bool writeFastZip (
     checkpoint ( engine );
     QFile file ( part );
     if ( !file.open ( QIODevice::WriteOnly | QIODevice::NewOnly ) )
-        throw Error{ "无法创建临时 ZIP。", file.errorString () };
+        throw Error{ "无法创建临时压缩包。", file.errorString () };
 #ifdef Q_OS_WIN
     if ( engine.preallocate && level == 0 && total >= 64 * quint64 ( MiB ) )
-        reserveOutput ( file, qint64 ( total ) );
+        reserveOutput ( file, qint64 ( tar ? tarBytes : total ) );
 #endif
     auto cleanup = qScopeGuard (
         [ & ]
@@ -1067,11 +1317,11 @@ bool writeFastZip (
         Writer writer ( file, engine, s, level, total, tasks, largest, medium );
         writer.run ( items );
     }
-    if ( !file.flush () )
-        throw Error{ "无法完成 ZIP 写入。", file.errorString () };
+    if ( !file.flush () || ( tar && file.size () != qint64 ( tarBytes ) ) )
+        throw Error{ "无法完成压缩包写入。", file.errorString () };
     file.close ();
     if ( file.error () != QFileDevice::NoError )
-        throw Error{ "无法关闭 ZIP。", file.errorString () };
+        throw Error{ "无法关闭压缩包。", file.errorString () };
     checkpoint ( engine );
     if ( inputBytes )
         *inputBytes = qint64 ( total - items.size () );

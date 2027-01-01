@@ -26,14 +26,14 @@ ctest --test-dir build --no-tests=error --output-on-failure
 ./packaging/windows.ps1 -Build build -Qt $env:QT_ROOT -Destination dist
 ```
 
-打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包（默认版本 `2.2.0`）。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。若需在原便携目录就地更新程序与运行库并**保留已有 `Data\` 配置目录**，请显式传入 `-Update -StageOnly`（`-Update` 强制与 `-StageOnly` 同用，避免误将个人配置打入发布包）。
+打包脚本在指定目录生成独立的程序子目录、便携 ZIP 和安装包（默认版本 `2.3.0`）。再次运行时请选择新的输出目录。只准备可运行目录时传入 `-StageOnly`。若需在原便携目录就地更新程序与运行库并**保留已有 `Data\` 配置目录**，请显式传入 `-Update -StageOnly`（`-Update` 强制与 `-StageOnly` 同用，避免误将个人配置打入发布包）。
 
 新便携包只从仓库的 `packaging/bandizip-keys.ini` 生成默认按键预设。更新已有目录时保留用户的配置文件。开发环境若没有安装 Inno Setup 6，可用 `-StageOnly` 生成便携目录。生成安装程序时请将 ISCC.exe 加入 PATH，或传入 `-Iscc` 指定路径。
 
 ## Debian 13 amd64
 
 ```sh
-sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins dpkg-dev desktop-file-utils 7zip zlib1g-dev qt6-image-formats-plugins
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-base-dev-tools qt6-qpa-plugins dpkg-dev desktop-file-utils 7zip zlib1g-dev libarchive-dev qt6-image-formats-plugins
 bash packaging/debian.sh
 ```
 
@@ -44,10 +44,33 @@ DEB 包含两个程序。命令行入口 `/usr/bin/astrazip` 来自仅链接 Qt 
 普通 CMake 构建默认生成同时支持图形和命令行的 `AstraZip`。打包脚本会额外构建 `AstraZipEntry`，并用两个可执行文件计算运行库依赖。可在解包目录下运行以下命令检查版本。
 
 ```sh
-dpkg-deb -x dist/astrazip_2.2.0_amd64.deb unpacked
+dpkg-deb -x dist/astrazip_2.3.0_amd64.deb unpacked
 unpacked/usr/bin/astrazip --version
 unpacked/usr/bin/astrazip-gui --version
 ```
+
+### 可选的 x86-64 汇编解码
+
+Linux x86-64 上 CMake 会查找 `jwasm`。找不到时可直接用 C 解码器，或在构建主机从同一版源码生成 ELF 对象。发行包采用后一种方法。以下命令从源码根目录执行，最后两条在 Debian 上运行，使用同一个构建目录。
+
+```sh
+mkdir -p build
+(cd zip/third_party/lzma && jwasm -q -elf64 -Dx64=1 -DABI_LINUX=1 -Fo../../../build/LzmaDecOpt.o LzmaDecOpt.asm)
+cmake -S . -B build -G Ninja -DASTRA_APPS=zip -DASTRA_LZMA_ELF_OBJECT="$PWD/build/LzmaDecOpt.o"
+BUILD_DIR="$PWD/build" bash packaging/debian.sh
+```
+
+## 验证 XZ 并行解压
+
+`python zip/tests/xz_bcj.py unpacked/usr/bin/astrazip --require-parallel` 会生成带 CRC32、CRC64 及 x86 过滤器的数据，检查校验、还原、损坏回滚与其他过滤器的处理。在 Windows 上将程序路径替换为 `build/zip/AstraZip.exe`。仅有一个可用核心时，去掉 `--require-parallel` 验证输出。加 `--large` 可测试略大于 384 MiB 的非对齐 x86 输出和末块 CRC 损坏回滚。
+
+## 验证 7z 分块编码
+
+构建测试目标后，运行 `ctest --test-dir build -R '^zip_lzma_plan$' --output-on-failure`。测试程序核对 LZMA2 数据流中每个字典重置位置和解码后的内容，覆盖流和内存输入、非等长块、末尾恰好填满、长度不符、读写报错、取消和再次编码。
+
+## 验证 7z 大文件解压
+
+在 Windows 上用本地 NTFS 临时目录运行 `python zip/tests/mapped_seven.py build/zip/AstraZip.exe`。脚本临时生成 16 个独立的 LZMA2 块，解压后重新读取 385 MiB 文件并比较 SHA-256。至少有 16 个可用逻辑处理器和 12 GiB 可用内存时，可覆盖 95.5 MiB 数据块与 96 MiB 字典的映射边界。其他配置也会检查实际输出。
 
 ## 隔离的 Shell 集成测试
 

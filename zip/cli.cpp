@@ -2,6 +2,9 @@
 
 #include "archive.h"
 #include "zipx_names.h"
+#ifdef Q_OS_LINUX
+#include "rar_linux.h"
+#endif
 #ifdef ASTRA_HAS_SHELL
 #include "astra_shell.h"
 #endif
@@ -256,14 +259,22 @@ int commandLine ( const QStringList& args )
             out[ "engine" ]    = a.zpaq                 ? "libzpaq"
                                : ( a.alzip || a.extra ) ? "AstraZip"
                                : a.nativeZip            ? "libdeflate"
+                               : a.nativeTar            ? "astrazip-tar"
                                : a.nativeSeven          ? "7z-inproc"
                                                         : "7z";
+#ifdef Q_OS_LINUX
+            if ( op != "--list" && a.nativeSeven && !engine.forceExternal && password.isEmpty ()
+                 && detail::linuxRarReader ( a ) == detail::RarReader::LibArchive )
+                out[ "engine" ] = "libarchive";
+#endif
             out[ "format" ]    = a.format;
             out[ "files" ]     = a.files;
             out[ "bytes" ]     = a.unpacked;
             out[ "listMs" ]    = timer.elapsed ();
-            auto reportStreams = [ & ] ( int streamed, int segments )
+            auto reportStreams = [ & ] ( int streamed, int segments, int readers )
             {
+                if ( readers )
+                    out[ "rarReaders" ] = readers;
                 if ( streamed )
                     out[ "streamedDeflate" ] = streamed;
                 if ( segments )
@@ -273,7 +284,7 @@ int commandLine ( const QStringList& args )
             {
                 options.selection = rest;
                 const auto info   = engine.extract ( a, options, password );
-                reportStreams ( info.streamedDeflate, info.deflateSegments );
+                reportStreams ( info.streamedDeflate, info.deflateSegments, info.rarReaders );
                 if ( info.lzma2Blocks )
                 {
                     out[ "engine" ]      = "7z-sdk";
@@ -292,9 +303,9 @@ int commandLine ( const QStringList& args )
             }
             else if ( op == "--test" )
             {
-                int        blocks = 0, segments = 0;
-                const auto streamed = engine.test ( a, password, &blocks, &segments );
-                reportStreams ( streamed, segments );
+                int        blocks = 0, segments = 0, readers = 0;
+                const auto streamed = engine.test ( a, password, &blocks, &segments, &readers );
+                reportStreams ( streamed, segments, readers );
                 if ( blocks )
                 {
                     out[ "engine" ]      = "7z-sdk";

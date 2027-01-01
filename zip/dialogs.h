@@ -35,8 +35,9 @@ class PackDialog final : public QDialog
     QLineEdit*                          output;
     QComboBox *                         format, *levels, *volumes;
     QCheckBox *                         verify, *discard, *each, *more;
-    QPushButton *                       password, *advanced;
+    QPushButton *                       password, *advanced, *start;
     Pack                                settings;
+    int                                 savedLevel = -1;
     QHash<QString, QPair<QString, int>> codecChanges;
     QFrame*                             advancedPane = nullptr;
     int                                 addedWidth   = 0;

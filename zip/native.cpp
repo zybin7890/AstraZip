@@ -23,6 +23,10 @@
 // clang-format off
 #ifdef Q_OS_WIN
 #include <windows.h>
+#elif defined( Q_OS_LINUX )
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 // clang-format on
 
@@ -110,9 +114,9 @@ QString winName ( const QString& path )
         name = name.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + name.mid ( 2 ) : "\\\\?\\" + name;
     return name;
 }
-bool stamp ( HANDLE f, const Entry& item )
+bool stamp ( HANDLE f, const Entry& item, bool plainTar = false )
 {
-    if ( !item.modifiedMs )
+    if ( !plainTar && !item.modifiedMs )
         return true;
     ULARGE_INTEGER ft;
     ft.QuadPart = ( quint64 ( item.modifiedMs ) + 11644473600000ULL ) * 10000ULL;
@@ -270,6 +274,16 @@ void inflateSegments ( const uchar* data, const Entry& item, const QByteArray& t
         std::rethrow_exception ( failure );
 }
 
+bool openMember ( QFile& out, [[maybe_unused]] const Entry& item )
+{
+    const auto flags = QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered;
+#ifdef Q_OS_LINUX
+    if ( item.tarPermissions )
+        return out.open ( flags, item.tarPermissions );
+#endif
+    return out.open ( flags );
+}
+
 // Entries larger than the decode budget stay local and use bounded buffers.
 // An empty output path requests verification only, with no temporary files.
 template <typename Report>
@@ -281,7 +295,8 @@ int streamFile (
     [[maybe_unused]] bool preallocate,
     Report                report,
     const QByteArray&     restarts = {},
-    int                   workers = 1
+    int                   workers = 1,
+    bool                  plainTar = false
 )
 {
 #ifdef Q_OS_LINUX
@@ -293,7 +308,7 @@ int streamFile (
 #endif
     const bool verify = path.isEmpty ();
     QFile      out ( path );
-    if ( !verify && !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered ) )
+    if ( !verify && !openMember ( out, item ) )
         throw Error{ "无法创建文件。", path + "\n" + out.errorString () };
 #ifdef Q_OS_WIN
     if ( !verify && preallocate )
@@ -307,8 +322,9 @@ int streamFile (
             throw Error{ "解压长度与目录不一致。", item.path };
         if ( !verify && n && out.write ( reinterpret_cast<const char*> ( src ), n ) != n )
             throw Error{ "写入文件失败。", path + "\n" + out.errorString () };
-        crc = workers > 1 ? quint32 ( crc32_combine ( crc, segmentCrc, n ) )
-                          : libdeflate_crc32 ( crc, src, size_t ( n ) );
+        if ( !plainTar )
+            crc = workers > 1 ? quint32 ( crc32_combine ( crc, segmentCrc, n ) )
+                              : libdeflate_crc32 ( crc, src, size_t ( n ) );
         left -= n;
         const qint64 done = item.size - left;
         report ( std::max<qint64> ( 0, done - reported ) );
@@ -393,7 +409,7 @@ int streamFile (
             write ( block.get (), n );
         }
     }
-    if ( left || crc != item.dataCrc )
+    if ( left || ( !plainTar && crc != item.dataCrc ) )
         throw Error{ "压缩内容或 CRC 校验失败。", item.path };
     // A stale restart table retries serially. Count only completed parallel segments.
     const int segments = workers > 1 ? int ( restarts.size () / 4 ) : 0;
@@ -401,7 +417,7 @@ int streamFile (
         return segments;
     if ( !out.flush () )
         throw Error{ "写入文件失败。", path };
-    if ( item.modifiedMs )
+    if ( item.modifiedMs || plainTar )
         out.setFileTime (
             QDateTime::fromMSecsSinceEpoch ( item.modifiedMs, QTimeZone::utc () ),
             QFileDevice::FileModificationTime
@@ -441,7 +457,7 @@ void reserveOutput ( QFile& file, qint64 bytes )
 }
 #endif
 
-void writeData ( const QString& path, const void* p, const Entry& item )
+static void writeData ( const QString& path, const void* p, const Entry& item, bool plainTar )
 {
 #ifdef Q_OS_WIN
     const auto   name = winName ( path );
@@ -458,16 +474,16 @@ void writeData ( const QString& path, const void* p, const Entry& item )
         throw Error{ "无法创建文件", path + "  (Win32 " + QString::number ( GetLastError () ) + ")" };
     DWORD bytes = 0;
     bool  ok    = !item.size || ( WriteFile ( f, p, DWORD ( item.size ), &bytes, nullptr ) && bytes == item.size );
-    ok          = stamp ( f, item ) && ok;
+    ok          = stamp ( f, item, plainTar ) && ok;
     ok          = CloseHandle ( f ) && ok;
     if ( !ok )
         throw Error{ "写入文件失败，请检查可用空间。", path };
 #else
     QFile out ( path );
-    if ( !out.open ( QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Unbuffered )
+    if ( !openMember ( out, item )
          || ( item.size && out.write ( static_cast<const char*> ( p ), item.size ) != item.size ) )
         throw Error{ "写入文件失败", path + "\n" + out.errorString () };
-    if ( item.modifiedMs )
+    if ( item.modifiedMs || plainTar )
         out.setFileTime (
             QDateTime::fromMSecsSinceEpoch ( item.modifiedMs, QTimeZone::utc () ),
             QFileDevice::FileModificationTime
@@ -476,6 +492,11 @@ void writeData ( const QString& path, const void* p, const Entry& item )
     if ( out.error () != QFileDevice::NoError )
         throw Error{ "写入文件失败", path };
 #endif
+}
+
+void writeData ( const QString& path, const void* data, const Entry& item )
+{
+    writeData ( path, data, item, false );
 }
 
 // The 7-Zip library decodes comments itself. Its CLI also splits multiline
@@ -781,7 +802,7 @@ static void verifyIndex ( const Archive& a, const uchar* data, const Engine& eng
         throw Error{ "ZIP 中央目录不完整。", a.path };
 }
 
-static int processZip (
+static int processZipOrTar (
     const Archive& a, const QList<int>& indices, const QString* destination, const Engine& engine, int* deflateSegments
 )
 {
@@ -789,7 +810,9 @@ static int processZip (
     if ( !map.data )
         throw Error{ "无法映射压缩文件，请重新打开。", a.path };
     const bool verify = !destination;
-    if ( verify )
+    if ( a.nativeTar )
+        verifyPlainTar ( a, engine, map.data );
+    else if ( verify )
         verifyIndex ( a, map.data, engine );
     const QString base = verify ? QString () : *destination + '/';
     const int     jobs = int ( verify ? a.entries.size () : indices.size () );
@@ -844,10 +867,11 @@ static int processZip (
     }
 #endif
 #endif
+    const auto streamLimit = a.nativeTar ? std::min ( memberLimit, 8 * chunk ) : memberLimit;
     auto needed = [ & ] ( int i )
     {
         const auto& e = a.entries.at ( i );
-        if ( e.size > memberLimit )
+        if ( e.size > streamLimit )
             return chunk;
         return e.deflated ? std::clamp<qint64> ( e.size, 1, memory ) : qint64 ( 0 );
     };
@@ -1133,7 +1157,7 @@ static int processZip (
                     throw Error{ "已取消", {}, Error::Cancelled };
                 const auto& e   = a.entries.at ( files.at ( next++ ) );
                 const auto* src = map.data + e.dataOffset;
-                if ( e.size > memberLimit )
+                if ( e.size > streamLimit )
                 {
                     buffer.reset ();
                     capacity = 0;
@@ -1149,7 +1173,8 @@ static int processZip (
                                  || ( engine.cancelled && engine.cancelled () ) )
                                 throw Error{ "已取消", {}, Error::Cancelled };
                             advance ( quint64 ( n ), e.path );
-                        }
+                        },
+                        {}, 1, a.nativeTar
                     );
                     advance ( 1, e.path );
                     continue;
@@ -1203,10 +1228,10 @@ static int processZip (
                             throw Error{ "压缩数据损坏。", e.path };
                         data = buffer.get ();
                     }
-                    if ( libdeflate_crc32 ( 0, data, size_t ( e.size ) ) != e.dataCrc )
+                    if ( !a.nativeTar && libdeflate_crc32 ( 0, data, size_t ( e.size ) ) != e.dataCrc )
                         throw Error{ verify ? "CRC 校验失败。" : "CRC 校验失败，未写入目标文件夹。", e.path };
                     if ( !verify )
-                        writeData ( base + e.path, data, e );
+                        writeData ( base + e.path, data, e, a.nativeTar );
                 }
                 advance ( quint64 ( e.size ) + 1, e.path );
             }
@@ -1235,14 +1260,48 @@ static int processZip (
 
 int testZip ( const Archive& a, const Engine& engine, int* deflateSegments )
 {
-    return processZip ( a, {}, nullptr, engine, deflateSegments );
+    return processZipOrTar ( a, {}, nullptr, engine, deflateSegments );
 }
 
-int unpackZip (
+int unpackZipOrTar (
     const Archive& a, const QList<int>& indices, const QString& destination, const Engine& engine, int* deflateSegments
 )
 {
-    return processZip ( a, indices, &destination, engine, deflateSegments );
+    const int streams = processZipOrTar ( a, indices, &destination, engine, deflateSegments );
+    if ( !a.nativeTar )
+        return streams;
+    // Child creation changes a directory's mtime. Set explicit folder times
+    // last, only inside our private staging tree, before any merge or rename.
+    for ( const int i : indices )
+    {
+        const auto& e = a.entries.at ( i );
+        if ( !e.folder || e.synthetic )
+            continue;
+        if ( engine.cancelled && engine.cancelled () )
+            throw Error{ "已取消", {}, Error::Cancelled };
+        const auto path = destination + '/' + e.path;
+#ifdef Q_OS_WIN
+        const auto name = winName ( path );
+        const HANDLE f = CreateFileW (
+            qUtf16Printable ( name ), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr
+        );
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool ok = f != INVALID_HANDLE_VALUE && GetFileInformationByHandle ( f, &info )
+                     && ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+                     && !( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) && stamp ( f, e, true );
+        if ( f == INVALID_HANDLE_VALUE || !CloseHandle ( f ) || !ok )
+            throw Error{ "无法设置 TAR 目录时间。", e.path };
+#elif defined( Q_OS_LINUX )
+        const int fd = ::open ( QFile::encodeName ( path ).constData (), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
+        const timespec times[ 2 ]{ { 0, UTIME_OMIT }, { time_t ( e.modifiedMs / 1000 ), 0 } };
+        const bool ok = fd >= 0 && !::futimens ( fd, times );
+        if ( fd < 0 || ::close ( fd ) || !ok )
+            throw Error{ "无法设置 TAR 目录时间。", e.path };
+#endif
+    }
+    return streams;
 }
 
 } // namespace az::detail

@@ -130,7 +130,11 @@ static SRes ThreadFunc2(CMtCoderThread *t)
 
     if (res == SZ_OK)
     {
-      size = mtc->blockSize;
+      const BoolInt planned = mtc->blocksLeft != 0;
+      const size_t requested = planned ? *mtc->blockSizes++ : mtc->blockSize;
+      if (planned)
+        mtc->blocksLeft--;
+      size = requested;
       if (mtc->inStream)
       {
         if (!t->inBuf)
@@ -144,6 +148,20 @@ static SRes ThreadFunc2(CMtCoderThread *t)
           res = SeqInStream_ReadMax(mtc->inStream, t->inBuf, &size);
           readProcessed = mtc->readProcessed + size;
           mtc->readProcessed = readProcessed;
+          if (res == SZ_OK && planned)
+          {
+            if (size != requested)
+              res = SZ_ERROR_INPUT_EOF;
+            else if (!mtc->blocksLeft)
+            {
+              /* The last planned block owns EOF, even if exactly full. */
+              Byte extra;
+              size_t more = 1;
+              res = ISeqInStream_Read(mtc->inStream, &extra, &more);
+              if (res == SZ_OK && more)
+                res = SZ_ERROR_DATA;
+            }
+          }
         }
         if (res != SZ_OK)
         {
@@ -152,7 +170,7 @@ static SRes ThreadFunc2(CMtCoderThread *t)
           MtProgress_SetError(&mtc->mtProgress, res);
         }
         else
-          finished = (size != mtc->blockSize);
+          finished = planned ? !mtc->blocksLeft : (size != mtc->blockSize);
       }
       else
       {
@@ -364,7 +382,10 @@ void MtCoder_Construct(CMtCoder *p)
   unsigned i;
   
   p->blockSize = 0;
+  p->blockSizes = NULL;
+  p->blocksLeft = 0;
   p->numThreadsMax = 0;
+  p->queueDepth = 0;
   p->numThreadGroups = 0;
   p->expectedDataSize = (UInt64)(Int64)-1;
 
@@ -459,6 +480,8 @@ SRes MtCoder_Code(CMtCoder *p)
   if (p->blockSize < ((UInt32)1 << 24)) numBlocksMax++;
   if (p->blockSize < ((UInt32)1 << 22)) numBlocksMax++;
 
+  if (p->queueDepth > numBlocksMax)
+    numBlocksMax = p->queueDepth;
   if (numBlocksMax > MTCODER_BLOCKS_MAX)
       numBlocksMax = MTCODER_BLOCKS_MAX;
 

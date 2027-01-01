@@ -102,6 +102,16 @@ libdeflate_deflate_compress_sync(struct libdeflate_compressor *compressor,
 				 void *out, size_t out_nbytes_avail);
 
 /*
+ * AstraZip extension. Use bounded local parsing on a level 8 compressor
+ * for chunks of at least 512 KiB. Non-final chunks have the same alignment
+ * and output-space requirements as libdeflate_deflate_compress_sync().
+ */
+LIBDEFLATEAPI size_t
+libdeflate_deflate_compress_local(struct libdeflate_compressor *compressor,
+				  const void *in, size_t in_nbytes,
+				  void *out, size_t out_nbytes_avail, int final_chunk);
+
+/*
  * libdeflate_deflate_compress_bound() returns a worst-case upper bound on the
  * number of bytes of compressed data that may be produced by compressing any
  * buffer of length less than or equal to 'in_nbytes' using

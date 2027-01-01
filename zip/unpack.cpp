@@ -1,6 +1,7 @@
 #include "archive.h"
 #include "tar_links.h"
 #include "worker_cpu.h"
+#include "xz_reader.h"
 
 #include <algorithm>
 #include <limits>
@@ -509,7 +510,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
         }
     }
     const QFileInfo info ( target );
-    if ( a.tarHardLinks )
+    if ( a.tarHardLinks || a.nativeTar )
         detail::checkTarPath ( target );
     if ( detail::linked ( info ) || ( info.exists () && !info.isDir () ) )
         throw Error{ "请选择普通文件夹作为目标。", target };
@@ -519,11 +520,19 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     QTemporaryDir stage ( QDir ( parent ).filePath ( ".astrazip-XXXXXX" ) );
     if ( !stage.isValid () )
         throw Error{ "无法在目标磁盘创建临时目录。", stage.errorString () };
-    int streamed = 0, blocks = 0, segments = 0;
-    if ( a.nativeZip )
+    int streamed = 0, blocks = 0, segments = 0, readers = 0;
+    if ( a.nativeZip || a.nativeTar )
     {
-        notify ( "正在并行解压 ZIP" );
-        streamed = detail::unpackZip ( a, indices, stage.path (), *this, &segments );
+        notify ( a.nativeTar ? "正在并行解压 TAR" : "正在并行解压 ZIP" );
+        streamed = detail::unpackZipOrTar ( a, indices, stage.path (), *this, &segments );
+        if ( a.nativeTar )
+            verifyTree ( a, indices, stage.path (), *this );
+    }
+    else if ( a.format == "xz" && password.isEmpty ()
+              && ( blocks = detail::decodeXzBlocks ( a, *this, stage.path () ) ) != 0 )
+    {
+        notify ( "正在核对文件列表" );
+        verifyTree ( a, indices, stage.path (), *this );
     }
     else if ( a.extra || a.zpaq )
     {
@@ -583,7 +592,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     }
     else if (
         a.nativeSeven && !forceExternal && password.isEmpty ()
-        && detail::unpackSeven ( a, stage.path (), *this, blocks, selected, password )
+        && detail::unpackSeven ( a, stage.path (), *this, blocks, readers, selected, password )
     )
     {
         notify ( "正在核对文件列表" );
@@ -623,6 +632,7 @@ Unpacked Engine::extract ( const Archive& a, const Unpack& opts, const QString& 
     result.streamedDeflate = streamed;
     result.lzma2Blocks     = blocks;
     result.deflateSegments = segments;
+    result.rarReaders      = readers;
     return result;
 }
 

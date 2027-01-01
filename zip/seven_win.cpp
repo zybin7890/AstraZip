@@ -1,11 +1,13 @@
 // AstraZip | 7-Zip handlers and the bounded LZMA2 block decoder.
 #include "archive.h"
 #include "seven_blocks.h"
+#include "worker_cpu.h"
 
 #include <libdeflate.h>
 #include <QBuffer>
 #include <QDir>
 #include <QFile>
+#include <QRegularExpression>
 #include <QSemaphore>
 #include <QSet>
 #include <QThread>
@@ -22,11 +24,15 @@
 #include <combaseapi.h>
 // clang-format on
 #else
+#include "rar_linux.h"
 #include "seven_linux.h"
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include <vector>
 
@@ -69,6 +75,10 @@ struct Format
     BYTE        id;
     const char* name;
     bool        stream = false;
+    bool discOrRar () const
+    {
+        return id == 0xe7 || id == 0xe0 || id == 3 || id == 0xcc;
+    }
 };
 Format detect ( const Archive& a )
 {
@@ -89,13 +99,10 @@ Format detect ( const Archive& a )
         return { 0x0a, "lzma", true };
     if ( ext == "cpio" )
         return { 0xed, "cpio" };
+    if ( ext == "iso" || ext == "udf" )
+        return { 0xe7, "iso" };
     if ( ext == "rar" || ext == "cbr" )
-    {
-        QFile in ( a.path );
-        if ( in.open ( QIODevice::ReadOnly ) && in.read ( 8 ) == QByteArray ( "Rar!\x1a\x07\x01\0", 8 ) )
-            return { 0xcc, "rar5" };
         return { 3, "rar" };
-    }
     if ( ext == "gz" || ext == "tgz" || ext == "gzip" )
         return { 0xef, "gzip", true };
     if ( ext == "xz" || ext == "txz" )
@@ -157,8 +164,10 @@ enum Property : PROPID
     Posix           = 53,
     SymLink         = 54,
     AltStream       = 63,
+    UnpackVersion   = 33,
     IsVolume        = 35,
     Links           = 37,
+    NumBlocks       = 38,
     Volumes         = 39,
     ErrorFlags      = 71,
     WarningFlags    = 72,
@@ -206,7 +215,7 @@ struct Source final : Local<Input, 3, 3>
     QFile      input;
     QBuffer    memory;
     QIODevice* stream = nullptr;
-    bool       open ( const Archive& a )
+    bool       open ( const Archive& a, bool buffered )
     {
         if ( !a.tarData.isNull () )
         {
@@ -230,7 +239,8 @@ struct Source final : Local<Input, 3, 3>
         if ( guard == INVALID_HANDLE_VALUE )
             return false;
 #endif
-        if ( !input.open ( QIODevice::ReadOnly | QIODevice::Unbuffered ) )
+        // RAR headers and ISO directory records cause many short reads.
+        if ( !input.open ( buffered ? QIODevice::ReadOnly : QIODevice::ReadOnly | QIODevice::Unbuffered ) )
             return false;
         return !a.inner.isEmpty () || input.size () == a.size;
     }
@@ -273,11 +283,50 @@ struct Value : PROPVARIANT
     }
 };
 
+// Prefer the complete UDF view on bridge discs. The ISO half may omit
+// large files. Leave unknown recognition sequences to the general reader.
+static bool discFormat ( QIODevice& in, Format& format )
+{
+    constexpr int sector = 2048;
+    if ( !in.seek ( 16 * sector ) )
+        return false;
+    const auto descriptors = in.read ( 32 * sector );
+    if ( !in.seek ( 0 ) || descriptors.isEmpty () )
+        return false;
+    bool primary = false, end = false, extended = false, udf = false;
+    for ( qsizetype pos = 0; pos + sector <= descriptors.size (); pos += sector )
+    {
+        const auto id = QByteArrayView ( descriptors ).sliced ( pos + 1, 5 );
+        if ( id == "BEA01" )
+            extended = true;
+        else if ( id == "NSR02" || id == "NSR03" )
+        {
+            if ( !extended )
+                return false;
+            udf = true;
+        }
+        else if ( id == "TEA01" && udf )
+        {
+            format = { 0xe0, "udf" };
+            return true;
+        }
+        else if ( !end && !extended )
+        {
+            if ( id != "CD001" )
+                return false;
+            primary |= descriptors[ pos ] == 1;
+            end = quint8 ( descriptors[ pos ] ) == 255;
+        }
+    }
+    return primary && end && !extended;
+}
+
 struct Session
 {
     Source  source;
     Format  format{};
     Reader* reader = nullptr;
+    UINT    listed = 0;
     ~Session ()
     {
         if ( reader )
@@ -289,7 +338,11 @@ struct Session
     bool open ( const Archive& a )
     {
         format = detect ( a );
-        if ( !format.id )
+        if ( !format.id || !source.open ( a, format.discOrRar () ) )
+            return false;
+        if ( format.id == 3 && source.stream->peek ( 8 ) == QByteArrayView ( "Rar!\x1a\x07\x01\0", 8 ) )
+            format = { 0xcc, "rar5" };
+        if ( format.id == 0xe7 && !discFormat ( *source.stream, format ) )
             return false;
         const GUID sevenClass{ 0x23170F69, 0x40C1, 0x278A, { 0x10, 0, 0, 1, 0x10, format.id, 0, 0 } };
         using Factory = HRESULT ( WINAPI* ) ( const GUID*, const GUID*, void** );
@@ -307,8 +360,6 @@ struct Session
         if ( !create || create ( &sevenClass, &archiveId, &object ) != S_OK || !object )
             return false;
         reader = static_cast<Reader*> ( object );
-        if ( !source.open ( a ) )
-            return false;
         constexpr UINT64 start = 0;
         if ( reader->Open ( &source, &start, nullptr ) != S_OK )
             return false;
@@ -326,7 +377,37 @@ struct Session
             && reader->GetArchiveProperty ( ErrorFlags, &errors ) == S_OK && !errors.set ()
             && reader->GetArchiveProperty ( WarningFlags, &warnings ) == S_OK && !warnings.set ();
     }
-    bool list ( Archive& a, const Engine& engine )
+    bool independentRar ( UINT count ) const
+    {
+        Value blocks, solid;
+        if ( ( format.id != 3 && format.id != 0xcc )
+             || reader->GetArchiveProperty ( NumBlocks, &blocks ) != S_OK
+             || !( ( blocks.vt == VT_UI4 && blocks.ulVal == count )
+                   || ( blocks.vt == VT_UI8 && blocks.uhVal.QuadPart == count ) )
+             || reader->GetArchiveProperty ( Solid, &solid ) != S_OK || solid.vt != VT_BOOL || solid.boolVal )
+            return false;
+        // A per-file dependency can be present even without the archive flag.
+        for ( UINT i = 0; i < count; ++i )
+        {
+            Value dependency;
+            if ( reader->GetProperty ( i, Solid, &dependency ) != S_OK || dependency.vt != VT_BOOL
+                 || dependency.boolVal )
+                return false;
+            if ( format.id == 3 )
+            {
+                Value version;
+                // kpidUnpackVer is VT_UI1. Linux's reduced PROPVARIANT has
+                // the same payload offset, but no separate one-byte field.
+                if ( reader->GetProperty ( i, UnpackVersion, &version ) != S_OK || version.vt != 17 )
+                    return false;
+                const auto number = *reinterpret_cast<const unsigned char*> ( &version.ulVal );
+                if ( number != 20 && number != 29 )
+                    return false;
+            }
+        }
+        return true;
+    }
+    bool list ( Archive& a, const Engine& engine, const Archive* expected = nullptr )
     {
         UINT  count = 0;
         Value solid, method;
@@ -337,6 +418,10 @@ struct Session
         a.solid  = solid.set ();
         a.format = QString::fromLatin1 ( format.name );
         a.method = method.text ();
+        listed   = count;
+        if ( expected && ( a.format != expected->format || a.solid != expected->solid
+                           || a.method != expected->method || count > expected->entries.size () ) )
+            return false;
 #ifdef Q_OS_WIN
         if ( format.id == 0xee && GetACP () != CP_UTF8 )
         {
@@ -349,7 +434,8 @@ struct Session
                 return false;
         }
 #endif
-        a.entries.reserve ( count );
+        if ( !expected )
+            a.entries.reserve ( count );
         for ( UINT i = 0; i < count; ++i )
         {
             if ( engine.cancelled && engine.cancelled () )
@@ -361,9 +447,10 @@ struct Session
             Value path, dir, size, packed, attr, modified, crc, codec, comment, encrypted, mode;
             if ( !get ( Path, path ) || ( path.vt != VT_BSTR && !( format.stream && path.vt == VT_EMPTY ) )
                  || !get ( IsDir, dir ) || ( dir.vt != VT_BOOL && dir.vt != VT_EMPTY ) || !get ( Size, size )
-                 || ( size.vt != VT_UI8 && size.vt != VT_UI4 && !( format.stream && size.vt == VT_EMPTY ) )
+                 || ( size.vt != VT_UI8 && size.vt != VT_UI4
+                      && !( size.vt == VT_EMPTY && ( format.stream || ( format.discOrRar () && dir.set () ) ) ) )
                  || !get ( Packed, packed ) || !get ( Attributes, attr ) || !get ( Modified, modified )
-                 || !get ( Crc, crc ) || !get ( Method, codec ) || !get ( Comment, comment )
+                 || !get ( Crc, crc ) || !get ( Method, codec ) || ( !expected && !get ( Comment, comment ) )
                  || !get ( Encrypted, encrypted ) || encrypted.set () || !get ( Posix, mode ) )
                 return false;
             Entry e;
@@ -462,17 +549,29 @@ struct Session
             else if ( e.size && ( format.id == 7 || format.id == 1 ) )
                 return false;
             e.method  = codec.text ();
-            e.comment = comment.text ();
+            if ( !expected )
+                e.comment = comment.text ();
             if ( modified.vt == VT_FILETIME )
             {
                 const auto ticks =
                     ( quint64 ( modified.filetime.dwHighDateTime ) << 32 ) | modified.filetime.dwLowDateTime;
                 e.modifiedMs = qint64 ( ticks / 10000 ) - 11644473600000LL;
-                if ( !a.entries.isEmpty () && a.entries.constLast ().modifiedMs == e.modifiedMs
+                if ( !expected && !a.entries.isEmpty () && a.entries.constLast ().modifiedMs == e.modifiedMs
                      && !a.entries.constLast ().modified.isEmpty () )
                     e.modified = a.entries.constLast ().modified;
-                else
+                else if ( !expected )
                     e.modified = QDateTime::fromMSecsSinceEpoch ( e.modifiedMs ).toString ( "yyyy-MM-dd HH:mm:ss" );
+            }
+            if ( expected )
+            {
+                // Revalidate every item without materializing a second tree
+                // or formatting dates that will never be displayed.
+                const auto& old = expected->entries.at ( i );
+                if ( old.synthetic || old.path != e.path || old.folder != e.folder || old.crc != e.crc
+                     || old.method != e.method || old.modifiedMs != e.modifiedMs
+                     || ( !e.folder && ( old.size != e.size || old.packed != e.packed ) ) )
+                    return false;
+                continue;
             }
             if ( e.folder )
                 e.attributes += 'D';
@@ -570,6 +669,39 @@ public:
     }
 };
 #endif
+
+// Apply explicit directory mtimes only after all child writes have finished.
+// The destination is still the private extraction stage.
+static bool finishDirectory ( const QString& path, qint64 milliseconds )
+{
+#ifdef Q_OS_WIN
+    auto native = QDir::toNativeSeparators ( path );
+    if ( !native.startsWith ( "\\\\?\\" ) )
+        native = native.startsWith ( "\\\\" ) ? "\\\\?\\UNC\\" + native.mid ( 2 ) : "\\\\?\\" + native;
+    HANDLE dir = CreateFileW (
+        qUtf16Printable ( native ),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+    );
+    if ( dir == INVALID_HANDLE_VALUE )
+        return false;
+    ULARGE_INTEGER ticks;
+    ticks.QuadPart = ( quint64 ( milliseconds ) + 11644473600000ULL ) * 10000ULL;
+    const FILETIME stamp{ ticks.LowPart, ticks.HighPart };
+    const bool ok = SetFileTime ( dir, nullptr, nullptr, &stamp );
+    CloseHandle ( dir );
+    return ok;
+#else
+    const auto remainder = ( milliseconds % 1000 + 1000 ) % 1000;
+    const timespec times[ 2 ]{ { 0, UTIME_OMIT }, { time_t ( ( milliseconds - remainder ) / 1000 ),
+                                                   long ( remainder * 1000000 ) } };
+    return utimensat ( AT_FDCWD, QFile::encodeName ( path ).constData (), times, AT_SYMLINK_NOFOLLOW ) == 0;
+#endif
+}
 
 struct Sink final : Local<Output, 3, 2>
 {
@@ -689,6 +821,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
     bool                   mapOutput = false;
 #ifdef Q_OS_WIN
     bool                   queueLarge = false;
+    bool                   queueMembers = false;
 #endif
     size_t                 cursor  = 0;
     Buffer*                pending = nullptr;
@@ -857,7 +990,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
                     if ( !createFile ( sink.file, item ) )
                         return E_FAIL;
 #ifdef Q_OS_WIN
-                    if ( queueLarge )
+                    if ( queueLarge || ( queueMembers && item.size >= 64 * 1024 * 1024 ) )
                         sink.writer = std::make_unique<LargeWriter> ( sink.file );
 #endif
                 }
@@ -893,6 +1026,7 @@ struct Extractor final : Local<Callback, 6, 0x20>
 #ifdef Q_OS_WIN
             if ( sink.writer && !sink.writer->finish () )
                 return E_FAIL;
+            sink.writer.reset ();
 #endif
             if ( !item.folder && sink.left > 0 )
                 return E_FAIL;
@@ -1006,6 +1140,244 @@ struct MemoryCallback final : Local<Callback, 6, 0x20>
         return result ? E_FAIL : S_OK;
     }
 };
+constexpr int maxRarReaders = 6;
+struct RarGroup
+{
+    std::vector<UINT> ids;
+    quint64           weight = 0;
+};
+
+// Plan only ordinary independent members. Unknown method descriptions, volumes,
+// solid dependencies and expensive directory trees stay with the single reader.
+static std::vector<RarGroup> rarGroups ( const Archive& a, const Engine& engine )
+{
+    constexpr qint64 MiB = 1024 * 1024;
+    if ( ( a.format != "rar" && a.format != "rar5" ) || !a.nativeSeven || a.solid || a.encrypted
+         || a.volumes != 1 || a.codepage || engine.forceExternal || engine.threads == 1 || a.files < 2
+         || a.unpacked < 32 * MiB || a.entries.size () > 8192 || engine.memoryMiB < 96 )
+        return {};
+
+    static const QRegularExpression rar5 ( R"(\Av6:m([0-5]):(?:([1-9][0-9]?)M|(?:128|256|512)K)\z)" );
+    static const QRegularExpression rar4 ( R"(\Am([0-5]):(1[6-9]|2[0-2])\z)" );
+    const bool  modern  = a.format == "rar5";
+    const auto& pattern = modern ? rar5 : rar4;
+    std::vector<UINT> ids;
+    int               perReader = 32;
+    qint64            packed = 0, bytes = 0;
+    ids.reserve ( size_t ( a.entries.size () ) );
+    for ( const auto& entry : a.entries )
+    {
+        if ( entry.synthetic )
+            break;
+        ids.push_back ( UINT ( ids.size () ) );
+        if ( entry.link || entry.encrypted )
+            return {};
+        if ( entry.folder )
+            continue;
+        if ( entry.crc.size () != 8 || entry.size < 0 || entry.packed < 0
+             || entry.size > a.unpacked - bytes || entry.packed > a.size - packed )
+            return {};
+        packed += entry.packed;
+        bytes += entry.size;
+        const auto method = pattern.match ( entry.method );
+        if ( !method.hasMatch () )
+            return {};
+        if ( method.capturedView ( 1 ) == u"0" )
+        {
+            if ( entry.packed != entry.size )
+                return {};
+            continue;
+        }
+        if ( !entry.packed )
+            return {};
+        // Reserve dictionary, filter scratch and handler state. The older
+        // codec can allocate a separate PPM model not shown in the method.
+        const int dict = std::max ( 1, method.capturedView ( 2 ).toInt () );
+        perReader = std::max ( perReader, modern ? 32 + 2 * dict : 384 );
+    }
+    if ( bytes != a.unpacked )
+        return {};
+    const int cores = QThread::idealThreadCount ();
+    const int count = std::min ( { cores, engine.threads > 0 ? engine.threads : cores,
+                                  ( engine.memoryMiB - 32 ) / perReader, a.files,
+                                  int ( std::min<qint64> ( maxRarReaders, bytes / ( 16 * MiB ) ) ) } );
+    if ( count < 2 )
+        return {};
+    const auto weight = [ & ] ( UINT i )
+    {
+        const auto& e = a.entries.at ( i );
+        return e.folder ? quint64 ( 0 ) : quint64 ( e.size ) + quint64 ( e.packed );
+    };
+    std::sort ( ids.begin (), ids.end (), [ & ] ( UINT i, UINT j ) { return weight ( i ) > weight ( j ); } );
+    std::vector<RarGroup> groups ( size_t ( count ), RarGroup{} );
+    auto lightest = [ & ]
+    {
+        return std::min_element ( groups.begin (), groups.end (), [] ( const auto& x, const auto& y )
+                                  { return x.weight < y.weight; } );
+    };
+    for ( UINT i : ids )
+    {
+        auto& group = *lightest ();
+        group.ids.push_back ( i );
+        group.weight += weight ( i );
+    }
+    // Don't start a separate decoder solely for the tiny tail of a large file.
+    while ( lightest ()->weight < 4 * MiB )
+    {
+        if ( groups.size () == 2 )
+            return {};
+        auto pos = lightest ();
+        RarGroup tail = std::move ( *pos );
+        groups.erase ( pos );
+        auto& group = *lightest ();
+        group.ids.insert ( group.ids.end (), tail.ids.begin (), tail.ids.end () );
+        group.weight += tail.weight;
+    }
+    for ( auto& group : groups )
+        std::sort ( group.ids.begin (), group.ids.end () );
+    return groups;
+}
+
+// Guard the sorted selection supplied to this handler. A request to decode an
+// unassigned predecessor is not valid for an independent RAR block.
+struct RarCallback final : Local<Callback, 6, 0x20>
+{
+    Callback&                sink;
+    const std::vector<UINT>& ids;
+    const INT                mode;
+    std::atomic<int>&        percent;
+    UINT64                   total = 0;
+    UINT                     done = 0;
+    bool                     active = false;
+
+    RarCallback ( Callback& target, const RarGroup& group, INT test, std::atomic<int>& p )
+        : sink ( target ), ids ( group.ids ), mode ( test ), percent ( p )
+    {
+    }
+    HRESULT WINAPI SetTotal ( UINT64 n ) override
+    {
+        total = n;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCompleted ( const UINT64* n ) override
+    {
+        if ( n && total )
+            percent = int ( 100.0 * std::min ( *n, total ) / total );
+        return sink.SetCompleted ( nullptr );
+    }
+    HRESULT WINAPI GetStream ( UINT i, Output** out, INT ask ) override
+    {
+        *out = nullptr;
+        if ( active || ask != mode || done >= ids.size () || i != ids[ done ] )
+            return E_FAIL;
+        active = true;
+        return sink.GetStream ( i, out, ask );
+    }
+    HRESULT WINAPI PrepareOperation ( INT ask ) override
+    {
+        return active && ask == mode ? sink.PrepareOperation ( ask ) : E_FAIL;
+    }
+    HRESULT WINAPI SetOperationResult ( INT result ) override
+    {
+        if ( !active || sink.SetOperationResult ( result ) != S_OK )
+            return E_FAIL;
+        active = false;
+        ++done;
+        return S_OK;
+    }
+};
+
+// The calling thread owns progress and cancellation. Reader, input, decoder and
+// output callbacks never cross threads. No nested output pools in these jobs.
+static UINT parallelRar (
+    const Archive& a, const Engine& engine, Session& original, int* readers, const QString& stage = {}
+)
+{
+    const auto groups = rarGroups ( a, engine );
+    if ( groups.empty () )
+        return 0;
+    UINT count = 0;
+    quint64 weight = 0;
+    for ( const auto& group : groups )
+    {
+        count += UINT ( group.ids.size () );
+        weight += group.weight;
+    }
+    if ( !original.independentRar ( count ) )
+        return 0;
+
+    const bool test = stage.isEmpty ();
+    std::atomic_bool stop{ false };
+    std::exception_ptr error;
+    std::array<std::atomic<int>, maxRarReaders> progress{};
+    QThreadPool pool;
+    pool.setMaxThreadCount ( int ( groups.size () ) );
+    try
+    {
+        for ( size_t i = 0; i < groups.size (); ++i )
+            pool.start ( [ &, i ]
+            {
+                try
+                {
+                    const WorkerPreference preference;
+                    Engine worker;
+                    worker.threads     = 1;
+                    worker.preallocate = engine.preallocate;
+                    worker.cancelled   = [ & ] { return stop.load (); };
+                    Session session;
+                    Archive checked;
+                    if ( !session.open ( a ) || !session.list ( checked, worker, &a )
+                         || session.listed != count || !session.independentRar ( count ) )
+                        throw Error{ "无法核对 RAR 分块，请重新打开。" };
+                    Extractor output ( a, stage, worker );
+                    output.selectionMode = true;
+                    TestCallback verify ( worker, a.unpacked );
+                    Callback& sink = test ? static_cast<Callback&> ( verify ) : static_cast<Callback&> ( output );
+                    RarCallback callback ( sink, groups[ i ], test, progress[ i ] );
+                    const auto& ids = groups[ i ].ids;
+                    const auto result = session.reader->Extract ( ids.data (), UINT ( ids.size () ), test, &callback );
+                    if ( result != S_OK || callback.done != ids.size () || !session.clean () )
+                        throw Error{ test ? "RAR 校验失败。" : "RAR 解压、校验或写入失败。", a.path };
+                    progress[ i ] = 100;
+                }
+                catch ( ... )
+                {
+                    if ( !stop.exchange ( true ) )
+                        error = std::current_exception ();
+                }
+            } );
+        int previous = 0;
+        while ( !pool.waitForDone ( 20 ) )
+        {
+            if ( engine.cancelled && engine.cancelled () )
+                throw Error{ "已取消", {}, Error::Cancelled };
+            if ( engine.progress )
+            {
+                double completed = 0;
+                for ( size_t i = 0; i < groups.size (); ++i )
+                    completed += double ( groups[ i ].weight ) * progress[ i ].load ();
+                const int percent = std::min ( 99, int ( completed / weight ) );
+                if ( percent > previous )
+                    engine.progress ( previous = percent, test ? "正在测试 RAR" : "正在解压 RAR" );
+            }
+        }
+    }
+    catch ( ... )
+    {
+        stop = true;
+        pool.waitForDone ();
+        throw;
+    }
+    if ( error )
+        std::rethrow_exception ( error );
+    if ( engine.cancelled && engine.cancelled () )
+        throw Error{ "已取消", {}, Error::Cancelled };
+    if ( engine.progress )
+        engine.progress ( 100, test ? "正在测试 RAR" : "正在解压 RAR" );
+    if ( readers )
+        *readers = int ( groups.size () );
+    return count;
+}
 } // namespace seven
 #ifdef Q_OS_LINUX
 using seven::E_ABORT;
@@ -1015,13 +1387,22 @@ using seven::S_OK;
 using seven::UINT;
 #endif
 
-bool testSeven ( const Archive& a, const Engine& engine, const QString& password )
+bool testSeven ( const Archive& a, const Engine& engine, const QString& password, int* rarReaders )
 {
     if ( !a.nativeSeven || engine.forceExternal || !password.isEmpty () )
         return false;
     seven::Session session;
     if ( !session.open ( a ) )
         return false;
+#ifdef Q_OS_LINUX
+    if ( linuxRarReader ( a ) == RarReader::LibArchive )
+    {
+        readLinuxRar ( a, engine );
+        return true;
+    }
+#endif
+    if ( seven::parallelRar ( a, engine, session, rarReaders ) )
+        return true;
     seven::TestCallback callback ( engine, a.unpacked );
     const HRESULT       hr = session.reader->Extract ( nullptr, UINT_MAX, 1, &callback );
     if ( hr == E_ABORT || ( engine.cancelled && engine.cancelled () ) )
@@ -1050,6 +1431,22 @@ bool previewSeven (
     seven::Session session;
     if ( !session.open ( a ) )
         return false;
+#ifdef Q_OS_LINUX
+    if ( linuxRarReader ( a ) == RarReader::LibArchive )
+    {
+        QByteArray verified;
+        verified.reserve ( entry.size );
+        readLinuxRar ( a, engine, [ & ] ( int i, const char* p, size_t n, bool )
+        {
+            if ( i == idx && n )
+                verified.append ( p, qsizetype ( n ) );
+        } );
+        if ( verified.size () != entry.size )
+            throw Error{ "RAR 预览内容长度不符。", entry.path };
+        out = std::move ( verified );
+        return true;
+    }
+#endif
     out.clear ();
     if ( entry.size > 0 )
         out.reserve ( entry.size );
@@ -1071,7 +1468,11 @@ bool readSeven ( Archive& a, const Engine& engine )
     Archive candidate = a;
     if ( !session.list ( candidate, engine ) )
         return false;
+#ifdef Q_OS_LINUX
+    candidate.nativeSeven = linuxRarReader ( candidate ) != RarReader::Command;
+#else
     candidate.nativeSeven = true;
+#endif
     a                     = std::move ( candidate );
     return true;
 }
@@ -1161,6 +1562,7 @@ bool unpackSeven (
     const QString&     stage,
     const Engine&      engine,
     int&               blocks,
+    int&               rarReaders,
     const QStringList& selected,
     const QString&     password
 )
@@ -1173,12 +1575,13 @@ bool unpackSeven (
     seven::Session   session;
     if ( !session.open ( a ) )
         return false;
-    if ( !session.list ( current, engine ) )
+    const bool streamingCheck = session.format.discOrRar ();
+    if ( !session.list ( current, engine, streamingCheck ? &a : nullptr ) )
         throw Error{ "无法核对压缩目录，请重新打开。" };
-    const auto count = current.entries.size ();
+    const qsizetype count = session.listed;
     if ( count > a.entries.size () || ( count < a.entries.size () && !a.entries.at ( count ).synthetic ) )
         throw Error{ "压缩包已更改，请重新打开。" };
-    for ( qsizetype i = 0; i < count; ++i )
+    for ( qsizetype i = 0; i < current.entries.size (); ++i )
     {
         const auto &old = a.entries.at ( i ), &item = current.entries.at ( i );
         if ( item.path != old.path || item.folder != old.folder || item.crc != old.crc
@@ -1188,6 +1591,10 @@ bool unpackSeven (
              || ( !item.folder && item.size != old.size ) )
             throw Error{ "压缩包已更改，请重新打开。" };
     }
+#ifdef Q_OS_WIN
+    callback.queueMembers = streamingCheck && engine.memoryMiB >= 96 && engine.threads != 1
+                         && QThread::idealThreadCount () >= 4;
+#endif
     std::vector<UINT> pick;
     if ( !selected.isEmpty () )
     {
@@ -1298,6 +1705,16 @@ bool unpackSeven (
     }
     if ( blocks )
         status = S_OK;
+#ifdef Q_OS_LINUX
+    else if ( linuxRarReader ( a ) == RarReader::LibArchive )
+        readLinuxRar ( a, engine, [ & ] ( int i, const char* data, size_t n, bool last )
+        {
+            if ( pick.empty () || std::binary_search ( pick.begin (), pick.end (), UINT ( i ) ) )
+                write ( i, data, n, last );
+        } );
+#endif
+    else if ( const UINT verified = pick.empty () ? seven::parallelRar ( a, engine, session, &rarReaders, stage ) : 0 )
+        callback.next = verified;
     else if ( pick.empty () && count == 1 && decodeGzip ( a, session, engine, inflated ) )
     {
         seven::Output* out = nullptr;
@@ -1320,12 +1737,12 @@ bool unpackSeven (
                            && QThread::idealThreadCount () >= 4;
 #endif
         status = session.reader->Extract ( nullptr, UINT_MAX, 0, &callback );
-#ifdef Q_OS_WIN
-        // A handler can abort without SetOperationResult. Join before
-        // accessing the file again, even just for its name on error.
-        callback.sink.writer.reset ();
-#endif
     }
+#ifdef Q_OS_WIN
+    // A handler can abort without SetOperationResult. Join before
+    // accessing the file again, even just for its name on error.
+    callback.sink.writer.reset ();
+#endif
     if ( status == S_OK )
         callback.flushBatch ();
     callback.writers.waitForDone ();
@@ -1334,6 +1751,18 @@ bool unpackSeven (
     const UINT expectedCount = pick.empty () ? UINT ( count ) : UINT ( pick.size () );
     if ( callback.failed || status != S_OK || callback.next != expectedCount || !session.clean () )
         throw Error{ "解压、CRC 校验或写入失败。", callback.sink.file.fileName () };
+    if ( streamingCheck && a.folders )
+        for ( UINT i = 0; i < expectedCount; ++i )
+        {
+            const auto& item = a.entries.at ( pick.empty () ? i : pick[ i ] );
+            if ( item.folder && item.modifiedMs )
+            {
+                if ( engine.cancelled && engine.cancelled () )
+                    throw Error{ "已取消", {}, Error::Cancelled };
+                if ( !seven::finishDirectory ( stage + '/' + item.path, item.modifiedMs ) )
+                    throw Error{ "无法保存文件夹修改时间。", item.path };
+            }
+        }
     return true;
 }
 } // namespace az::detail
